@@ -3234,8 +3234,8 @@ void XReadBlock(ParsedArgs args, ReadOpts* opts, Transaction* tx, SinkReplyBuild
     if (sitem.group) {
       tracker = StreamMemTracker{};
       sitem.is_consumer_new = false;
-      range_opts.consumer = FindOrAddConsumer(opts->consumer_name, sitem.group, GetCurrentTimeMs(),
-                                              &sitem.is_consumer_new);
+      range_opts.consumer = FindOrAddConsumer(opts->consumer_name, sitem.group,
+                                              op_args.db_cntx.time_now_ms, &sitem.is_consumer_new);
       sitem.consumer = range_opts.consumer;
       if (!sitem.consumer)
         return OpStatus::OUT_OF_MEMORY;
