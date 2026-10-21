@@ -672,6 +672,11 @@ TieredStats TieredStorage::GetStats() const {
     stats.pending_stash_bytes = op_stats.disk_stats.pending_stash_bytes;
     stats.total_heap_buf_allocs = op_stats.disk_stats.heap_buf_alloc_count;
     stats.total_registered_buf_allocs = op_stats.disk_stats.registered_buf_alloc_count;
+    stats.total_failed_grows = op_stats.disk_stats.grow_failures;
+    if (op_stats.disk_stats.max_file_size > 0) {
+      stats.max_shard_file_utilization =
+          float(op_stats.disk_stats.allocated_bytes) / op_stats.disk_stats.max_file_size;
+    }
   }
 
   {  // SmallBins stats
@@ -690,6 +695,8 @@ TieredStats TieredStorage::GetStats() const {
     stats.total_offloading_usec = stats_.offloading_usec;
     stats.total_defrag_usec = stats_.defrag_usec;
     stats.total_offloading_stashes = stats_.offloading_stashes;
+    stats.total_offloading_runs = stats_.offloading_runs;
+    stats.total_offloading_visited = stats_.offloading_visited;
     stats.total_repacks = stats_.total_repacks;
     stats.total_repack_usec = stats_.repack_usec;
     stats.estimated_bin_bucket_fragmentation = stats_.estimated_bin_bucket_fragmentation;
@@ -806,6 +813,7 @@ void TieredStorage::RunOffloading(DbIndex dbid) {
 
   string tmp;
   auto cb = [this, dbid, &tmp](PrimeIterator it) mutable {
+    stats_.offloading_visited++;
     auto blobs = ShouldStash(
         it->second, StashContext{.dbid = dbid, .key_expire_ms = it->first.GetExpireTime()});
     if (blobs) {
@@ -821,6 +829,7 @@ void TieredStorage::RunOffloading(DbIndex dbid) {
 
   PrimeTable& table = op_manager_->db_slice_.GetDBTable(dbid)->prime;
 
+  stats_.offloading_runs++;
   const auto start_cycles = base::CycleClock::Now();
 
   // Loop over entry with time and max stash budget.
