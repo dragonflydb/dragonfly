@@ -59,6 +59,13 @@ class MultiTest : public BaseFamilyTest {
   MultiTest() : BaseFamilyTest() {
     num_threads_ = kPoolThreadCount;
   }
+
+  void SetUp() override {
+    BaseFamilyTest::SetUp();
+
+    // RESET checks the default user's password, so the registry needs the nopass default user.
+    TestInitAclFam();
+  }
 };
 
 class ScriptJournalTest : public MultiTest, public testing::WithParamInterface<string_view> {
