@@ -103,6 +103,12 @@ void Namespaces::SetExpiredEventsRecording(bool enable) {
   });
 }
 
+const Namespace* Namespaces::Find(std::string_view ns) {
+  dfly::SharedLock guard(mu_);
+  auto it = namespaces_.find(ns);
+  return it == namespaces_.end() ? nullptr : &it->second;
+}
+
 Namespace& Namespaces::GetOrInsert(std::string_view ns) {
   {
     // Try to look up under a shared lock
