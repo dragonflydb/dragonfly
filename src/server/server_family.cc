@@ -1175,14 +1175,16 @@ size_t AofBaseSize(string_view dir, string_view base_path) {
   if (!ec)
     size += summary_size;
 
-  io::Result<io::StatShortVec> files = io::StatFiles(absl::StrCat(dir, "/", prefix, "????.dfs"));
-  if (!files)
+  io::Result<vector<string>> names = ListDirNames(string(dir));
+  if (!names)
     return size;
-  for (const io::StatShort& file : *files) {
-    string_view name = string_view(file.name).substr(file.name.rfind('/') + 1);
-    if (absl::ConsumePrefix(&name, prefix) && absl::ConsumeSuffix(&name, ".dfs") &&
-        rng::all_of(name, absl::ascii_isdigit)) {
-      size += file.size;
+  for (const string& name : *names) {
+    string_view shard = name;
+    if (absl::ConsumePrefix(&shard, prefix) && absl::ConsumeSuffix(&shard, ".dfs") &&
+        shard.size() == 4 && rng::all_of(shard, absl::ascii_isdigit)) {
+      uintmax_t shard_size = filesystem::file_size(filesystem::path(dir) / name, ec);
+      if (!ec)
+        size += shard_size;
     }
   }
   return size;

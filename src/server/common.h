@@ -15,6 +15,7 @@
 #include "base/logging.h"
 #include "common/backed_args.h"
 #include "facade/facade_types.h"
+#include "io/io.h"
 #include "server/common_types.h"
 
 namespace facade {
@@ -81,6 +82,10 @@ bool ParseLongDouble(std::string_view src, long double* value);
 std::string FormatLongDouble(long double value);
 
 const char* RdbTypeName(unsigned type);
+
+// Sorted names of the entries in directory dir. Unlike the pattern of io::StatFiles, dir is a
+// plain path: *, ? and [ in it match only themselves. A missing dir is empty.
+io::Result<std::vector<std::string>> ListDirNames(const std::string& dir);
 
 // Globally used atomics for memory readings
 inline std::atomic_uint64_t used_mem_current{0};

@@ -17,6 +17,7 @@
 
 #include "base/logging.h"
 #include "io/file_util.h"
+#include "server/common.h"
 #include "server/error.h"
 #include "server/journal/aof.h"
 #include "server/journal/aof_segment_writer.h"
@@ -257,13 +258,13 @@ error_code WriteAofManifest(string_view dir, const AofManifest& manifest) {
 }
 
 io::Result<vector<string>> ListAofFiles(string_view dir) {
-  auto files = io::StatFiles(absl::StrCat(dir, "/appendonly*"));
-  if (!files)
-    return make_unexpected(files.error());
+  auto names = ListDirNames(string(dir));
+  if (!names)
+    return make_unexpected(names.error());
   vector<string> paths;
-  for (const auto& file : *files) {
-    if (IsAofFileName(GetBaseName(file.name)))
-      paths.push_back(file.name);
+  for (const string& name : *names) {
+    if (IsAofFileName(name))
+      paths.push_back(absl::StrCat(dir, "/", name));
   }
   return paths;
 }

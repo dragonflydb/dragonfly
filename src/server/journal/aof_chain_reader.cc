@@ -14,10 +14,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 
 #include "base/logging.h"
 #include "facade/facade_types.h"
-#include "io/file_util.h"
+#include "server/common.h"
 #include "server/error.h"
 #include "server/journal/aof_segment_writer.h"
 #include "util/fibers/uring_file.h"
@@ -56,26 +57,30 @@ string AofChainReader::SegmentPath(uint64_t seq) const {
 error_code AofChainReader::Open(uint64_t cut_seq) {
   DCHECK(segment_chain_.empty());
 
-  // TODO: StatFiles treats dir_ as part of a glob pattern, so a --dir with *, ? or [ breaks it.
-  // List the directory with std::filesystem::directory_iterator instead.
-  auto files = io::StatFiles(absl::StrCat(dir_, "/appendonly-", shard_id_, "-*.aof"));
-  if (!files)
-    return files.error();
+  auto names = ListDirNames(dir_);
+  if (!names)
+    return names.error();
 
   // Collect the shard's segments; the seq is in the file name.
-  for (const auto& file : *files) {
-    string_view name = string_view(file.name).substr(file.name.rfind('/') + 1);
+  string prefix = absl::StrCat("appendonly-", shard_id_, "-");
+  for (const string& name : *names) {
+    if (!name.starts_with(prefix) || !name.ends_with(".aof"))
+      continue;
     uint32_t sid = 0;
     uint64_t seq = 0;
     if (!AofSegmentWriter::ParseSegmentName(name, &sid, &seq) || sid != shard_id_) {
-      LOG(ERROR) << "Unexpected AOF segment name: " << file.name;
+      LOG(ERROR) << "Unexpected AOF segment name: " << dir_ << "/" << name;
       return AofError::kBadSegmentName;
     }
 
     // Before the cut: in the base, and garbage.
     if (seq < cut_seq)
       continue;
-    segment_chain_.push_back({seq, file.size, 0, nullptr});
+    error_code ec;
+    uint64_t size = filesystem::file_size(SegmentPath(seq), ec);
+    if (ec)
+      return ec;
+    segment_chain_.push_back({seq, size, 0, nullptr});
   }
   if (segment_chain_.empty())
     return AofError::kNoSegments;

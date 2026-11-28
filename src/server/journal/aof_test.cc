@@ -186,7 +186,8 @@ TEST_F(AofTest, SealEmpty) {
 class AofSegmentWriterTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    dir_ = base::GetTestTempPath("aof");
+    // --dir may hold glob characters, which the AOF code must take literally.
+    dir_ = base::GetTestTempPath("aof[*?]");
     filesystem::remove_all(dir_);
     filesystem::create_directories(dir_);
     pp_.reset(util::fb2::Pool::IOUring(16, 1));

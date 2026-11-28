@@ -261,6 +261,24 @@ async def test_dbfilenames(
             assert await DebugPopulateSeeder.capture(client) == start_capture
 
 
+async def test_dir_with_glob_characters(df_factory, tmp_path: Path):
+    # The default dbfilename is a pattern when loading, but *, ? and [ in --dir are plain characters.
+    snapshot_dir = tmp_path / "snapshots[*?]"
+    snapshot_dir.mkdir()
+    df_args = {"dir": str(snapshot_dir), "dbfilename": "dump-{{timestamp}}", "proactor_threads": 4}
+
+    with df_factory.create(**df_args) as df_server:
+        async with df_server.client() as client:
+            await DebugPopulateSeeder(**LIGHTWEIGHT_SEEDER_ARGS).run(client)
+            start_capture = await DebugPopulateSeeder.capture(client)
+            await client.execute_command("SAVE DF")
+
+    with df_factory.create(**df_args) as df_server:
+        async with df_server.client() as client:
+            await wait_available_async(client)
+            assert await DebugPopulateSeeder.capture(client) == start_capture
+
+
 @dfly_args(
     {
         **BASIC_ARGS,

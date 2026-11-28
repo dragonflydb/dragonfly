@@ -9,12 +9,13 @@
 #include <absl/strings/str_replace.h>
 #include <absl/strings/str_split.h>
 #include <absl/strings/strip.h>
+#include <fnmatch.h>
 
 #include <algorithm>
 #include <functional>
 
 #include "base/logging.h"
-#include "io/file_util.h"
+#include "server/common.h"
 #include "server/engine_shard_set.h"
 #include "strings/escaping.h"
 #include "strings/human_readable.h"
@@ -657,34 +658,51 @@ io::Result<string, GenericError> FileSnapshotStorage::LoadPath(string_view dir,
   if (!fl_path.has_extension())
     fl_path += "*";
 
-  io::Result<io::StatShortVec> files = io::StatFiles(fl_path.generic_string());
-  if (!files)
+  // Only the file name is a pattern: *, ? and [ in the directory are plain characters.
+  // FNM_PERIOD keeps glob's rule that a wildcard doesn't match a leading dot.
+  const fs::path folder = fl_path.parent_path();
+  const string pattern = fl_path.filename().string();
+  io::Result<vector<string>> names = ListDirNames(folder.string());
+  if (!names)
     return nonstd::make_unexpected(
-        GenericError(files.error(), "Could not stat snapshot directory"));
+        GenericError(names.error(), "Could not list snapshot directory"));
 
-  const io::StatShort* newest = nullptr;
-  for (const io::StatShort& stat : *files) {
-    if ((!newest || stat.last_modified > newest->last_modified) &&
-        (absl::EndsWith(stat.name, ".rdb") || absl::EndsWith(stat.name, kSummarySuffix))) {
-      newest = &stat;
+  string newest;
+  fs::file_time_type newest_mtime;
+  for (const string& name : *names) {
+    if (fnmatch(pattern.c_str(), name.c_str(), FNM_PERIOD) != 0 ||
+        !(absl::EndsWith(name, ".rdb") || absl::EndsWith(name, kSummarySuffix))) {
+      continue;
+    }
+    string path = (folder / name).generic_string();
+    error_code ec;
+    fs::file_time_type mtime = fs::last_write_time(path, ec);
+    if (!ec && (newest.empty() || mtime > newest_mtime)) {
+      newest = std::move(path);
+      newest_mtime = mtime;
     }
   }
-  if (!newest)
+  if (newest.empty())
     return Unexpected(errc::no_such_file_or_directory, "Snapshot not found");
-  return newest->name;
+  return newest;
 }
 
 io::Result<vector<string>, GenericError> FileSnapshotStorage::ListShardFiles(
     const string& summary_path) {
   string_view base = absl::StripSuffix(summary_path, kSummarySuffix);
-  io::Result<io::StatShortVec> files = io::StatFiles(absl::StrCat(base, "????.dfs"));
-  if (!files)
-    return nonstd::make_unexpected(GenericError(files.error(), "Could not list DFS shard files"));
+
+  // List base's directory instead of globbing base, which may contain *, ? or [. dir keeps its
+  // trailing '/', so dir + name is spelled exactly like base.
+  string_view dir = base.substr(0, base.rfind('/') + 1);
+  io::Result<vector<string>> names = ListDirNames(dir.empty() ? "." : string(dir));
+  if (!names)
+    return nonstd::make_unexpected(GenericError(names.error(), "Could not list DFS shard files"));
 
   vector<string> paths;
-  for (io::StatShort& stat : *files) {
-    if (IsShardFile(stat.name, base))
-      paths.push_back(std::move(stat.name));
+  for (const string& name : *names) {
+    string path = absl::StrCat(dir, name);
+    if (IsShardFile(path, base))
+      paths.push_back(std::move(path));
   }
   return paths;
 }

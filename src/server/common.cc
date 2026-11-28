@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <system_error>
 
@@ -135,6 +136,19 @@ const char* RdbTypeName(unsigned type) {
       return "stream";
   }
   return "other";
+}
+
+io::Result<vector<string>> ListDirNames(const string& dir) {
+  vector<string> names;
+  error_code ec;
+  for (filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    names.push_back(it->path().filename().string());
+  if (ec == errc::no_such_file_or_directory)
+    return vector<string>{};
+  if (ec)
+    return nonstd::make_unexpected(ec);
+  sort(names.begin(), names.end());
+  return names;
 }
 
 bool ParseDouble(string_view src, double* value) {

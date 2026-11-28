@@ -394,14 +394,17 @@ async def test_crash_during_and_after_checkpoint(df_factory: DflyInstanceFactory
 @pytest.mark.exclude_epoll
 @dfly_args({"proactor_threads": 4})
 async def test_checkpoint_then_log_restores_data(df_factory: DflyInstanceFactory, tmp_path):
-    df = df_factory.create(aof=True, dir=str(tmp_path), dbfilename="dump-{{timestamp}}")
+    # Glob characters in --dir: finding the segments and the base's files must take it literally.
+    aof_dir = tmp_path / "aof[*?]"
+    aof_dir.mkdir()
+    df = df_factory.create(aof=True, dir=str(aof_dir), dbfilename="dump-{{timestamp}}")
     await start_and_wait_available_async(df)
     client = df.client()
 
     seeder = SeederV2(key_target=100_000)
     await seeder.run(client, target_deviation=0.1)
     await client.execute_command("SAVE")
-    assert "checkpoint 1\n" in read_manifest(tmp_path)
+    assert "checkpoint 1\n" in read_manifest(aof_dir)
     at_cut = await SeederV2.capture(client)
 
     # Changes after the cut live only in the log, on top of the base.
