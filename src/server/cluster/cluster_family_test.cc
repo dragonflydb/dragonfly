@@ -59,7 +59,7 @@ class ClusterFamilyTest : public BaseFamilyTest {
     return Run({"cluster", "myid"}).GetString();
   }
 
-  void ConfigSingleNodeCluster(string id) {
+  string SingleNodeConfigJson(string_view id) {
     string config_template = R"json(
       [
         {
@@ -78,8 +78,11 @@ class ClusterFamilyTest : public BaseFamilyTest {
           "replicas": []
         }
       ])json";
-    string config = absl::Substitute(config_template, id);
-    EXPECT_EQ(RunPrivileged({"dflycluster", "config", config}), "OK");
+    return absl::Substitute(config_template, id);
+  }
+
+  void ConfigSingleNodeCluster(string id) {
+    EXPECT_EQ(RunPrivileged({"dflycluster", "config", SingleNodeConfigJson(id)}), "OK");
   }
 };
 
@@ -1442,6 +1445,22 @@ TEST_F(ClusterFamilyTest, FlushSlotsNamespaceAware) {
 
   EXPECT_THAT(RunInNamespace("tenant", {"GET", "k1"}), ArgType(RespExpr::NIL));
   EXPECT_EQ(Run({"GET", "k1"}), "val_default");
+
+  auto tenant_slot_info_after =
+      RunInNamespace("tenant", {"DFLYCLUSTER", "GETSLOTINFO", "SLOTS", slot});
+  EXPECT_EQ(tenant_slot_info_after.GetVec()[0].GetVec()[2].GetInt(), 0);
+}
+
+TEST_F(ClusterFamilyTest, ClusterConfigFromTenantDeletesDefaultSlots) {
+  ConfigSingleNodeCluster(GetMyId());
+
+  EXPECT_EQ(Run({"SET", "k1", "val_default"}), "OK");
+  EXPECT_EQ(CheckedInt({"dbsize"}), 1);
+
+  const string config = SingleNodeConfigJson("abc");
+  EXPECT_EQ(RunInNamespace("tenant", {"dflycluster", "config", config}), "OK");
+
+  ExpectConditionWithinTimeout([&]() { return CheckedInt({"dbsize"}) == 0; });
 }
 
 // Regression: FlushSlots launches an async fiber. Entries inserted after FlushSlots returns
