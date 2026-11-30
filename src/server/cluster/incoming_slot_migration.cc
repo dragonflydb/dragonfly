@@ -43,6 +43,7 @@ class ClusterShardMigration {
       : source_shard_id_(shard_id),
         is_finished_(false),
         socket_(nullptr),
+        service_(*service),
         executor_(service),
         in_migration_(in_migration),
         bc_(bc) {
@@ -170,7 +171,12 @@ class ClusterShardMigration {
     }
 
     std::string error;
-    if (!tx_data.IsGlobalCmd()) {
+
+    // Replay skips ACL checks, so allow only write commands and PING, which older sources stream.
+    const CommandId* cid = service_.FindCmd(tx_data.command.Front());
+    if (!cid || (!cid->IsJournaled() && cid->name() != "PING")) {
+      error = absl::StrCat(tx_data.command[0], " is not allowed in cluster migration");
+    } else if (!tx_data.IsGlobalCmd()) {
       facade::DispatchResult res = executor_.Execute(tx_data.dbid, tx_data.command);
       if (res == facade::DispatchResult::OK)
         return {};
@@ -193,6 +199,7 @@ class ClusterShardMigration {
   util::fb2::Mutex mu_;
   bool is_finished_ ABSL_GUARDED_BY(mu_);
   util::FiberSocketBase* socket_ ABSL_GUARDED_BY(mu_);
+  const Service& service_;
   JournalExecutor executor_;
   IncomingSlotMigration* in_migration_;
   util::fb2::BlockingCounter bc_;
