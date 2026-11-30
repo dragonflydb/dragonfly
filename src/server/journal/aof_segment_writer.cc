@@ -78,7 +78,7 @@ bool AofSegmentWriter::ParseSegmentName(string_view name, uint32_t* shard_id, ui
          absl::SimpleAtoi(parts[1], seq) && SegmentName(*shard_id, *seq) == name;
 }
 
-error_code AofSegmentWriter::Open(uint64_t seq) {
+error_code AofSegmentWriter::Open(uint64_t seq, bool abandons_cut_record) {
   DCHECK(!file_);
   seq_ = seq;
   string path = absl::StrCat(dir_, "/", SegmentName(shard_id_, seq));
@@ -103,7 +103,7 @@ error_code AofSegmentWriter::Open(uint64_t seq) {
     return res.error();
   file_ = std::move(*res);
 
-  string hdr = EncodeAofSegmentHeader({shard_id_, shard_count_, seq, uid});
+  string hdr = EncodeAofSegmentHeader({shard_id_, shard_count_, seq, uid, abandons_cut_record});
   RETURN_ON_ERR(file_->Write(io::Buffer(hdr), 0, 0));
   RETURN_ON_ERR(file_->FSync(IORING_FSYNC_DATASYNC));
   // Header is durable now

@@ -75,7 +75,7 @@ error_code AofChainReader::Open(uint64_t cut_seq) {
     // Before the cut: in the base, and garbage.
     if (seq < cut_seq)
       continue;
-    segment_chain_.push_back({seq, file.size, 0, nullptr});
+    segment_chain_.push_back({seq, file.size, 0, false, nullptr});
   }
   if (segment_chain_.empty())
     return AofError::kNoSegments;
@@ -125,6 +125,7 @@ error_code AofChainReader::Open(uint64_t cut_seq) {
 
     // Seeds the CRCs of the segment's blocks.
     seg.uid = hdr->segment_uid;
+    seg.abandons_cut_record = hdr->abandons_cut_record;
   }
   return {};
 }
@@ -180,10 +181,6 @@ error_code AofChainReader::ReadBlock() {
 
   // Every valid block is handed out right away, so memory stays bounded by the read chunk. A record
   // that continues in the next block is buffered by JournalReader until it completes.
-  // TODO: a log that ends mid-record keeps the complete records before the cut, but resuming after
-  // it starts a new record, which the continuation check above rejects as torn. The resumed
-  // segment's header must mark the cut record abandoned, and replay must reset its JournalReader
-  // at that segment boundary.
   // Hand out the payload, without the block header.
   pending_ = avail.substr(kAofBlockHeaderSize, hdr->total_block_bytes - kAofBlockHeaderSize);
   return {};
@@ -196,8 +193,11 @@ io::Result<size_t> AofChainReader::ReadSome(const iovec* v, uint32_t len) {
     if (end_ == End::kTailReached)
       return 0;
     if (SegmentFullyRead()) {
-      // A record cut at the end of the segment.
-      if (ends_mid_record_) {
+      bool abandoned = ends_mid_record_ && read_seg_id_ + 1 < segment_chain_.size() &&
+                       segment_chain_[read_seg_id_ + 1].abandons_cut_record;
+
+      // A record cut at the end of the log.
+      if (ends_mid_record_ && !abandoned) {
         MarkEndOfLog(End::kTailTorn);
         continue;
       }
@@ -213,6 +213,13 @@ io::Result<size_t> AofChainReader::ReadSome(const iovec* v, uint32_t len) {
       // the segment's end.
       DCHECK_EQ(pos_, buf_.size());
       offset_ = kAofSegmentHeaderSize;
+      if (abandoned) {
+        LOG(WARNING) << "AOF shard " << shard_id_ << ": dropping the record at lsn "
+                     << expected_first_lsn_ << ", cut before segment "
+                     << segment_chain_[read_seg_id_].seq;
+        ends_mid_record_ = false;
+        return nonstd::make_unexpected(make_error_code(AofError::kRecordAbandoned));
+      }
       continue;
     }
     if (error_code ec = ReadBlock(); ec)

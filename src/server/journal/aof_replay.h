@@ -22,6 +22,7 @@ struct AofResume {
   uint64_t next_lsn = 1;
   // Size of the kept segments.
   size_t log_size = 0;
+  bool abandons_cut_record = false;
 };
 
 #ifdef __linux__
