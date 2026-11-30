@@ -34,17 +34,13 @@ class CommandAggregator {
 
   enum class CommitMode : uint8_t { kAuto, kNoCommit };
 
-  // Returns whether CommitPending() was called
-  bool AddArg(string arg, CommitMode commit_mode = CommitMode::kAuto) {
+  void AddArg(string arg, CommitMode commit_mode = CommitMode::kAuto) {
     agg_bytes_ += arg.size();
     members_.push_back(std::move(arg));
 
     if (commit_mode != CommitMode::kNoCommit && agg_bytes_ >= max_aggragation_bytes_) {
       CommitPending();
-      return true;
     }
-
-    return false;
   }
 
  private:
@@ -61,6 +57,7 @@ class CommandAggregator {
     }
     cb_(args_);
     members_.clear();
+    agg_bytes_ = 0;
   }
 
   string_view key_;
@@ -180,13 +177,17 @@ size_t CmdSerializer::SerializeSet(DbIndex db_index, string_view key, const Prim
     commands = SerializeSetWithExpiry(db_index, key, pv);
   } else {
     CommandAggregator aggregator(
-        key, [&](absl::Span<const string_view> args) { SerializeCommand(db_index, "SADD", args); },
+        key,
+        [&](absl::Span<const string_view> args) {
+          SerializeCommand(db_index, "SADD", args);
+          ++commands;
+        },
         max_serialization_buffer_size_);
 
     container_utils::IterateSet(
         pv,
         [&](container_utils::ContainerEntry ce) {
-          commands += aggregator.AddArg(ce.ToString());
+          aggregator.AddArg(ce.ToString());
           return true;
         },
         /*allow_yield=*/false);
@@ -250,19 +251,26 @@ size_t CmdSerializer::SerializeSetWithExpiry(DbIndex db_index, string_view key,
 }
 
 size_t CmdSerializer::SerializeZSet(DbIndex db_index, string_view key, const PrimeValue& pv) {
-  CommandAggregator aggregator(
-      key, [&](absl::Span<const string_view> args) { SerializeCommand(db_index, "ZADD", args); },
-      max_serialization_buffer_size_);
-
   size_t commands = 0;
-  container_utils::IterateSortedSet(
-      pv,
-      [&](container_utils::ContainerEntry ce, double score) {
-        aggregator.AddArg(absl::StrCat(score), CommandAggregator::CommitMode::kNoCommit);
-        commands += aggregator.AddArg(ce.ToString());
-        return true;
-      },
-      /*start=*/0, /*end=*/SIZE_MAX, /*reverse=*/false, /*use_score=*/true, /*allow_yield=*/false);
+  {
+    CommandAggregator aggregator(
+        key,
+        [&](absl::Span<const string_view> args) {
+          SerializeCommand(db_index, "ZADD", args);
+          ++commands;
+        },
+        max_serialization_buffer_size_);
+
+    container_utils::IterateSortedSet(
+        pv,
+        [&](container_utils::ContainerEntry ce, double score) {
+          aggregator.AddArg(absl::StrCat(score), CommandAggregator::CommitMode::kNoCommit);
+          aggregator.AddArg(ce.ToString());
+          return true;
+        },
+        /*start=*/0, /*end=*/SIZE_MAX, /*reverse=*/false, /*use_score=*/true,
+        /*allow_yield=*/false);
+  }
   return commands;
 }
 
@@ -276,14 +284,18 @@ size_t CmdSerializer::SerializeHash(DbIndex db_index, string_view key, const Pri
     commands = SerializeHashWithExpiry(db_index, key, pv);
   } else {
     CommandAggregator aggregator(
-        key, [&](absl::Span<const string_view> args) { SerializeCommand(db_index, "HSET", args); },
+        key,
+        [&](absl::Span<const string_view> args) {
+          SerializeCommand(db_index, "HSET", args);
+          ++commands;
+        },
         max_serialization_buffer_size_);
 
     container_utils::IterateMap(
         pv,
         [&](container_utils::ContainerEntry k, container_utils::ContainerEntry v) {
           aggregator.AddArg(k.ToString(), CommandAggregator::CommitMode::kNoCommit);
-          commands += aggregator.AddArg(v.ToString());
+          aggregator.AddArg(v.ToString());
           return true;
         },
         /*allow_yield=*/false);
@@ -353,18 +365,24 @@ size_t CmdSerializer::SerializeHashWithExpiry(DbIndex db_index, string_view key,
 }
 
 size_t CmdSerializer::SerializeList(DbIndex db_index, string_view key, const PrimeValue& pv) {
-  CommandAggregator aggregator(
-      key, [&](absl::Span<const string_view> args) { SerializeCommand(db_index, "RPUSH", args); },
-      max_serialization_buffer_size_);
-
   size_t commands = 0;
-  container_utils::IterateList(
-      pv,
-      [&](container_utils::ContainerEntry ce) {
-        commands += aggregator.AddArg(ce.ToString());
-        return true;
-      },
-      /*start=*/0, /*end=*/SIZE_MAX, /*allow_yield=*/false);
+  {
+    CommandAggregator aggregator(
+        key,
+        [&](absl::Span<const string_view> args) {
+          SerializeCommand(db_index, "RPUSH", args);
+          ++commands;
+        },
+        max_serialization_buffer_size_);
+
+    container_utils::IterateList(
+        pv,
+        [&](container_utils::ContainerEntry ce) {
+          aggregator.AddArg(ce.ToString());
+          return true;
+        },
+        /*start=*/0, /*end=*/SIZE_MAX, /*allow_yield=*/false);
+  }
   return commands;
 }
 
