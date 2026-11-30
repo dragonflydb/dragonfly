@@ -114,6 +114,40 @@ async def test_replay_global_commands(df_factory: DflyInstanceFactory, tmp_path)
     assert await client.get("last") == "1"
 
 
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2, "num_shards": 2})
+async def test_replay_global_command_missing_from_a_log(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+    await client.mset({f"old{i}": i for i in range(100)})
+    await wait_log_written(client)
+    shard0 = tmp_path / "appendonly-0-0.aof"
+    size_before = shard0.stat().st_size
+    await client.flushall()
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    # A crash before FLUSHALL reached shard 0's log: its log ends cleanly before the command.
+    os.truncate(shard0, size_before)
+
+    # Shard 1 runs FLUSHALL alone. The logs now disagree on it, so the restart checkpoints before
+    # it serves writes.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.dbsize() == 0
+    await wait_for_aof_base(client, "appendonly-base-1-summary.dfs")
+    await client.mset({f"new{i}": i for i in range(100)})
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    # Without the checkpoint, this replay would run shard 1's FLUSHALL again after shard 0's new
+    # writes, erasing them.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.dbsize() == 100
+
+
 def crc32c(data: bytes) -> int:
     crc = 0xFFFFFFFF
     for b in data:
@@ -252,11 +286,12 @@ async def test_deleted_base_refuses_start(df_factory: DflyInstanceFactory, tmp_p
 
 async def wait_log_written(client):
     # So a kill loses nothing: every record is sealed and written. The buffered bytes, listed per
-    # shard, include the open block.
+    # shard, include the open block. redis-py parses one shard's value as an int, several as a list.
     async with async_timeout.timeout(10):
         while True:
             info = await client.info("persistence")
-            if all(int(v) == 0 for v in str(info["aof_buffered_bytes"]).split(",")):
+            buffered = info["aof_buffered_bytes"]
+            if all(v == 0 for v in (buffered if isinstance(buffered, list) else [buffered])):
                 return
             await asyncio.sleep(0.05)
 
