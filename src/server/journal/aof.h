@@ -31,23 +31,32 @@ enum class AofError {
   kShardCountChanged,
   kBadManifest,
   kManifestVersion,
+
+  // The next segment abandons the record the previous one ends in: its bytes must be dropped.
+  kRecordAbandoned,
 };
 
 std::error_code make_error_code(AofError e);
 
 // On-disk AOF format: a segment is a fixed header followed by blocks of journal records.
 constexpr std::string_view kAofMagic = "DFAOF1";
-// 30 bytes of fields + 30 reserved (zero, for future fields) + 4 CRC.
+// 31 bytes of fields + 29 reserved (zero, for future fields) + 4 CRC.
 constexpr size_t kAofSegmentHeaderSize = 64;
 constexpr size_t kAofBlockHeaderSize = 25;
 // Payload cap
 constexpr size_t kAofBlockBytes = 8192;
+
+enum AofSegmentFlags : uint8_t {
+  // The previous segment ends inside a record that never completed; the log resumes here.
+  kAbandonsCutRecord = 1,
+};
 
 struct AofSegmentHeader {
   uint32_t shard_id = 0;
   uint32_t shard_count = 0;
   uint64_t seq = 0;
   uint64_t segment_uid = 0;
+  uint8_t flags = 0;
 };
 
 std::string EncodeAofSegmentHeader(const AofSegmentHeader& hdr);
