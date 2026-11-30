@@ -5,6 +5,7 @@
 #include "server/hset_family.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/flags/reflection.h>
 
 #include <tuple>
 
@@ -13,14 +14,18 @@ extern "C" {
 #include "redis/sds.h"
 }
 
+#include "base/flags.h"
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "core/detail/gen_utils.h"
+#include "core/oah_map.h"
 #include "facade/facade_test.h"
 #include "server/dflycmd.h"
 #include "server/journal/journal.h"
 #include "server/journal/serializer.h"
 #include "server/test_utils.h"
+
+ABSL_DECLARE_FLAG(bool, use_oah_map);
 
 using namespace testing;
 using namespace std;
@@ -40,6 +45,24 @@ class HestFamilyTestProtocolVersioned : public HSetFamilyTest,
 
 INSTANTIATE_TEST_SUITE_P(HestFamilyTestProtocolVersioned, HestFamilyTestProtocolVersioned,
                          ::testing::Values("2", "3"));
+
+// Runs against both dense HASH implementations, selected by --use_oah_map.
+class HSetFamilyMapImplTest : public HSetFamilyTest, public WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    // InitHSetFamilyFlags caches this flag during base fixture setup.
+    absl::SetFlag(&FLAGS_use_oah_map, GetParam());
+    HSetFamilyTest::SetUp();
+  }
+
+ private:
+  absl::FlagSaver flag_saver_;
+};
+
+INSTANTIATE_TEST_SUITE_P(MapImplementations, HSetFamilyMapImplTest, Bool(),
+                         [](const TestParamInfo<bool>& info) {
+                           return info.param ? "OAHMap" : "StringMap";
+                         });
 
 TEST_F(HSetFamilyTest, Basic) {
   auto resp = Run({"hset", "x", "a"});
@@ -1391,6 +1414,89 @@ TEST_F(HSetFamilyTest, ShrinkMemoryAccountingHash) {
   // The write triggers FindMutable → DCHECK.  Must not crash.
   Run({"HDEL", "h1", "temp50"});
   EXPECT_EQ(9, CheckedInt({"HLEN", "h1"}));
+}
+
+// Covers the dense-map paths: listpack conversion, lookups, updates, scans and random picks.
+TEST_P(HSetFamilyMapImplTest, DenseMapCommands) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  const string large(256, 'v');
+  EXPECT_EQ(2, CheckedInt({"HSET", "h", "a", "1", "c", "2.5"}));
+  EXPECT_THAT(Run({"DEBUG", "OBJECT", "h"}).GetString(), HasSubstr("encoding:listpack"));
+  EXPECT_EQ(1, CheckedInt({"HSET", "h", "b", large}));
+  EXPECT_THAT(Run({"DEBUG", "OBJECT", "h"}).GetString(), HasSubstr("encoding:dense_set"));
+
+  EXPECT_EQ(Run({"HGET", "h", "b"}), large);
+  EXPECT_THAT(Run({"HMGET", "h", "a", "nosuch", "c"}),
+              RespElementsAre("1", ArgType(RespExpr::NIL), "2.5"));
+  EXPECT_EQ(0, CheckedInt({"HSETNX", "h", "a", "x"}));
+  EXPECT_EQ(5, CheckedInt({"HINCRBY", "h", "a", "4"}));
+  EXPECT_EQ(Run({"HINCRBYFLOAT", "h", "c", "1"}), "3.5");
+  EXPECT_EQ(256, CheckedInt({"HSTRLEN", "h", "b"}));
+  EXPECT_EQ(1, CheckedInt({"HDEL", "h", "b"}));
+  EXPECT_EQ(0, CheckedInt({"HEXISTS", "h", "b"}));
+  EXPECT_THAT(StrArray(Run({"HGETALL", "h"})), UnorderedElementsAre("a", "5", "c", "3.5"));
+
+  constexpr size_t kFields = 300;
+  for (size_t i = 0; i < kFields; ++i) {
+    Run({"HSET", "h", absl::StrCat("f", i), absl::StrCat("v", i)});
+  }
+  EXPECT_EQ(kFields + 2, CheckedInt({"HLEN", "h"}));
+
+  absl::flat_hash_map<string, string> scanned;
+  string cursor = "0";
+  do {
+    auto resp = Run({"HSCAN", "h", cursor, "COUNT", "50"});
+    ASSERT_THAT(resp, ArrLen(2));
+    cursor = resp.GetVec()[0].GetString();
+    auto kv = StrArray(resp.GetVec()[1]);
+    ASSERT_EQ(kv.size() % 2, 0u);
+    for (size_t i = 0; i < kv.size(); i += 2)
+      scanned[kv[i]] = kv[i + 1];
+  } while (cursor != "0");
+  EXPECT_EQ(scanned.size(), kFields + 2);
+  EXPECT_EQ(scanned["a"], "5");
+  EXPECT_EQ(scanned["f123"], "v123");
+
+  auto picks = StrArray(Run({"HRANDFIELD", "h", "20", "WITHVALUES"}));
+  ASSERT_EQ(picks.size(), 40u);
+  absl::flat_hash_set<string> unique_fields;
+  for (size_t i = 0; i < picks.size(); i += 2) {
+    EXPECT_THAT(scanned, Contains(Pair(picks[i], picks[i + 1])));
+    unique_fields.insert(picks[i]);
+  }
+  EXPECT_EQ(unique_fields.size(), 20u);
+  EXPECT_THAT(Run({"HRANDFIELD", "h", "-500"}), ArrLen(500));
+}
+
+// Covers field TTL updates, snapshot round trips and removal of a hash whose fields all expired.
+TEST_P(HSetFamilyMapImplTest, DenseMapFieldExpiry) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+
+  // Needed for DEBUG RELOAD.
+  InitWithDbFilename();
+  TEST_current_time_ms = kMemberExpiryBase * 1000;
+
+  EXPECT_EQ(2, CheckedInt({"HSETEX", "h", "100", "f1", "v1", "f2", "v2"}));
+  EXPECT_THAT(Run({"DEBUG", "OBJECT", "h"}).GetString(), HasSubstr("encoding:dense_set"));
+  EXPECT_EQ(1, CheckedInt({"HSET", "h", "keep", "v"}));
+  EXPECT_THAT(Run({"HEXPIRE", "h", "10", "FIELDS", "1", "keep"}), RespElementsAre(IntArg(1)));
+  EXPECT_THAT(Run({"HGETEX", "h", "PERSIST", "FIELDS", "1", "keep"}), RespElementsAre("v"));
+  EXPECT_THAT(Run({"HTTL", "h", "FIELDS", "3", "f1", "f2", "keep"}),
+              RespElementsAre(IntArg(100), IntArg(100), IntArg(-1)));
+
+  EXPECT_EQ(Run({"DEBUG", "RELOAD"}), "OK");
+  EXPECT_THAT(Run({"DEBUG", "OBJECT", "h"}).GetString(), HasSubstr("encoding:dense_set"));
+  EXPECT_THAT(Run({"HTTL", "h", "FIELDS", "3", "f1", "f2", "keep"}),
+              RespElementsAre(IntArg(100), IntArg(100), IntArg(-1)));
+
+  AdvanceTime(101'000);
+  EXPECT_THAT(Run({"HGETALL", "h"}), RespElementsAre("keep", "v"));
+  EXPECT_EQ(1, CheckedInt({"HLEN", "h"}));
+
+  EXPECT_THAT(Run({"HEXPIRE", "h", "1", "FIELDS", "1", "keep"}), RespElementsAre(IntArg(1)));
+  AdvanceTime(2000);
+  EXPECT_THAT(Run({"HRANDFIELD", "h"}), ArgType(RespExpr::NIL));
+  EXPECT_EQ(0, CheckedInt({"EXISTS", "h"}));
 }
 
 }  // namespace dfly

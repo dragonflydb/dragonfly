@@ -19,9 +19,11 @@ extern "C" {
 }
 
 #include "absl/flags/declare.h"
+#include "base/flags.h"
 #include "base/logging.h"
 #include "core/detail/listpack_wrap.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/overloaded.h"
 #include "core/string_map.h"
 #include "facade/cmd_arg_parser.h"
@@ -43,9 +45,15 @@ extern "C" {
 ABSL_DECLARE_FLAG(size_t, listpack_max_field_len);
 ABSL_DECLARE_FLAG(size_t, listpack_max_bytes);
 
+ABSL_FLAG(bool, use_oah_map, false, "If true, store HASH values in OAHMap instead of StringMap.");
+
 using namespace std;
 
 namespace dfly {
+
+void InitHSetFamilyFlags() {
+  g_use_oah_map = absl::GetFlag(FLAGS_use_oah_map);
+}
 
 using namespace facade;
 using absl::SimpleAtoi;
@@ -116,10 +124,17 @@ bool IsGoodForListpack(const ParsedArgs& args, const uint8_t* lp) {
 
 using container_utils::GetStringMap;
 
+// Returns an empty StringMap or OAHMap, as selected by --use_oah_map.
+void* NewStrMap() {
+  return g_use_oah_map ? static_cast<void*>(CompactObj::AllocateMR<OAHMap>())
+                       : static_cast<void*>(CompactObj::AllocateMR<StringMap>());
+}
+
 // Generic wrapper for multiple underlying map <string, string> types
 // holding a variant of:
 // 1. Listpack
 // 2. StringMap
+// 3. OAHMap
 struct HMapWrap {
  private:
   template <typename F> decltype(auto) VisitRef(F f) const {
@@ -137,7 +152,7 @@ struct HMapWrap {
     if (pv.Encoding() == kEncodingListPack)
       impl_ = detail::ListpackWrap{static_cast<uint8_t*>(pv.RObjPtr())};
     else
-      impl_ = GetStringMap(pv, db_cntx);
+      VisitMap(GetStringMap(pv, db_cntx), [this](auto* map) { impl_ = map; });
   }
 
   explicit HMapWrap(detail::ListpackWrap lw) : impl_{std::move(lw)} {
@@ -145,7 +160,7 @@ struct HMapWrap {
 
   size_t Length() const {
     Overloaded ov{
-        [](StringMap* s) { return s->UpperBoundSize(); },
+        [](auto* s) { return s->UpperBoundSize(); },
         [](const detail::ListpackWrap& lw) { return lw.size(); },
     };
     return visit(ov, impl_);
@@ -154,37 +169,48 @@ struct HMapWrap {
   auto Find(std::string_view key) const {
     using RT = optional<pair<string_view, string_view>>;
     return VisitRef([key](auto& h) -> RT {
-      if (auto it = h.Find(key); it != h.end())
-        return *it;
+      if (auto it = h.Find(key); it != h.end()) {
+        if constexpr (is_same_v<decltype(h), OAHMap&>)
+          return pair{key, Value(it)};  // OAHMap fields may be stored packed
+        else
+          return *it;
+      }
       return std::nullopt;
     });
   }
 
-  auto Range() const {
-    auto f = [](auto p) -> pair<string_view, string_view> { return p; };  // implicit conversion
-    using IT = base::it::CompoundIterator<decltype(f), detail::ListpackWrap::Iterator,
-                                          StringMap::iterator>;
-    auto cb = [f](auto& h) -> std::pair<IT, IT> {
-      return {{f, h.begin()}, {std::nullopt, h.end()}};
+  // Calls f(field, value) for every live entry. The views are valid only during the call.
+  template <typename F> void ForEach(F&& f) const {
+    Overloaded ov{
+        [&f](auto* map) {
+          for (auto it = map->begin(); it != map->end(); ++it) {
+            auto key = Key(it);
+            f(GetKeyView(key), Value(it));
+          }
+        },
+        [&f](const detail::ListpackWrap& lw) {
+          for (const auto [key, value] : lw)
+            f(key, value);
+        },
     };
-    return base::it::Range(VisitRef(cb));
+    visit(ov, impl_);
   }
 
   bool Erase(std::string_view key) {
-    Overloaded ov{[key](StringMap& s) { return s.Erase(key); },
+    Overloaded ov{[key](auto& s) { return s.Erase(key); },
                   [key](detail::ListpackWrap& lw) { return lw.Delete(key); }};
     return VisitMut(ov);
   }
 
   void AddOrUpdate(std::string_view key, std::string_view value) {
-    Overloaded ov{[&](StringMap& sm) { sm.AddOrUpdate(key, value, UINT32_MAX, true); },
+    Overloaded ov{[&](auto& sm) { sm.AddOrUpdate(key, value, UINT32_MAX, true); },
                   [&](detail::ListpackWrap& lw) { lw.Insert(key, value, false); }};
     VisitMut(ov);
   }
 
   void Launder(PrimeValue& pv) {
     Overloaded ov{
-        [](StringMap& s) {},
+        [](auto& s) {},
         [&](detail::ListpackWrap& lw) { pv.SetRObjPtr(lw.GetPointer()); },
     };
     VisitMut(ov);
@@ -192,7 +218,7 @@ struct HMapWrap {
 
   void Launder(tiering::ListpackMapDecoder* dec) {
     Overloaded ov{
-        [](StringMap& s) {},
+        [](auto& s) {},
         [&](detail::ListpackWrap& lw) { *dec->GetMutable() = lw; },
     };
     VisitMut(ov);
@@ -205,7 +231,7 @@ struct HMapWrap {
   }
 
  private:
-  variant<StringMap*, detail::ListpackWrap> impl_;
+  variant<StringMap*, OAHMap*, detail::ListpackWrap> impl_;
 };
 
 // Delete if length is zero
@@ -404,17 +430,16 @@ OpStatus IncrementValue(optional<string_view> prev_val, IncrByParam* param) {
 void JournalFieldValue(const OpArgs& op_args, string_view key, string_view field, string_view value,
                        const PrimeValue& pv) {
   if (pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration()) {
-    auto* sm = GetStringMap(pv, op_args.db_cntx);
-    if (auto it = sm->Find(field); it != sm->end() && it.HasExpiry()) {
+    if (int32_t expiry = FieldExpireTime(op_args.db_cntx, pv, field); expiry >= 0) {
       // Replicas before VER7 can't parse the PXAT form; the legacy one takes a TTL in seconds.
       if (DflyCmd::GetMinReplicaVersion() < DflyVersion::VER7) {
-        const string ttl = absl::StrCat(it.ExpiryTime() - sm->time_now());
+        const string ttl = absl::StrCat(expiry - MemberTimeSeconds(op_args.db_cntx.time_now_ms));
         const string_view args[] = {key, ttl, field, value};
         RecordJournal(op_args, "HSETEX", args);
         return;
       }
 
-      const string deadline = absl::StrCat((uint64_t{it.ExpiryTime()} + kMemberExpiryBase) * 1000);
+      const string deadline = absl::StrCat((uint64_t(expiry) + kMemberExpiryBase) * 1000);
       const string_view args[] = {key, "PXAT", deadline, "FIELDS", "1", field, value};
       RecordJournal(op_args, "HSETEX", args);
       return;
@@ -446,7 +471,7 @@ OpStatus OpIncrBy(const OpArgs& op_args, string_view key, string_view field, Inc
       size_t lpb = lpBytes(lp);
 
       if (lpb >= server.max_listpack_map_bytes) {
-        StringMap* sm = HSetFamily::ConvertToStrMap(lp);
+        void* sm = HSetFamily::ConvertToStrMap(lp);
         pv.InitRobj(OBJ_HASH, kEncodingStrMap2, sm);
       }
     }
@@ -511,6 +536,20 @@ OpResult<StringVec> OpScan(const HMapWrap& hw, uint64_t* cursor, const ScanOpts&
       }
     }
     *cursor = 0;
+  } else if (auto om = hw.Get<OAHMap*>(); om) {
+    long max_iterations = count * INTERATION_FACTOR;
+
+    auto scan_cb = [&](string_view field, string_view value) {
+      if (scan_op.Matches(field)) {
+        res.emplace_back(field);
+        if (!scan_op.novalues)
+          res.emplace_back(value);
+      }
+    };
+
+    do {
+      *cursor = (*om)->ScanPairs(*cursor, scan_cb);
+    } while (*cursor && max_iterations-- && res.size() < count);
   } else {
     StringMap* sm = *hw.Get<StringMap*>();
 
@@ -541,10 +580,10 @@ OpResult<vector<OptStr>> OpHMGet(const HMapWrap& hw, const ParsedArgs& fields) {
   DCHECK(!fields.empty());
 
   std::vector<OptStr> result(fields.size());
-  if (auto sm = hw.Get<StringMap*>(); sm) {
+  if (auto lw = hw.Get<detail::ListpackWrap>(); !lw) {
     for (size_t i = 0; i < fields.size(); ++i) {
-      if (auto it = (*sm)->Find(fields[i]); it != (*sm)->end()) {
-        result[i].emplace(it->second, sdslen(it->second));
+      if (auto it = hw.Find(fields[i]); it) {
+        result[i].emplace(it->second);
       }
     }
   } else {
@@ -554,7 +593,7 @@ OpResult<vector<OptStr>> OpHMGet(const HMapWrap& hw, const ParsedArgs& fields) {
       reverse[fields[i]].push_back(i);  // map fields to their index.
     }
 
-    for (const auto [key, value] : hw.Range()) {
+    for (const auto [key, value] : *lw) {
       if (auto it = reverse.find(key); it != reverse.end()) {
         for (size_t index : it->second) {
           DCHECK_LT(index, result.size());
@@ -604,8 +643,8 @@ class FieldExpiry {
  private:
   using Args = absl::InlinedVector<string_view, 4>;
 
-  vector<long> UpdateTTL(StringMap* owner, ExpireFlags flags);
-  vector<long> PersistFields(StringMap* sm, absl::Span<const OptStr> values);
+  template <typename Map> vector<long> UpdateTTL(Map* owner, ExpireFlags flags);
+  template <typename Map> vector<long> PersistFields(Map* sm, absl::Span<const OptStr> values);
   void Journal(absl::Span<const long> results, absl::Span<const OptStr> values);
 
   const OpArgs& op_args_;
@@ -636,15 +675,15 @@ vector<long> FieldExpiry::Apply(ExpireFlags flags, absl::Span<const OptStr> valu
     }
 
     // Fetch the map after the conversion, which may have replaced the value.
-    StringMap* sm = GetStringMap(pv_, op_args_.db_cntx);
-    results = exp_params_.persist ? PersistFields(sm, values) : UpdateTTL(sm, flags);
+    VisitMap(GetStringMap(pv_, op_args_.db_cntx), [&](auto* sm) {
+      results = exp_params_.persist ? PersistFields(sm, values) : UpdateTTL(sm, flags);
+    });
     indices->AddDoc(key_, op_args_.db_cntx, &pv_);
   }
 
   // Lazy expiry or a zero TTL may have emptied the hash. DelMutable consumes the updater,
   // ensuring it cannot touch a deleted entry or survive a journal yield.
-  if (pv_.Encoding() == kEncodingStrMap2 &&
-      static_cast<StringMap*>(pv_.RObjPtr())->UpperBoundSize() == 0) {
+  if (pv_.Encoding() == kEncodingStrMap2 && pv_.Size() == 0) {
     op_args_.GetDbSlice().DelMutable(op_args_.db_cntx, std::move(entry_));
     if (journal_)
       RecordJournal(op_args_, "DEL", {key_});
@@ -683,20 +722,21 @@ void FieldExpiry::Journal(absl::Span<const long> results, absl::Span<const OptSt
     JournalHGetEx(op_args_, key_, exp_params_.DeadlineSec() * 1000, updated);
 }
 
-vector<long> FieldExpiry::UpdateTTL(StringMap* owner, ExpireFlags flags) {
+template <typename Map> vector<long> FieldExpiry::UpdateTTL(Map* owner, ExpireFlags flags) {
   uint32_t ttl_sec = exp_params_.TtlSec(op_args_.db_cntx.time_now_ms);
-  auto before_update = [&](string_view field, const auto& it) {
+  auto before_update = [&](string_view field, auto& it) {
     // Only extending an existing deadline can lose a live value during delayed replay.
     // These entries already have TTL storage, so SetExpiryTime won't reallocate the value.
     if (journal_ && it.HasExpiry() && ttl_sec > it.ExpiryTime() - owner->time_now()) {
-      restored_.insert(restored_.end(), {field, string_view{it->second, sdslen(it->second)}});
+      restored_.insert(restored_.end(), {field, Value(it)});
     }
   };
   return ExpireElements(owner, fields_, ttl_sec, flags, before_update);
 }
 
 // Removes field TTLs by re-inserting the values without an expiry.
-vector<long> FieldExpiry::PersistFields(StringMap* sm, absl::Span<const OptStr> values) {
+template <typename Map>
+vector<long> FieldExpiry::PersistFields(Map* sm, absl::Span<const OptStr> values) {
   DCHECK_EQ(fields_.size(), values.size());
 
   vector<long> res;
@@ -712,7 +752,7 @@ vector<long> FieldExpiry::PersistFields(StringMap* sm, absl::Span<const OptStr> 
       // Removing the TTL replaces the SDS entry. Borrow the saved HGETEX reply value instead.
       if (journal_)
         restored_.insert(restored_.end(), {field, *values[i]});
-      sm->AddOrUpdate(field, string_view{it->second, sdslen(it->second)}, UINT32_MAX, false);
+      sm->AddOrUpdate(field, Value(it), UINT32_MAX, false);
     }
     res.push_back(1);
   }
@@ -725,11 +765,9 @@ void JournalHSetEx(const OpArgs& op_args, ArgSlice args, const PrimeValue& pv) {
   DCHECK_GE(args.size(), 3u);  // key plus at least one field/value pair
   absl::flat_hash_map<uint32_t, vector<string_view>> expiries;
   if (pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration()) {
-    auto* sm = GetStringMap(pv, op_args.db_cntx);
     for (size_t i = 1; i < args.size(); i += 2) {
-      auto it = sm->Find(args[i]);
-      if (it != sm->end() && it.HasExpiry())
-        expiries[it.ExpiryTime()].push_back(args[i]);
+      if (int32_t expiry = FieldExpireTime(op_args.db_cntx, pv, args[i]); expiry >= 0)
+        expiries[expiry].push_back(args[i]);
     }
   }
   RecordJournal(op_args, "HSET", args);
@@ -839,7 +877,7 @@ OpResult<CbVariant<uint32_t>> OpSet(const OpArgs& op_args, string_view key,
       lp = lpNew(0);
       pv.InitRobj(OBJ_HASH, kEncodingListPack, lp);
     } else {
-      pv.InitRobj(OBJ_HASH, kEncodingStrMap2, CompactObj::AllocateMR<StringMap>());
+      pv.InitRobj(OBJ_HASH, kEncodingStrMap2, NewStrMap());
     }
   } else {
     // Collect field names being modified for HNSW field data preservation.
@@ -854,7 +892,7 @@ OpResult<CbVariant<uint32_t>> OpSet(const OpArgs& op_args, string_view key,
     lp = (uint8_t*)pv.RObjPtr();
 
     if (op_sp.ttl != UINT32_MAX || !IsGoodForListpack(values, lp)) {
-      StringMap* sm = HSetFamily::ConvertToStrMap(lp);
+      void* sm = HSetFamily::ConvertToStrMap(lp);
       pv.InitRobj(OBJ_HASH, kEncodingStrMap2, sm);
       lp = nullptr;
     }
@@ -875,22 +913,23 @@ OpResult<CbVariant<uint32_t>> OpSet(const OpArgs& op_args, string_view key,
     pv.SetRObjPtr(lw.GetPointer());
   } else {
     DCHECK_EQ(kEncodingStrMap2, pv.Encoding());  // Dictionary
-    StringMap* sm = GetStringMap(pv, op_args.db_cntx);
-    sm->Reserve(values.size() / 2);
-    bool added;
+    VisitMap(GetStringMap(pv, op_args.db_cntx), [&](auto* sm) {
+      sm->Reserve(values.size() / 2);
+      bool added;
 
-    for (size_t i = 0; i < values.size(); i += 2) {
-      string_view field = values[i];
-      string_view value = values[i + 1];
-      if (skip_existing)
-        added = sm->AddOrSkip(field, value, op_sp.ttl);
-      else
-        added = sm->AddOrUpdate(field, value, op_sp.ttl, op_sp.keepttl);
+      for (size_t i = 0; i < values.size(); i += 2) {
+        string_view field = values[i];
+        string_view value = values[i + 1];
+        if (skip_existing)
+          added = sm->AddOrSkip(field, value, op_sp.ttl);
+        else
+          added = sm->AddOrUpdate(field, value, op_sp.ttl, op_sp.keepttl);
 
-      created += unsigned(added);
-      if (skip_existing && added && !journal_args.empty())
-        journal_args.insert(journal_args.end(), {field, value});
-    }
+        created += unsigned(added);
+        if (skip_existing && added && !journal_args.empty())
+          journal_args.insert(journal_args.end(), {field, value});
+      }
+    });
   }
 
   op_args.shard->search_indices()->AddDoc(key, op_args.db_cntx, &pv);
@@ -908,12 +947,12 @@ void HGetGeneric(uint8_t getall_mask, CommandContext* cmd_cntx) {
     bool keyval = (getall_mask == (FIELDS | VALUES));
     res.reserve(hw.Length() * (keyval ? 2 : 1));
 
-    for (const auto& [key, value] : hw.Range()) {
+    hw.ForEach([&](string_view key, string_view value) {
       if (getall_mask & FIELDS)
         res.emplace_back(key);
       if (getall_mask & VALUES)
         res.emplace_back(value);
-    }
+    });
 
     return res;
   };
@@ -1587,35 +1626,52 @@ void CmdHRandField(CmdArgParser parser, CommandContext* cmd_cntx) {
     StringVec str_vec;
 
     if (pv.Encoding() == kEncodingStrMap2) {
-      StringMap* string_map = GetStringMap(pv, db_context);
-
-      if (!has_count) {
-        auto opt_pair = string_map->RandomPair();
-        if (opt_pair.has_value()) {
-          auto [key, value] = *opt_pair;
-          str_vec.emplace_back(key, sdslen(key));
-        }
-      } else {
-        size_t real_size = string_map->SizeSlow();
-        size_t actual_count =
-            (count >= 0) ? std::min(size_t(count), real_size) : size_t(-int64_t(count));
-        std::vector<sds> keys, vals;
-        if (real_size > 0 && actual_count > 0) {
-          if (count >= 0) {
-            string_map->RandomPairsUnique(actual_count, keys, vals, with_values);
+      // Appends the picks to str_vec and returns whether the map is empty.
+      auto pick = [&](auto* string_map) {
+        constexpr bool kIsOAH = is_same_v<decltype(string_map), OAHMap*>;
+        if (!has_count) {
+          if constexpr (kIsOAH) {
+            if (auto it = string_map->GetRandomMember(); it != string_map->end()) {
+              auto field = Key(it);
+              str_vec.emplace_back(GetKeyView(field));
+            }
           } else {
-            string_map->RandomPairs(actual_count, keys, vals, with_values);
+            auto opt_pair = string_map->RandomPair();
+            if (opt_pair.has_value()) {
+              auto [key, value] = *opt_pair;
+              str_vec.emplace_back(key, sdslen(key));
+            }
+          }
+        } else {
+          size_t real_size = string_map->SizeSlow();
+          size_t actual_count =
+              (count >= 0) ? std::min(size_t(count), real_size) : size_t(-int64_t(count));
+          std::vector<conditional_t<kIsOAH, string, sds>> keys, vals;
+          if (real_size > 0 && actual_count > 0) {
+            if (count >= 0) {
+              string_map->RandomPairsUnique(actual_count, keys, vals, with_values);
+            } else {
+              string_map->RandomPairs(actual_count, keys, vals, with_values);
+            }
+          }
+          for (size_t i = 0; i < keys.size(); ++i) {
+            if constexpr (kIsOAH) {
+              str_vec.push_back(std::move(keys[i]));
+              if (with_values)
+                str_vec.push_back(std::move(vals[i]));
+            } else {
+              str_vec.emplace_back(keys[i], sdslen(keys[i]));
+              if (with_values) {
+                str_vec.emplace_back(vals[i], sdslen(vals[i]));
+              }
+            }
           }
         }
-        for (size_t i = 0; i < keys.size(); ++i) {
-          str_vec.emplace_back(keys[i], sdslen(keys[i]));
-          if (with_values) {
-            str_vec.emplace_back(vals[i], sdslen(vals[i]));
-          }
-        }
-      }
+        return string_map->Empty();
+      };
 
-      if (string_map->Empty()) {  // Can happen if we use a TTL on hash members.
+      // Can happen if we use a TTL on hash members.
+      if (VisitMap(GetStringMap(pv, db_context), pick)) {
         DeleteCollectionIfEmpty(db_slice, db_context, key, pv);
         return facade::OpStatus::KEY_NOTFOUND;
       }
@@ -1733,7 +1789,7 @@ auto HSetFamily::LoadZiplistBlob(std::string_view blob, PrimeValue* pv) -> LoadB
   }
 
   if (lpBytes(lp) > server.max_listpack_map_bytes) {
-    StringMap* sm = ConvertToStrMap(lp);
+    void* sm = ConvertToStrMap(lp);
     lpFree(lp);
     pv->InitRobj(OBJ_HASH, kEncodingStrMap2, sm);
   } else {
@@ -1783,7 +1839,7 @@ auto HSetFamily::LoadListpackBlob(std::string_view blob, bool deep, PrimeValue* 
   }
 
   if (lpBytes(lp) > server.max_listpack_map_bytes) {
-    StringMap* sm = ConvertToStrMap(lp);
+    void* sm = ConvertToStrMap(lp);
     lpFree(lp);
     pv->InitRobj(OBJ_HASH, kEncodingStrMap2, sm);
   } else {
@@ -1794,14 +1850,16 @@ auto HSetFamily::LoadListpackBlob(std::string_view blob, bool deep, PrimeValue* 
   return LoadBlobResult::kSuccess;
 }
 
-StringMap* HSetFamily::ConvertToStrMap(uint8_t* lp) {
-  StringMap* sm = CompactObj::AllocateMR<StringMap>();
+void* HSetFamily::ConvertToStrMap(uint8_t* lp) {
+  void* map = NewStrMap();
 
   detail::ListpackWrap lw{lp};
-  sm->Reserve(lw.size());
-  for (const auto [key, value] : lw)
-    LOG_IF(ERROR, !sm->AddOrUpdate(key, value)) << "Internal error: duplicate key " << key;
-  return sm;
+  VisitMap(map, [&](auto* sm) {
+    sm->Reserve(lw.size());
+    for (const auto [key, value] : lw)
+      LOG_IF(ERROR, !sm->AddOrUpdate(key, value)) << "Internal error: duplicate key " << key;
+  });
+  return map;
 }
 
 OpResult<vector<long>> HSetFamily::ExpireFields(const OpArgs& op_args, string_view key,

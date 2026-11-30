@@ -14,6 +14,7 @@
 #include "absl/strings/str_cat.h"
 #include "base/logging.h"
 #include "common/dtoa.h"
+#include "core/oah_map.h"
 #include "core/overloaded.h"
 #include "core/search/ast_expr.h"
 #include "core/search/indices.h"
@@ -56,7 +57,7 @@ PreservedEntry ExtractListpack(PrimeValue& pv) {
   return PreservedEntry(lp, lpFree);
 }
 
-// Swap an sds entry in StringMap with a copy, returning the original as a shared_ptr.
+// Swap an entry in StringMap or OAHMap with a copy, returning the original as a shared_ptr.
 // The returned handle keeps the old data alive for deferred HNSW operations.
 // When a document is indexed by multiple search indices, they share the same PreservedEntry
 // so the original sds stays alive until all indices release it.
@@ -65,16 +66,20 @@ PreservedEntry ExtractField(PrimeValue& pv, string_view field) {
   if (pv.Encoding() != kEncodingStrMap2)
     return nullptr;
 
-  auto* sm = static_cast<StringMap*>(pv.RObjPtr());
-  auto it = sm->Find(field);
-  if (it == sm->end())
-    return nullptr;
-  string_view val(it->second, sdslen(it->second));
-  auto old = sm->AddOrExchange(field, val, /*ttl_sec=*/UINT32_MAX, /*keepttl=*/true);
-  if (!old)
-    return nullptr;
-  auto deleter = old.get_deleter();
-  return PreservedEntry(old.release(), deleter);
+  return VisitMap(pv.RObjPtr(), [field](auto* sm) -> PreservedEntry {
+    auto it = sm->Find(field);
+    if (it == sm->end())
+      return nullptr;
+    auto old = sm->AddOrExchange(field, Value(it), /*ttl_sec=*/UINT32_MAX, /*keepttl=*/true);
+    if (!old)
+      return nullptr;
+    if constexpr (is_same_v<decltype(sm), OAHMap*>) {
+      return make_shared<OwnedOAHPair>(std::move(old));
+    } else {
+      auto deleter = old.get_deleter();
+      return PreservedEntry(old.release(), deleter);
+    }
+  });
 }
 
 // Serves the recorded values, sorted by field name, of fields that had a TTL when the document was
@@ -629,11 +634,12 @@ bool ShardDocIndex::AddToIndices(DocId id, const DbContext& db_cntx, const Prime
     return true;
 
   ExpiringValues values;
-  auto* sm = static_cast<StringMap*>(pv.RObjPtr());
-  for (string_view field : content_fields_) {
-    if (auto it = sm->Find(field); it != sm->end() && it.HasExpiry())
-      values.emplace_back(field, string_view{it->second, sdslen(it->second)});
-  }
+  VisitMap(pv.RObjPtr(), [&](auto* sm) {
+    for (string_view field : content_fields_) {
+      if (auto it = sm->Find(field); it != sm->end() && it.HasExpiry())
+        values.emplace_back(field, Value(it));
+    }
+  });
   if (!values.empty())
     expiring_values_.insert_or_assign(id, std::move(values));
   return true;

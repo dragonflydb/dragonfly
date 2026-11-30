@@ -38,6 +38,7 @@ extern "C" {
 #include "core/cuckoo.h"
 #include "core/detail/listpack_wrap.h"
 #include "core/json/json_object.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/qlist.h"
 #include "core/sorted_map.h"
@@ -698,70 +699,76 @@ void RdbLoaderBase::OpaqueObjLoader::CreateHMap(const LoadTrace* ltrace) {
     lp = lpShrinkToFit(lp);
     pv_->InitRobj(OBJ_HASH, kEncodingListPack, lp);
   } else {
-    StringMap* string_map;
-    if (config_.append) {
-      // Note we always use StringMap when the object is being streamed.
-      if (!EnsureObjEncoding(OBJ_HASH, kEncodingStrMap2)) {
-        return;
-      }
-
-      string_map = static_cast<StringMap*>(pv_->RObjPtr());
-    } else {
-      string_map = CompactObj::AllocateMR<StringMap>();
-      string_map->set_time(MemberTimeSeconds(GetCurrentTimeMs()));
-
-      // Expand the map up front to avoid rehashing.
-      string_map->Reserve((config_.reserve > len) ? config_.reserve : len);
-    }
-
-    auto cleanup = absl::MakeCleanup([&] {
-      if (!config_.append) {
-        CompactObj::DeleteMR<StringMap>(string_map);
-      }
-    });
-    bool values_expired = false;
-    for (size_t i = 0; i < ltrace->arr.size(); i += increment) {
-      string_view key = ToSV(ltrace->arr[i].rdb_var, &buf1_);
-      string_view val = ToSV(ltrace->arr[i + 1].rdb_var, &buf2_);
-
-      if (ec_)
-        return;
-
-      uint32_t ttl_sec = UINT32_MAX;
-      if (increment == 3) {
-        int64_t ttl_time = -1;
-        string_view ttl_str = ToSV(ltrace->arr[i + 2].rdb_var, &buf3_);
-        if (!absl::SimpleAtoi(ttl_str, &ttl_time)) {
-          LOG(ERROR) << "Can't parse hashmap TTL for " << key << ", ttl='" << ttl_str
-                     << "', val=" << val;
-          ec_ = RdbError(errc::rdb_file_corrupted);
+    auto load = [&]<typename Map>() {
+      Map* string_map;
+      if (config_.append) {
+        // Note we always use a hash table when the object is being streamed.
+        if (!EnsureObjEncoding(OBJ_HASH, kEncodingStrMap2)) {
           return;
         }
 
-        if (ttl_time != -1) {
-          if (ttl_time <= string_map->time_now()) {
-            values_expired = true;
-            continue;
+        string_map = static_cast<Map*>(pv_->RObjPtr());
+      } else {
+        string_map = CompactObj::AllocateMR<Map>();
+        string_map->set_time(MemberTimeSeconds(GetCurrentTimeMs()));
+
+        // Expand the map up front to avoid rehashing.
+        string_map->Reserve((config_.reserve > len) ? config_.reserve : len);
+      }
+
+      auto cleanup = absl::MakeCleanup([&] {
+        if (!config_.append) {
+          CompactObj::DeleteMR<Map>(string_map);
+        }
+      });
+      bool values_expired = false;
+      for (size_t i = 0; i < ltrace->arr.size(); i += increment) {
+        string_view key = ToSV(ltrace->arr[i].rdb_var, &buf1_);
+        string_view val = ToSV(ltrace->arr[i + 1].rdb_var, &buf2_);
+
+        if (ec_)
+          return;
+
+        uint32_t ttl_sec = UINT32_MAX;
+        if (increment == 3) {
+          int64_t ttl_time = -1;
+          string_view ttl_str = ToSV(ltrace->arr[i + 2].rdb_var, &buf3_);
+          if (!absl::SimpleAtoi(ttl_str, &ttl_time)) {
+            LOG(ERROR) << "Can't parse hashmap TTL for " << key << ", ttl='" << ttl_str
+                       << "', val=" << val;
+            ec_ = RdbError(errc::rdb_file_corrupted);
+            return;
           }
 
-          ttl_sec = ttl_time - string_map->time_now();
+          if (ttl_time != -1) {
+            if (ttl_time <= string_map->time_now()) {
+              values_expired = true;
+              continue;
+            }
+
+            ttl_sec = ttl_time - string_map->time_now();
+          }
+        }
+
+        if (!string_map->AddOrSkip(key, val, ttl_sec)) {
+          LOG(ERROR) << "Duplicate hash field detected";
+          ec_ = RdbError(errc::rdb_file_corrupted);
+          return;
         }
       }
-
-      if (!string_map->AddOrSkip(key, val, ttl_sec)) {
-        LOG(ERROR) << "Duplicate hash field detected";
-        ec_ = RdbError(errc::rdb_file_corrupted);
+      if (string_map->Empty() && values_expired) {
+        ec_ = RdbError(errc::value_expired);
         return;
       }
-    }
-    if (string_map->Empty() && values_expired) {
-      ec_ = RdbError(errc::value_expired);
-      return;
-    }
-    if (!config_.append) {
-      pv_->InitRobj(OBJ_HASH, kEncodingStrMap2, string_map);
-    }
-    std::move(cleanup).Cancel();
+      if (!config_.append) {
+        pv_->InitRobj(OBJ_HASH, kEncodingStrMap2, string_map);
+      }
+      std::move(cleanup).Cancel();
+    };
+    if (g_use_oah_map)
+      load.template operator()<OAHMap>();
+    else
+      load.template operator()<StringMap>();
   }
 }
 

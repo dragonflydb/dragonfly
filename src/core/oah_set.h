@@ -135,19 +135,8 @@ inline oah::key::Decoded Key(OAHSet::iterator it) {
   return OAHSet::DecodeKey(*it);
 }
 
-inline std::string_view GetKeyView(std::string_view key) {
-  return key;
-}
-
 inline std::string_view GetKeyView(sds key) {
   return {key, sdslen(key)};
 }
-
-inline std::string_view GetKeyView(const oah::key::Decoded& key) {
-  return key.view();
-}
-
-inline std::string_view GetKeyView(oah::key::Decoded&&) = delete;
-inline std::string_view GetKeyView(const oah::key::Decoded&&) = delete;
 
 }  // namespace dfly

@@ -31,6 +31,7 @@ extern "C" {
 #include "core/cuckoo.h"
 #include "core/detail/bitpacking.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/page_usage/page_usage_stats.h"
 #include "core/qlist.h"
@@ -120,10 +121,10 @@ size_t MallocUsedHSet(unsigned encoding, void* ptr) {
   switch (encoding) {
     case kEncodingListPack:
       return zmalloc_usable_size(reinterpret_cast<uint8_t*>(ptr));
-    case kEncodingStrMap2: {
-      StringMap* sm = (StringMap*)ptr;
-      return sm->ObjMallocUsed() + sm->SetMallocUsed() + zmalloc_usable_size(ptr);
-    }
+    case kEncodingStrMap2:
+      return VisitMap(ptr, [ptr](auto* sm) {
+        return sm->ObjMallocUsed() + sm->SetMallocUsed() + zmalloc_usable_size(ptr);
+      });
   }
   LOG(DFATAL) << "Unknown set encoding type " << encoding;
   return 0;
@@ -233,7 +234,10 @@ size_t MallocUsedStream(stream* s) {
 inline void FreeObjHash(unsigned encoding, void* ptr) {
   switch (encoding) {
     case kEncodingStrMap2:
-      CompactObj::DeleteMR<StringMap>(ptr);
+      VisitMap(ptr, [](auto* sm) {
+        using T = std::remove_pointer_t<decltype(sm)>;
+        CompactObj::DeleteMR<T>(sm);
+      });
       break;
     case kEncodingListPack:
       lpFree((uint8_t*)ptr);
@@ -256,7 +260,7 @@ inline void FreeObjZset(unsigned encoding, void* ptr) {
   }
 }
 
-pair<void*, bool> DefragStrMap2(StringMap* sm, PageUsage* page_usage) {
+template <typename Map> pair<void*, bool> DefragStrMap2(Map* sm, PageUsage* page_usage) {
   bool realloced = false;
 
   for (auto it = sm->begin(); it != sm->end(); ++it)
@@ -306,7 +310,7 @@ pair<void*, bool> DefragHash(unsigned encoding, void* ptr, PageUsage* page_usage
 
     // StringMap supports re-allocation of it's internal nodes
     case kEncodingStrMap2: {
-      return DefragStrMap2((StringMap*)ptr, page_usage);
+      return VisitMap(ptr, [page_usage](auto* sm) { return DefragStrMap2(sm, page_usage); });
     }
 
     default:
@@ -703,7 +707,7 @@ size_t CompactObj::Size() const {
       if (enc == kEncodingListPack)
         return lpLength((uint8_t*)p) / 2;
       if (enc == kEncodingStrMap2)
-        return ((StringMap*)p)->UpperBoundSize();
+        return VisitMap(p, [](auto* sm) { return sm->UpperBoundSize(); });
       LOG(FATAL) << "Unexpected HASH encoding " << enc;
       return 0;
     }
@@ -864,7 +868,7 @@ void CompactObj::InitRobj(CompactObjType type, unsigned encoding, void* obj) {
 
 namespace {
 // Dispatches `fn` over the dense set/map backing this CompactObj for
-// kEncodingStrMap2. OBJ_HASH always uses StringMap (a DenseSet subclass);
+// kEncodingStrMap2. OBJ_HASH uses StringMap by default and OAHMap under --use_oah_map;
 // OBJ_SET uses StringSet by default and OAHSet under --use_oah_set.
 template <typename Fn> auto DispatchSetOrMap(const CompactObj& obj, Fn&& fn) {
   using R = decltype(fn(static_cast<DenseSet*>(nullptr)));
@@ -876,7 +880,7 @@ template <typename Fn> auto DispatchSetOrMap(const CompactObj& obj, Fn&& fn) {
   }
   if (obj.ObjType() == OBJ_SET)
     return VisitSet(obj.RObjPtr(), std::forward<Fn>(fn));
-  return fn(static_cast<DenseSet*>(obj.RObjPtr()));
+  return VisitMap(obj.RObjPtr(), std::forward<Fn>(fn));
 }
 }  // namespace
 
