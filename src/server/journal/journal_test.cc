@@ -1,5 +1,6 @@
 #include <absl/cleanup/cleanup.h>
 #include <absl/flags/reflection.h>
+#include <absl/strings/str_format.h>
 #include <absl/strings/str_join.h>
 #include <absl/strings/str_split.h>
 
@@ -14,11 +15,14 @@
 #include "server/common.h"
 #include "server/engine_shard_set.h"
 #include "server/journal/buffered_socket_writer.h"
+#include "server/journal/cmd_serializer.h"
 #include "server/journal/journal_slice.h"
 #include "server/journal/pending_buf.h"
 #include "server/journal/serializer.h"
 #include "server/journal/tx_executor.h"
 #include "server/journal/types.h"
+#include "server/namespaces.h"
+#include "server/rdb_save.h"
 #include "server/serializer_commons.h"
 #include "server/test_utils.h"
 #include "strings/human_readable.h"
@@ -288,6 +292,46 @@ TEST_F(BufferedSocketWriterTest, AbortOnWriteTimeout) {
     EXPECT_THAT(err.Format(), testing::HasSubstr("BufferedSocketWriter write operation timeout"));
     socket.Complete();
   });
+}
+
+class CmdSerializerTest : public BaseFamilyTest {};
+
+// 105 ten-byte members with a 100-byte chunk limit: ten full commands plus one partial.
+TEST_F(CmdSerializerTest, AggregatesUpToChunkSize) {
+  absl::FlagSaver fs;
+  SetTestFlag("num_shards", "1");
+  ResetService();
+
+  vector<string> members, pairs;
+  for (unsigned i = 0; i < 105; ++i) {
+    members.push_back(absl::StrFormat("m%09u", i));
+    pairs.push_back(absl::StrFormat("f%09u v%09u", i, i));
+  }
+  Run("sadd set " + absl::StrJoin(members, " "));
+  Run("rpush list " + absl::StrJoin(members, " "));
+  Run("hset hash " + absl::StrJoin(pairs, " "));
+  Run("sadd small a b c");
+
+  // A hash pair is 20 bytes, so a hash command holds 5 pairs.
+  struct Case {
+    string_view key;
+    unsigned type;
+    size_t expected;
+  };
+  for (const Case& c : {Case{"set", OBJ_SET, 11}, Case{"list", OBJ_LIST, 11},
+                        Case{"hash", OBJ_HASH, 21}, Case{"small", OBJ_SET, 1}}) {
+    SCOPED_TRACE(c.key);
+    size_t emitted = 0, reported = 0;
+    pp_->at(0)->Await([&] {
+      DbContext ctx{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()};
+      auto it = ctx.GetDbSlice(0).FindReadOnly(ctx, c.key, c.type);
+      ASSERT_TRUE(it.ok());
+      CmdSerializer serializer([&](string) { ++emitted; }, 100);
+      reported = serializer.SerializeEntry(0, c.key, it.value()->first, it.value()->second, 0);
+    });
+    EXPECT_EQ(emitted, c.expected);
+    EXPECT_EQ(reported, emitted);
+  }
 }
 
 void AddSetRecord(JournalSlice* slice, string_view value) {
