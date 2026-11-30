@@ -1890,12 +1890,18 @@ OpResult<pair<vector<string>, CompactObjType>> OpFetchContainerElements(const Op
   return std::make_pair(std::move(elements), obj_type);
 }
 
-// Fetches a BY or GET pattern value, nullopt for a missing or non-string key.
-OpResult<std::optional<string>> OpFetchStringValue(const OpArgs& op_args, std::string_view key) {
+// Fetches a BY or GET pattern value: the string at `key`, or `field` of the hash at `key`.
+// nullopt for a missing key or field, or a key of another type.
+OpResult<std::optional<string>> OpFetchStringValue(const OpArgs& op_args, std::string_view key,
+                                                   std::optional<std::string_view> field) {
   auto it = op_args.GetDbSlice().FindReadOnly(op_args.db_cntx, key);
-  if (!IsValid(it) || it->second.ObjType() != OBJ_STRING) {
+  CompactObjType expected_type = field ? OBJ_HASH : OBJ_STRING;
+  if (!IsValid(it) || it->second.ObjType() != expected_type) {
     return std::optional<string>{};
   }
+
+  if (field)
+    return HSetFamily::GetFieldValue(op_args, key, it->second, *field);
 
   auto value =
       ReadStringValue(op_args.db_cntx.db_index, key, it->second, op_args.shard->tiered_storage());
@@ -2004,6 +2010,51 @@ void ParseSortGet(CmdArgParser* parser, SortParams* params) {
   params->get_patterns.push_back(parser->Next<string_view>());
 }
 
+constexpr string_view kSortByCrossSlotErr =
+    "BY option of SORT denied in Cluster mode when keys formed by the pattern may be in different "
+    "slots.";
+constexpr string_view kSortGetCrossSlotErr =
+    "GET option of SORT denied in Cluster mode when keys formed by the pattern may be in different "
+    "slots.";
+
+// A BY or GET pattern forms a key by replacing its first '*' with an element. A non-empty
+// "->field" after the '*' selects a hash field of that key instead of a string value.
+struct SortPattern {
+  string_view prefix, suffix;
+  optional<string_view> field;
+
+  // nullopt for a pattern without '*', which forms no key.
+  static optional<SortPattern> Parse(string_view pattern) {
+    size_t star = pattern.find('*');
+    if (star == string_view::npos)
+      return nullopt;
+
+    string_view suffix = pattern.substr(star + 1);
+    optional<string_view> field;
+    if (size_t arrow = suffix.find("->"); arrow != string_view::npos && arrow + 2 < suffix.size()) {
+      field = suffix.substr(arrow + 2);
+      suffix = suffix.substr(0, arrow);
+    }
+    return SortPattern{pattern.substr(0, star), suffix, field};
+  }
+
+  string Key(string_view elem) const {
+    return absl::StrCat(prefix, elem, suffix);
+  }
+};
+
+// Returns the slot of the keys formed by a BY or GET pattern, nullopt if they may be in different
+// slots, i.e. no complete hashtag precedes the first wildcard. As in glob patterns, '?', '[' and
+// '\' count as wildcards besides '*'. A pattern without wildcards is hashed as a whole.
+optional<SlotId> PatternSlot(string_view pattern) {
+  string_view head = pattern.substr(0, pattern.find_first_of("*?[\\"));
+
+  // A complete hashtag before the wildcard is also the hashtag of every key formed by the pattern.
+  if (head.size() < pattern.size() && LockTagOptions::instance().Tag(head).size() == head.size())
+    return nullopt;
+  return KeySlot(head);
+}
+
 template <typename C> auto GetSortRange(const C& entries, const optional<SortBounds>& bounds) {
   auto start_it = entries.begin();
   auto end_it = entries.end();
@@ -2018,7 +2069,7 @@ template <typename C> auto GetSortRange(const C& entries, const optional<SortBou
 
 // Generic GET pattern fetcher that abstracts element access and result storage.
 // Handles pattern expansion, shard distribution, and parallel fetching.
-// Special pattern "#" returns the element value itself.
+// Special pattern "#" returns the element value itself, a pattern without '*' returns null.
 // Uses "read uncommitted" isolation - fetches values across shards without transaction guarantees.
 //
 // Template parameters:
@@ -2032,6 +2083,10 @@ OpStatus FetchGetPatternValues(const SortParams& params, const DbContext& db_cnt
                                ResultSetter set_result) {
   if (params.get_patterns.empty())
     return OpStatus::OK;
+
+  vector<optional<SortPattern>> parsed;
+  for (string_view pattern : params.get_patterns)
+    parsed.push_back(SortPattern::Parse(pattern));
 
   // Build a list of all external keys to fetch, organized by shard
   // Structure: keys_by_shard[shard_id] = [(elem_idx, pattern_idx, ext_key), ...]
@@ -2049,15 +2104,12 @@ OpStatus FetchGetPatternValues(const SortParams& params, const DbContext& db_cnt
       }
 
       // Build external key by replacing '*' with the actual element value
-      size_t star_pos = pattern.find('*');
-      string ext_key;
-      if (star_pos == std::string_view::npos) {
-        // No asterisk - use pattern as literal key
-        ext_key = string(pattern);
-      } else {
-        ext_key = absl::StrCat(pattern.substr(0, star_pos), get_element_key(elem_idx),
-                               pattern.substr(star_pos + 1));
+      if (!parsed[pattern_idx]) {
+        // A pattern without '*' forms no key to get
+        set_result(elem_idx, pattern_idx, nullopt);
+        continue;
       }
+      string ext_key = parsed[pattern_idx]->Key(get_element_key(elem_idx));
 
       ShardId sid = Shard(ext_key, shard_set->size());
       keys_by_shard[sid].emplace_back(elem_idx, pattern_idx, std::move(ext_key));
@@ -2068,7 +2120,8 @@ OpStatus FetchGetPatternValues(const SortParams& params, const DbContext& db_cnt
   return RunOnShards([&](EngineShard* shard) {
     ShardId sid = shard->shard_id();
     for (const auto& [elem_idx, pattern_idx, ext_key] : keys_by_shard[sid]) {
-      auto value = OpFetchStringValue({shard, nullptr, db_cntx}, ext_key);
+      auto value =
+          OpFetchStringValue({shard, nullptr, db_cntx}, ext_key, parsed[pattern_idx]->field);
       if (!value)
         return value.status();
       set_result(elem_idx, pattern_idx, std::move(*value));
@@ -2194,12 +2247,10 @@ OpStatus PopulateSortEntriesFromByPattern(const SortParams& params,
   DCHECK(params.by_pattern);
 
   vector<vector<pair<size_t, string>>> keys_by_shard(shard_set->size());
-  std::string_view pattern = *params.by_pattern;
-  size_t star_pos = pattern.find('*');
-  DCHECK_NE(star_pos, std::string_view::npos);
+  optional<SortPattern> pattern = SortPattern::Parse(*params.by_pattern);
+  DCHECK(pattern);
   for (size_t i = 0; i < raw_elements.size(); ++i) {
-    string ext_key =
-        absl::StrCat(pattern.substr(0, star_pos), raw_elements[i], pattern.substr(star_pos + 1));
+    string ext_key = pattern->Key(raw_elements[i]);
     ShardId sid = Shard(ext_key, shard_set->size());
     keys_by_shard[sid].emplace_back(i, std::move(ext_key));
   }
@@ -2210,7 +2261,8 @@ OpStatus PopulateSortEntriesFromByPattern(const SortParams& params,
     return std::visit(
         [&](auto& dest) -> OpStatus {
           for (const auto& [idx, ext_key] : keys_by_shard[sid]) {
-            auto external_value = OpFetchStringValue({shard, nullptr, db_cntx}, ext_key);
+            auto external_value =
+                OpFetchStringValue({shard, nullptr, db_cntx}, ext_key, pattern->field);
             if (!external_value)
               return external_value.status();
             auto& entry = dest[idx];
@@ -2279,6 +2331,19 @@ void SortGeneric(CmdArgParser parser, CommandContext* cmd_cntx, bool is_read_onl
     size_t star_count = rng::count(pattern, '*');
     if (star_count > 1) {
       return cmd_cntx->SendError(kSyntaxErr);
+    }
+  }
+
+  // The cluster slot check covers only the command's keys, so deny patterns that may form keys in
+  // other slots than the sorted key.
+  if (IsClusterEnabled()) {
+    SlotId slot = KeySlot(key);
+    if (params.by_pattern && PatternSlot(*params.by_pattern) != slot)
+      return cmd_cntx->SendError(kSortByCrossSlotErr);
+
+    for (string_view pattern : params.get_patterns) {
+      if (pattern != "#" && PatternSlot(pattern) != slot)
+        return cmd_cntx->SendError(kSortGetCrossSlotErr);
     }
   }
 

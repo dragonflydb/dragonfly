@@ -348,6 +348,10 @@ In real cluster mode (`--cluster_mode=yes`):
 - Multi-key commands and `MULTI/EXEC` blocks that span multiple slots return
   `-CROSSSLOT`. Lua scripts that touch multiple slots are likewise rejected (global-lock
   Lua scripts are not supported in cluster mode).
+- `SORT` and `SORT_RO` reject a `BY` pattern containing `*` and any `GET` pattern other
+  than `#`, unless all keys the pattern forms are in the sorted key's slot: a hash tag
+  must precede the first `*`, `?`, `[` or `\` (a pattern without them is hashed whole),
+  e.g. `SORT {u}ids BY {u}w_* GET {u}o_*->name`.
 
 `--cluster_mode=emulated` exposes the cluster commands on a single node that owns all
 16384 slots. In emulated mode `DFLYCLUSTER` is not available, global pub/sub still

@@ -34,6 +34,14 @@ StringMap* HSetFamily::ConvertToStrMap(uint8_t* lp) {
   return nullptr;
 }
 
+OpResult<std::optional<std::string>> HSetFamily::GetFieldValue(const OpArgs& op_args,
+                                                               std::string_view key,
+                                                               const PrimeValue& pv,
+                                                               std::string_view field) {
+  Fail();
+  return {};
+}
+
 void* SetFamily::ConvertToStrSet(const intset* is, size_t expected_len) {
   Fail();
   return nullptr;

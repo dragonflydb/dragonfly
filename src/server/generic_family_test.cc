@@ -2459,6 +2459,12 @@ TEST_F(GenericFamilyTest, SortBy) {
   Run({"set", "w_1", "30"});  // restore w_1
   // Sorted order: 3 (w_3=10), 2 (w_2=20), 1 (w_1=30). LIMIT 1 2 skips first, returns next 2
   ASSERT_THAT(Run({"sort", "list-1", "BY", "w_*", "LIMIT", "1", "2"}), RespElementsAre("2", "1"));
+
+  // hash field, a missing one sorts as 0
+  Run({"hset", "h_1", "w", "1"});
+  Run({"hset", "h_3", "w", "2"});
+  ASSERT_THAT(Run({"sort", "list-1", "BY", "h_*->w"}), RespElementsAre("2", "1", "3"));
+
   // multiple asterisks should result in syntax error
   ASSERT_THAT(Run({"sort", "list-1", "BY", "w_*_*"}), ErrArg("syntax error"));
 }
@@ -2503,8 +2509,17 @@ TEST_F(GenericFamilyTest, SortGet) {
   ASSERT_THAT(Run({"sort", "mylist", "GET", "obj_*", "STORE", "result"}), IntArg(3));
   ASSERT_THAT(Run({"lrange", "result", "0", "-1"}), RespElementsAre("first", "", "third"));
   Run({"hset", "obj_2", "f", "v"});
-  resp = Run({"sort", "mylist", "GET", "obj_*"});
-  ASSERT_THAT(resp, RespElementsAre("first", ArgType(RespExpr::NIL), "third"));
+
+  // "->field" after the '*' reads a hash field, null for a missing field or a non-hash key.
+  const auto kNil = ArgType(RespExpr::NIL);
+  resp = Run({"sort", "mylist", "GET", "obj_*", "GET", "obj_*->f", "GET", "obj_*->x"});
+  ASSERT_THAT(resp, RespElementsAre("first", kNil, kNil, kNil, "v", kNil, "third", kNil, kNil));
+  Run({"set", "obj_2->", "arrow"});  // an empty field is a part of the key name
+  ASSERT_THAT(Run({"sort", "mylist", "GET", "obj_*->"}), RespElementsAre(kNil, "arrow", kNil));
+  Run({"hsetex", "ttl_1", "100", "f", "alive"});
+  Run({"hsetex", "ttl_2", "1", "f", "v"});  // an expired field is null
+  AdvanceTime(2000);
+  ASSERT_THAT(Run({"sort", "mylist", "GET", "ttl_*->f"}), RespElementsAre("alive", kNil, kNil));
 
   // Restore obj_2 for further tests
   Run({"set", "obj_2", "second"});
@@ -2546,10 +2561,10 @@ TEST_F(GenericFamilyTest, SortGet) {
   resp = Run({"sort", "emptylist", "GET", "obj_*"});
   ASSERT_THAT(resp, ArrLen(0));
 
-  // Test 14: GET with literal pattern (no asterisk)
+  // Test 14: GET with literal pattern (no asterisk) forms no key and returns null
   Run({"set", "fixed_key", "fixed_value"});
   resp = Run({"sort", "mylist", "GET", "fixed_key"});
-  ASSERT_THAT(resp, RespElementsAre("fixed_value", "fixed_value", "fixed_value"));
+  ASSERT_THAT(resp, RespElementsAre(kNil, kNil, kNil));
 
   // Test 15: SORT_RO with GET
   resp = Run({"sort_ro", "mylist", "GET", "#", "GET", "obj_*"});

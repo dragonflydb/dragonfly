@@ -1754,6 +1754,22 @@ TEST_F(ClusterFamilyTest, ClusterCrossSlot) {
 
   EXPECT_EQ(Run({"MSET", "key{tag}", "value", "key2{tag}", "value2"}), "OK");
   EXPECT_THAT(Run({"MGET", "key{tag}", "key2{tag}"}), RespArray(ElementsAre("value", "value2")));
+
+  // SORT BY and GET patterns may only form keys in the slot of the sorted key.
+  constexpr string_view kByErr = "BY option of SORT denied in Cluster mode";
+  constexpr string_view kGetErr = "GET option of SORT denied in Cluster mode";
+  const auto kNil = ArgType(RespExpr::NIL);
+  Run({"RPUSH", "{a}list", "2", "1"});
+  Run({"MSET", "{a}w_1", "20", "{a}w_2", "10", "{a}o_2", "two"});
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "w_*{a}"}), ErrArg(kByErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "{b}w_*"}), ErrArg(kByErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "w_?{a}*"}), ErrArg(kByErr));
+  EXPECT_THAT(Run({"SORT_RO", "{a}list", "GET", "#", "GET", "{b}o_*"}), ErrArg(kGetErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "GET", "{b}fixed"}), ErrArg(kGetErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "GET", "[{a}fixed"}), ErrArg(kGetErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "{b}nosort"}), RespElementsAre("2", "1"));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "{a}w_*", "GET", "#", "GET", "{a}o_*", "GET", "{a}x"}),
+              RespElementsAre("2", "two", kNil, "1", kNil, kNil));
 }
 
 class ClusterFamilyEmulatedTest : public ClusterFamilyTest {

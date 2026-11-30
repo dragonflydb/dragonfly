@@ -1809,4 +1809,43 @@ OpResult<vector<long>> HSetFamily::ExpireFields(const OpArgs& op_args, string_vi
   return OpHExpire(op_args, key, ttl_sec, ExpireFlags::EXPIRE_ALWAYS, fields);
 }
 
+OpResult<optional<string>> HSetFamily::GetFieldValue(const OpArgs& op_args, string_view key,
+                                                     const PrimeValue& pv, string_view field) {
+  DCHECK_EQ(pv.ObjType(), OBJ_HASH);
+  auto find = [field](const HMapWrap& hw) -> optional<string> {
+    if (auto entry = hw.Find(field); entry)
+      return string{entry->second};
+    return nullopt;
+  };
+
+  if (pv.IsExternal() && !pv.IsCool()) {
+    using D = tiering::ListpackMapDecoder;
+    util::fb2::Future<OpResult<optional<string>>> fut;
+    auto read_cb = [fut, find](io::Result<D*> res) mutable {
+      if (res)
+        fut.Resolve(find(HMapWrap{res.value()->Get()}));
+      else
+        fut.Resolve(OpResult<optional<string>>{OpStatus::IO_ERROR});
+    };
+    op_args.shard->tiered_storage()->Read(std::make_pair(op_args.db_cntx.db_index, key),
+                                          pv.GetExternalSlice(), D{}, std::move(read_cb));
+    return fut.Get();
+  }
+
+  if (pv.Encoding() == kEncodingListPack)
+    return find(HMapWrap{pv, op_args.db_cntx});
+
+  // Skip expired fields without deleting them: this can run outside a transaction, where the
+  // hash must not change.
+  auto* sm = static_cast<StringMap*>(pv.RObjPtr());
+  const uint32_t prev_time = sm->time_now();
+  sm->set_time(0);  // disables lazy expiry
+  auto it = sm->Find(field);
+  sm->set_time(prev_time);
+  optional<string> value;
+  if (it != sm->end() && it.ExpiryTime() > MemberTimeSeconds(op_args.db_cntx.time_now_ms))
+    value.emplace(it->second, sdslen(it->second));
+  return value;
+}
+
 }  // namespace dfly
