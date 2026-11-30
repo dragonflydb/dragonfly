@@ -1357,9 +1357,11 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
     case GlobalState::TAKEN_OVER:
       // Only PING, admin commands, and all commands via admin connections are allowed
       // we prohibit even read commands, because read commands running in pipeline can take a while
-      // to send all data to a client which leads to fail in takeover
-      allowed_by_state =
-          dfly_cntx.conn()->IsPrivileged() || (cid.opt_mask() & CO::ADMIN) || cid.name() == "PING";
+      // to send all data to a client which leads to fail in takeover.
+      // Replayed commands have no connection and are rejected as well, so an incoming slot
+      // migration fails instead of writing data that the new master never receives.
+      allowed_by_state = (dfly_cntx.conn() && dfly_cntx.conn()->IsPrivileged()) ||
+                         (cid.opt_mask() & CO::ADMIN) || cid.name() == "PING";
       break;
     default:
       break;
@@ -1612,7 +1614,8 @@ DispatchResult Service::DispatchCommand(
 
   if ((res != DispatchResult::OK) && (res != DispatchResult::OOM)) {
     cmd_cntx->SendError("Internal Error");
-    dfly_cntx->conn()->MarkForClose();
+    if (auto* conn = dfly_cntx->conn(); conn /* replayed commands have no owner */)
+      conn->MarkForClose();
   }
 
   return res;

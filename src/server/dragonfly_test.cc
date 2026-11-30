@@ -27,6 +27,7 @@ extern "C" {
 #include "redis/redis_aux.h"
 #include "server/blocking_controller.h"
 #include "server/command_registry.h"
+#include "server/journal/executor.h"
 #include "server/journal/journal.h"
 #include "server/main_service.h"
 #include "server/server_state.h"
@@ -1299,6 +1300,40 @@ TEST_F(DflyEngineTest, ReplicaofRejectOnLoad) {
   RespExpr res = Run({"REPLICAOF", "localhost", "3779"});
 
   ASSERT_THAT(res, ErrArg("LOADING Dragonfly is loading the dataset in memory"));
+}
+
+// Runs a command the way replication and slot migration replay it, without a client connection.
+static facade::DispatchResult Replay(ProactorPool* pp, Service* service,
+                                     initializer_list<string_view> args) {
+  return pp->at(0)->Await([&] {
+    JournalExecutor executor{service};
+    journal::ParsedEntry::CmdData cmd{args.begin(), args.end(), args.size()};
+    return executor.Execute(0, cmd);
+  });
+}
+
+// Replayed commands have no connection to check for privileges, so TAKEN_OVER rejects their writes.
+TEST_F(DflyEngineTest, ReplayWhenTakenOver) {
+  service_->SwitchState(GlobalState::ACTIVE, GlobalState::TAKEN_OVER);
+  auto set_res = Replay(pp_.get(), service_.get(), {"set", "foo", "bar"});
+  auto ping_res = Replay(pp_.get(), service_.get(), {"ping"});
+  service_->SwitchState(GlobalState::TAKEN_OVER, GlobalState::ACTIVE);
+
+  EXPECT_EQ(set_res, facade::DispatchResult::ERROR);
+  EXPECT_EQ(ping_res, facade::DispatchResult::OK);
+  EXPECT_THAT(Run({"exists", "foo"}), IntArg(0));
+}
+
+// A replayed command that throws fails without closing a connection, since it has none.
+TEST_F(DflyEngineTest, ReplayHandlerThrows) {
+  auto handler = [](facade::CmdArgParser, CommandContext* cmd_cntx) {
+    cmd_cntx->SendOk();  // debug builds check that every command replies
+    throw std::runtime_error("handler failure");
+  };
+  std::move(*service_->mutable_registry()->Find("SET")).SetHandler(handler);
+
+  EXPECT_EQ(Replay(pp_.get(), service_.get(), {"set", "foo", "bar"}),
+            facade::DispatchResult::ERROR);
 }
 
 // TODO: to test transactions with a single shard since then all transactions become local.
