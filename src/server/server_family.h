@@ -349,7 +349,8 @@ class ServerFamily {
   void AofCheckpointScheduling();
 
   // Saves an AOF-owned base and commits it as the next checkpoint. Blocks until it finishes.
-  GenericError DoAofCheckpoint();
+  // ignore_state lets it run while LOADING.
+  GenericError DoAofCheckpoint(bool ignore_state = false);
 
   void SendInvalidationMessages() const;
 

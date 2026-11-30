@@ -1360,8 +1360,10 @@ enum class AofResumeResult : uint8_t {
 };
 
 // Loads the manifest's base, replays the log on top and resumes it. The caller holds LOADING.
+// Sets needs_checkpoint as ReplayAof() does.
 AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service* service,
-                          const AofRestoreState* restore, const AofLoadFn& load) {
+                          const AofRestoreState* restore, const AofLoadFn& load,
+                          bool* needs_checkpoint) {
   if (error_code ec = CollectAofGarbage(dir, manifest); ec)
     ErrorAndExit(absl::StrCat("failed to remove stale AOF files: ", ec.message()));
 
@@ -1379,7 +1381,9 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
   if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
     return AofResumeResult::kStopped;
   vector<AofResume> resume;
-  if (error_code ec = ReplayAof(dir, manifest, service, &restore->cancel, &resume); ec) {
+  if (error_code ec =
+          ReplayAof(dir, manifest, service, &restore->cancel, &resume, needs_checkpoint);
+      ec) {
     if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
       return AofResumeResult::kStopped;
     if (ec != errc::operation_canceled)
@@ -1412,6 +1416,10 @@ struct AofBase {
 
   // A shutdown stopped the restore: nothing was appended and no streamer runs.
   bool cancelled = false;
+
+  // The replayed logs disagree on a global command: a checkpoint must cover the data before any
+  // write is logged.
+  bool needs_checkpoint = false;
 };
 
 // How startup restores the AOF, decided before the server listens.
@@ -1499,7 +1507,7 @@ AofBase RunAof(const string& dir, const AofStartPlan& plan, Service* service,
       base.rebasing = true;
       break;
     case AofStartPlan::Kind::kResume:
-      switch (ResumeAof(dir, plan.manifest, service, restore, load)) {
+      switch (ResumeAof(dir, plan.manifest, service, restore, load, &base.needs_checkpoint)) {
         case AofResumeResult::kResumed:
           base_path = plan.manifest.base_path;
           break;
@@ -1935,6 +1943,16 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
             data->aof_base_size = base.size;
             data->aof_rebase = base.rebasing ? AofRebase::kSyncing : AofRebase::kNone;
           });
+
+          // Still LOADING, so no client write is logged before the base covers the replayed data.
+          // A failure exits: nothing was appended yet, so the next start replays and retries.
+          if (base.needs_checkpoint) {
+            LOG(INFO) << "AOF logs disagree on a global command: taking a checkpoint";
+            if (GenericError ec = DoAofCheckpoint(/*ignore_state=*/true);
+                ec && ServerState::tlocal()->gstate() != GlobalState::SHUTTING_DOWN) {
+              ErrorAndExit(absl::StrCat("AOF checkpoint after replay failed: ", ec.Format()));
+            }
+          }
           aof_checkpoint_fb_ = service_.proactor_pool().GetNextProactor()->LaunchFiber(
               "aof_checkpoint", [this] { AofCheckpointScheduling(); });
           service_.RemoveLoadingState();
@@ -2358,7 +2376,7 @@ void ServerFamily::StartAofRebaseCheckpoint() {
     aof_checkpoint_wake_.Notify();
 }
 
-GenericError ServerFamily::DoAofCheckpoint() {
+GenericError ServerFamily::DoAofCheckpoint(bool ignore_state) {
 #ifdef __linux__
   // A failure before the save starts is a failed checkpoint too; the save records its own.
   auto fail = [this](GenericError ec) {
@@ -2388,7 +2406,7 @@ GenericError ServerFamily::DoAofCheckpoint() {
   CHECK_NOTNULL(cid);
   boost::intrusive_ptr<Transaction> trans(new Transaction{cid});
   trans->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
-  DoSaveCheckAndStartOpts opts{.aof_owned_base = true};
+  DoSaveCheckAndStartOpts opts{.ignore_state = ignore_state, .aof_owned_base = true};
   if (GenericError ec = DoSaveCheckAndStart(SaveCmdOptions{true, {}, basename}, trans.get(), opts);
       ec) {
     return ec;
