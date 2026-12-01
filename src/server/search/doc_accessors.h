@@ -19,8 +19,6 @@
 
 namespace dfly {
 
-class StringMap;
-
 // Document accessors allow different types (json/hset) to be hidden
 // behind a document interface for quering fields and serializing.
 // Field string_view's are only valid until the next is requested.
@@ -48,16 +46,15 @@ struct ListPackAccessor : public BaseAccessor {
   detail::ListpackWrap lw_;
 };
 
-// Accessor for hashes stored with StringMap.
+// Accessor for hashes stored with StringMap or OAHMap (see VisitMap).
 // If cleanup context is supplied, the destructor deletes the underlying key
 // when the StringMap becomes empty (e.g. from lazy field expiry during
 // Serialize).  This keeps post-access cleanup out of search logic.
 struct StringMapAccessor : public BaseAccessor {
-  explicit StringMapAccessor(StringMap* hset) : hset_{hset} {
+  explicit StringMapAccessor(void* hset) : hset_{hset} {
   }
 
-  StringMapAccessor(StringMap* hset, std::string cleanup_key, DbContext db_cntx,
-                    const PrimeValue* pv)
+  StringMapAccessor(void* hset, std::string cleanup_key, DbContext db_cntx, const PrimeValue* pv)
       : hset_{hset}, cleanup_key_{std::move(cleanup_key)}, db_cntx_{db_cntx}, cleanup_pv_{pv} {
   }
 
@@ -67,7 +64,7 @@ struct StringMapAccessor : public BaseAccessor {
   SearchDocData SerializeAll() const override;
 
  private:
-  StringMap* hset_;
+  void* hset_;  // StringMap* or OAHMap*
   // Cleanup state (empty key means no cleanup requested).
   std::string cleanup_key_;
   DbContext db_cntx_{};

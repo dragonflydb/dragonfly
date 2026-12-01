@@ -10,6 +10,7 @@
 
 #include "core/dense_set.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/qlist.h"
 #include "strings/human_readable.h"
@@ -288,9 +289,9 @@ __thread AsyncDeleter::ClearNode* AsyncDeleter::head_ = nullptr;
 
 // ClearStep returns the next cursor; the table is empty when it equals the
 // underlying entries-vector size. DenseSet exposes that as BucketCount();
-// OAHSet exposes it as Capacity() (BucketCount() omits displacement slots).
+// OAHSet and OAHMap expose it as Capacity() (BucketCount() omits displacement slots).
 template <typename Set> uint32_t ClearStepEnd(Set* s) {
-  if constexpr (std::is_same_v<Set, OAHSet>)
+  if constexpr (std::is_same_v<Set, OAHSet> || std::is_same_v<Set, OAHMap>)
     return s->Capacity();
   else
     return s->BucketCount();
@@ -2268,11 +2269,10 @@ void DbSlice::PerformDeletionAtomic(PrimeIterator del_it, string_view key, DbTab
     };
     void* obj_ptr = pv.RObjPtr();
     pv.SetRObjPtr(nullptr);
-    // SET dispatches via VisitSet (StringSet/OAHSet); HASH is always StringMap (DenseSet-derived).
     if (obj_type == OBJ_SET)
       VisitSet(obj_ptr, schedule);
     else
-      schedule(static_cast<DenseSet*>(obj_ptr));
+      VisitMap(obj_ptr, schedule);
   }
 
   if (slot) {

@@ -323,7 +323,8 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     return oah::key::Decode(e.StoredKey());
   }
 
-  // Iterator to a uniformly random non-empty entry, or end() if empty (SPOP/SRANDMEMBER).
+  // Iterator to a random live entry, or end() if empty (SPOP/SRANDMEMBER). Every live entry can be
+  // returned, though not with equal probability.
   iterator GetRandomMember() {
     if (entries_.empty() || size_ == 0)
       return end();
@@ -331,20 +332,23 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     static thread_local absl::InsecureBitGen rng;
     const uint64_t random = rng();
 
-    // Consume one random word from high to low: bucket, main/extension selector, then position.
+    // Consume one random word from high to low: slot, main/extension selector, then position.
+    // The slot spans all of entries_, not just the home buckets: a table holds up to
+    // kOverloadFactor entries per bucket, so displaced entries would otherwise always be shadowed
+    // by an earlier live slot.
     const uint32_t n = entries_.size();
-    const uint32_t start = BucketId(random, capacity_log_);
-    const uint64_t selector_mask = uint64_t{1} << (63 - capacity_log_);
-    const bool pick_main = (random & selector_mask) != 0;
-    const uint32_t position = static_cast<uint32_t>(random & (selector_mask - 1));
+    const uint32_t start = static_cast<uint32_t>(((random >> 32) * n) >> 32);
+    const bool pick_main = (random & (uint64_t{1} << 31)) != 0;
+    const uint32_t position = static_cast<uint32_t>(random) & ((1u << 31) - 1);
 
     if (!pick_main) {
-      const uint32_t extension = GetExtensionPoint(start);
+      // Slots past the home buckets hold entries of the last buckets, so use their extension.
+      const uint32_t extension = GetExtensionPoint(std::min(start, BucketCount() - 1));
       if (auto it = PickFromBucket(extension, position); it != end())
         return it;
     }
 
-    // Return the sampled main entry, or the first live physical bucket after it. An absent
+    // Return the sampled entry, or the first live physical bucket after it. An absent
     // extension also falls back here so a non-empty table still produces a member.
     if (auto it = ScanRange(start, n, position); it != end())
       return it;

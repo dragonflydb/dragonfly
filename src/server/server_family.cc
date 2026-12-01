@@ -45,6 +45,7 @@ extern "C" {
 #include "base/logging.h"
 #include "core/compact_object.h"
 #include "core/dense_set.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "facade/cmd_arg_parser.h"
 #include "facade/dragonfly_connection.h"
@@ -3135,8 +3136,8 @@ void ServerFamily::Shrink(facade::CmdArgParser parser, CommandContext* cmd_cntx)
   auto cb = [key](Transaction* t, EngineShard* shard) -> OpResult<int64_t> {
     auto& db_slice = t->GetDbSlice(shard->shard_id());
 
-    // SET with --use_oah_set uses OAHSet; HASH (StringMap) and SET-without-OAH
-    // (StringSet) both inherit DenseSet, so the original code path covers them.
+    // SET with --use_oah_set uses OAHSet and HASH with --use_oah_map uses OAHMap; otherwise
+    // StringSet and StringMap both inherit DenseSet, so the original code path covers them.
     auto shrink = [&]<typename Set>() -> OpResult<int64_t> {
       // First, do a read-only check: validate type/encoding and decide whether
       // shrink is needed.  This avoids bumping the key version, firing WATCH
@@ -3188,7 +3189,7 @@ void ServerFamily::Shrink(facade::CmdArgParser parser, CommandContext* cmd_cntx)
       // delta. DenseSet buckets are DensePtr (pointer-sized); OAHSet buckets are
       // OAHEntry-sized and the entries vector includes displacement slots.
       auto bucket_bytes = [](Set* s) -> size_t {
-        if constexpr (std::is_same_v<Set, OAHSet>)
+        if constexpr (std::is_same_v<Set, OAHSet> || std::is_same_v<Set, OAHMap>)
           return size_t{s->Capacity()} * sizeof(uint64_t);
         else
           return s->BucketCount() * sizeof(void*);
@@ -3212,14 +3213,18 @@ void ServerFamily::Shrink(facade::CmdArgParser parser, CommandContext* cmd_cntx)
       return bytes_before - bytes_after;
     };
 
-    bool use_oah;
+    unsigned obj_type;
     {
       auto it = db_slice.FindReadOnly(t->GetDbContext(), key);
       if (!IsValid(it))
         return OpStatus::KEY_NOTFOUND;
-      use_oah = it->second.ObjType() == OBJ_SET && g_use_oah_set;
+      obj_type = it->second.ObjType();
     }
-    return use_oah ? shrink.template operator()<OAHSet>() : shrink.template operator()<DenseSet>();
+    if (obj_type == OBJ_SET && g_use_oah_set)
+      return shrink.template operator()<OAHSet>();
+    if (obj_type == OBJ_HASH && g_use_oah_map)
+      return shrink.template operator()<OAHMap>();
+    return shrink.template operator()<DenseSet>();
   };
 
   OpResult<int64_t> result = cmd_cntx->tx()->ScheduleSingleHopT(std::move(cb));

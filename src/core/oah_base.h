@@ -261,4 +261,18 @@ inline Decoded Decode(const Stored& stored) {
 }  // namespace key
 
 }  // namespace oah
+
+// Logical key views for the Key() helpers of OAH containers and their legacy counterparts. A
+// Decoded must outlive its view, so temporaries are rejected.
+inline std::string_view GetKeyView(std::string_view key) {
+  return key;
+}
+
+inline std::string_view GetKeyView(const oah::key::Decoded& key) {
+  return key.view();
+}
+
+inline std::string_view GetKeyView(oah::key::Decoded&&) = delete;
+inline std::string_view GetKeyView(const oah::key::Decoded&&) = delete;
+
 }  // namespace dfly

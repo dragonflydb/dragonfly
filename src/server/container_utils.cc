@@ -6,6 +6,7 @@
 #include "base/flags.h"
 #include "base/logging.h"
 #include "core/detail/listpack_wrap.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/qlist.h"
 #include "core/sorted_map.h"
@@ -316,23 +317,28 @@ bool IterateMap(const PrimeValue& pv, const IterateKVFunc& func, bool allow_yiel
       }
     }
   } else {
-    StringMap* sm = static_cast<StringMap*>(pv.RObjPtr());
-    for (const auto& k_v : *sm) {
-      YieldLongIteration(allow_yield);
-      if (!func(ContainerEntry{k_v.first, sdslen(k_v.first)},
-                ContainerEntry{k_v.second, sdslen(k_v.second)})) {
-        finished = false;
-        break;
+    VisitMap(pv.RObjPtr(), [&](auto* map) {
+      for (auto it = map->begin(); it != map->end(); ++it) {
+        YieldLongIteration(allow_yield);
+        // `key` owns the decoded bytes for OAH-encoded fields, as in IterateSet.
+        auto key = Key(it);
+        const std::string_view key_view = GetKeyView(key);
+        const std::string_view value = Value(it);
+        if (!func(ContainerEntry{key_view.data(), key_view.size()},
+                  ContainerEntry{value.data(), value.size()})) {
+          finished = false;
+          break;
+        }
       }
-    }
+    });
   }
   return finished;
 }
 
-StringMap* GetStringMap(const PrimeValue& pv, const DbContext& db_context) {
+void* GetStringMap(const PrimeValue& pv, const DbContext& db_context) {
   DCHECK_EQ(pv.Encoding(), kEncodingStrMap2);
   pv.SetMemberTime(MemberTimeSeconds(db_context.time_now_ms));
-  return static_cast<StringMap*>(pv.RObjPtr());
+  return pv.RObjPtr();
 }
 
 OpResult<string> RunCbOnFirstNonEmptyBlocking(Transaction* trans, int req_obj_type,

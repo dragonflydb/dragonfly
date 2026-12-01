@@ -14,6 +14,7 @@
 #include "core/oah_base.h"
 #include "core/oah_pair.h"
 #include "core/oah_table.h"
+#include "core/string_map.h"
 
 namespace dfly {
 
@@ -225,5 +226,35 @@ class OAHMap : public OAHTable<OAHPair> {
     return true;
   }
 };
+
+// Snapshot of --use_oah_map captured once at startup.
+inline bool g_use_oah_map = false;
+
+// Dispatches a generic lambda over the runtime-selected map type (StringMap or OAHMap) backing
+// kEncodingStrMap2 HASHes; both expose the same surface.
+template <typename Fn> auto VisitMap(void* ptr, Fn&& fn) {
+  return g_use_oah_map ? fn(static_cast<OAHMap*>(ptr)) : fn(static_cast<StringMap*>(ptr));
+}
+
+// Current field from either iterator type. As with Key(OAHSet::iterator), callers keep the returned
+// object alive while using GetKeyView().
+inline std::string_view Key(StringMap::iterator it) {
+  sds s = it->first;
+  return {s, sdslen(s)};
+}
+
+inline oah::key::Decoded Key(OAHMap::iterator it) {
+  return OAHMap::DecodeKey(*it);
+}
+
+// Current value from either iterator type; valid until the field is modified or removed.
+inline std::string_view Value(StringMap::iterator it) {
+  sds s = it->second;
+  return {s, sdslen(s)};
+}
+
+inline std::string_view Value(OAHMap::iterator it) {
+  return (*it).Value();
+}
 
 }  // namespace dfly

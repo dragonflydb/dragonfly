@@ -62,6 +62,7 @@ ABSL_DECLARE_FLAG(std::string, dir);
 #include "io/proc_reader.h"
 #include "server/common.h"
 #include "server/generic_family.h"
+#include "server/hset_family.h"
 #include "server/main_service.h"
 #include "server/server_family.h"
 #include "server/set_family.h"
@@ -1302,6 +1303,7 @@ Usage: dragonfly [FLAGS]
 
   dfly::max_memory_limit = absl::GetFlag(FLAGS_maxmemory);
   dfly::InitSetFamilyFlags();
+  dfly::InitHSetFamilyFlags();
 
   if (dfly::max_memory_limit == 0) {
     LOG(INFO) << "maxmemory has not been specified. Deciding myself....";

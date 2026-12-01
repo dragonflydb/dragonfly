@@ -1230,6 +1230,22 @@ TEST_F(OAHSetTest, GetRandomMemberSkipsExpired) {
   EXPECT_EQ(ss_->BucketCount(), 64u);
 }
 
+TEST_F(OAHSetTest, GetRandomMemberReachesAll) {
+  // At kOverloadFactor load there are more members than home buckets, so many of them sit in
+  // displaced slots; each of them must still be returned.
+  constexpr size_t kNum = 32;
+  for (size_t i = 0; i < kNum; ++i)
+    EXPECT_TRUE(ss_->Add(absl::StrCat("m", i)));
+
+  std::unordered_set<string> seen;
+  for (size_t i = 0; i < 10000 && seen.size() < kNum; ++i) {
+    auto it = ss_->GetRandomMember();
+    ASSERT_NE(it, ss_->end());
+    seen.insert(KeyOf(*it));
+  }
+  EXPECT_EQ(seen.size(), kNum);
+}
+
 TEST_F(OAHSetTest, AddManyKeepTtlFalseSetsExpirationUsed) {
   // Regression: adding TTL to an existing member via AddMany(keepttl=false) must mark
   // expiration_used_ true — otherwise RDB save will skip TTL serialization for the entry.

@@ -11,10 +11,11 @@
 #include "server/table.h"
 namespace dfly {
 
-class StringMap;
-
 using facade::OpResult;
 using facade::OpStatus;
+
+// Captures the selected HASH implementation after command-line flags have been parsed.
+void InitHSetFamilyFlags();
 
 class HSetFamily {
  public:
@@ -23,8 +24,9 @@ class HSetFamily {
   static LoadBlobResult LoadZiplistBlob(std::string_view blob, PrimeValue* pv);
   static LoadBlobResult LoadListpackBlob(std::string_view blob, bool deep, PrimeValue* pv);
 
-  // Does not free lp.
-  static StringMap* ConvertToStrMap(uint8_t* lp);
+  // Does not free lp. The returned pointer is StringMap* if --use_oah_map is false, or OAHMap*
+  // if it is true. Callers store it as a void* in CompactObj and dispatch via dfly::VisitMap.
+  static void* ConvertToStrMap(uint8_t* lp);
 
   // Apply FIELDEXPIRE to a hash, including empty-key cleanup and absolute-deadline journaling.
   static OpResult<std::vector<long>> ExpireFields(const OpArgs& op_args, std::string_view key,
