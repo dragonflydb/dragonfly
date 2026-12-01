@@ -6,56 +6,60 @@
 
 #include "core/oah_set.h"
 #include "core/string_map.h"
-#include "core/string_set.h"
+#include "server/common.h"
 #include "server/container_utils.h"
-#include "server/db_slice.h"
-#include "server/engine_shard.h"
 #include "server/engine_shard_set.h"
 #include "server/journal/serializer.h"
 #include "server/rdb_save.h"
-#include "server/tiered_storage.h"
 
 namespace dfly {
 
 namespace {
 using namespace std;
 
+// Emits `key member...` argument lists of up to max_agg_bytes; the remainder on destruction.
 class CommandAggregator {
  public:
   using WriteCmdCallback = std::function<void(absl::Span<const string_view>)>;
 
   CommandAggregator(string_view key, WriteCmdCallback cb, size_t max_agg_bytes)
-      : key_(key), cb_(std::move(cb)), max_aggragation_bytes_(max_agg_bytes) {
+      : key_(key), cb_(std::move(cb)), max_agg_bytes_(max_agg_bytes) {
   }
 
   ~CommandAggregator() {
-    CommitPending();
+    Commit();
   }
 
-  enum class CommitMode : uint8_t { kAuto, kNoCommit };
+  void Add(string arg) {
+    Push(std::move(arg));
+    CommitIfFull();
+  }
 
-  void AddArg(string arg, CommitMode commit_mode = CommitMode::kAuto) {
-    agg_bytes_ += arg.size();
-    members_.push_back(std::move(arg));
-
-    if (commit_mode != CommitMode::kNoCommit && agg_bytes_ >= max_aggragation_bytes_) {
-      CommitPending();
-    }
+  // Keeps a field and its value (or a score and its member) in the same command.
+  void AddPair(string first, string second) {
+    Push(std::move(first));
+    Push(std::move(second));
+    CommitIfFull();
   }
 
  private:
-  void CommitPending() {
-    if (members_.empty()) {
-      return;
-    }
+  void Push(string arg) {
+    agg_bytes_ += arg.size();
+    members_.push_back(std::move(arg));
+  }
 
-    args_.clear();
-    args_.reserve(members_.size() + 1);
-    args_.push_back(key_);
-    for (string_view member : members_) {
-      args_.push_back(member);
-    }
-    cb_(args_);
+  void CommitIfFull() {
+    if (agg_bytes_ >= max_agg_bytes_)
+      Commit();
+  }
+
+  void Commit() {
+    if (members_.empty())
+      return;
+
+    absl::InlinedVector<string_view, 16> args{key_};
+    args.insert(args.end(), members_.begin(), members_.end());
+    cb_(args);
     members_.clear();
     agg_bytes_ = 0;
   }
@@ -63,9 +67,24 @@ class CommandAggregator {
   string_view key_;
   WriteCmdCallback cb_;
   vector<string> members_;
-  absl::InlinedVector<string_view, 5> args_;
   size_t agg_bytes_ = 0;
-  size_t max_aggragation_bytes_;
+  size_t max_agg_bytes_;
+};
+
+// Disables lazy member expiry while serializing (same as rdb_save.cc), under the bucket lock.
+class MemberTimeGuard {
+ public:
+  explicit MemberTimeGuard(const PrimeValue& pv) : pv_(pv), prev_time_(pv.MemberTime()) {
+    pv.SetMemberTime(0);
+  }
+
+  ~MemberTimeGuard() {
+    pv_.SetMemberTime(prev_time_);
+  }
+
+ private:
+  const PrimeValue& pv_;
+  uint32_t prev_time_;
 };
 
 // HSETEX and SADDEX reject deadlines beyond kMaxExpireDeadlineSec, but an RDB load can set them.
@@ -81,57 +100,54 @@ uint32_t CapMemberDeadline(string_view key, uint32_t deadline, uint32_t now) {
 }  // namespace
 
 CmdSerializer::CmdSerializer(FlushSerialized cb, size_t max_serialization_buffer_size)
-    : cb_(std::move(cb)), max_serialization_buffer_size_(max_serialization_buffer_size) {
-  serializer_ = std::make_unique<RdbSerializer>(GetDefaultCompressionMode());
+    : cb_(std::move(cb)),
+      max_serialization_buffer_size_(max_serialization_buffer_size),
+      serializer_(make_unique<RdbSerializer>(GetDefaultCompressionMode())) {
 }
 
-size_t CmdSerializer::SerializeEntry(DbIndex db_index, string_view key, const PrimeKey& pk,
-                                     const PrimeValue& pv, uint64_t expire_ms) {
+CmdSerializer::~CmdSerializer() = default;
+
+void CmdSerializer::SerializeEntry(DbIndex db_index, const PrimeKey& pk, const PrimeValue& pv,
+                                   uint64_t expire_ms) {
   DCHECK(!pv.IsExternal());  // Delayed entries are handled separately
 
-  // We send RESTORE commands objects we don't support breaking.
-  bool use_restore_serialization = true;
-  size_t commands = 1;
+  // Local scratch: the write callback can yield and another fiber may serialize meanwhile.
+  string key_buf;
+  string_view key = pk.GetSlice(&key_buf);
   switch (pv.ObjType()) {
     case OBJ_SET:
-      commands = SerializeSet(db_index, key, pv);
-      use_restore_serialization = false;
+      SerializeSet(db_index, key, pv);
       break;
     case OBJ_ZSET:
-      commands = SerializeZSet(db_index, key, pv);
-      use_restore_serialization = false;
+      SerializeZSet(db_index, key, pv);
       break;
     case OBJ_HASH:
-      commands = SerializeHash(db_index, key, pv);
-      use_restore_serialization = false;
+      SerializeHash(db_index, key, pv);
       break;
     case OBJ_LIST:
-      commands = SerializeList(db_index, key, pv);
-      use_restore_serialization = false;
+      SerializeList(db_index, key, pv);
       break;
+
+    // SET carries the expiry.
     case OBJ_STRING:
-      commands = SerializeString(db_index, key, pv, expire_ms);
-      use_restore_serialization = false;
-      // reset expire_ms to skip it in SerializeExpireIfNeeded
+      SerializeString(db_index, key, pv, expire_ms);
       expire_ms = 0;
       break;
-    case OBJ_STREAM:
-    case OBJ_JSON:
-    case OBJ_SBF:
+
+    // Types we don't split are sent as RESTORE, which carries the expiry and STICK.
     default:
-      // These types are unsupported wrt splitting huge values to multiple commands, so we send
-      // them as a RESTORE command.
-      break;
+      SerializeRestore(db_index, key, pk, pv, expire_ms);
+      return;
   }
 
-  if (use_restore_serialization) {
-    // RESTORE sets STICK and EXPIRE as part of the command.
-    SerializeRestore(db_index, key, pk, pv, expire_ms);
-  } else {
-    SerializeStickIfNeeded(db_index, key, pk);
-    SerializeExpireIfNeeded(db_index, key, expire_ms);
-  }
-  return commands;
+  SerializeStickIfNeeded(db_index, key, pk);
+  SerializeExpireIfNeeded(db_index, key, expire_ms);
+}
+
+CmdSerializer::ArgsCallback CmdSerializer::Emitter(DbIndex db_index, string_view cmd) {
+  return [this, db_index, cmd](absl::Span<const string_view> args) {
+    SerializeCommand(db_index, cmd, args);
+  };
 }
 
 void CmdSerializer::SerializeCommand(DbIndex db_index, string_view cmd,
@@ -142,7 +158,6 @@ void CmdSerializer::SerializeCommand(DbIndex db_index, string_view cmd,
                        0,                     // slot-id, but it is ignored at this level
                        journal::Entry::Payload(cmd, ArgSlice(args)));
 
-  // Serialize into a string
   io::StringSink cmd_sink;
   JournalWriter writer{&cmd_sink};
   writer.Write(entry);
@@ -151,58 +166,33 @@ void CmdSerializer::SerializeCommand(DbIndex db_index, string_view cmd,
 }
 
 void CmdSerializer::SerializeStickIfNeeded(DbIndex db_index, string_view key, const PrimeKey& pk) {
-  if (!pk.IsSticky()) {
-    return;
-  }
-
-  SerializeCommand(db_index, "STICK", {key});
+  if (pk.IsSticky())
+    SerializeCommand(db_index, "STICK", {key});
 }
 
 void CmdSerializer::SerializeExpireIfNeeded(DbIndex db_index, string_view key, uint64_t expire_ms) {
-  if (expire_ms == 0) {
-    return;
-  }
-
-  SerializeCommand(db_index, "PEXPIREAT", {key, absl::StrCat(expire_ms)});
+  if (expire_ms != 0)
+    SerializeCommand(db_index, "PEXPIREAT", {key, absl::StrCat(expire_ms)});
 }
 
-size_t CmdSerializer::SerializeSet(DbIndex db_index, string_view key, const PrimeValue& pv) {
-  // Disable lazy expiry during serialization (same as rdb_save.cc).
-  // We are called under bucket lock so DeleteIfEmpty is not possible.
-  const uint32_t prev_time = pv.MemberTime();
-  pv.SetMemberTime(0);
+void CmdSerializer::SerializeSet(DbIndex db_index, string_view key, const PrimeValue& pv) {
+  MemberTimeGuard guard(pv);
+  if (pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration())
+    return SerializeSetWithExpiry(db_index, key, pv);
 
-  size_t commands = 0;
-  if (pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration()) {
-    commands = SerializeSetWithExpiry(db_index, key, pv);
-  } else {
-    CommandAggregator aggregator(
-        key,
-        [&](absl::Span<const string_view> args) {
-          SerializeCommand(db_index, "SADD", args);
-          ++commands;
-        },
-        max_serialization_buffer_size_);
-
-    container_utils::IterateSet(
-        pv,
-        [&](container_utils::ContainerEntry ce) {
-          aggregator.AddArg(ce.ToString());
-          return true;
-        },
-        /*allow_yield=*/false);
-  }
-
-  // Restore previous time so subsequent operations can trigger lazy expiry.
-  pv.SetMemberTime(prev_time);
-
-  return commands;
+  CommandAggregator aggregator(key, Emitter(db_index, "SADD"), max_serialization_buffer_size_);
+  container_utils::IterateSet(
+      pv,
+      [&](container_utils::ContainerEntry ce) {
+        aggregator.Add(ce.ToString());
+        return true;
+      },
+      /*allow_yield=*/false);
 }
 
-size_t CmdSerializer::SerializeSetWithExpiry(DbIndex db_index, string_view key,
-                                             const PrimeValue& pv) {
+void CmdSerializer::SerializeSetWithExpiry(DbIndex db_index, string_view key,
+                                           const PrimeValue& pv) {
   const uint32_t now = MemberTimeSeconds(GetCurrentTimeMs());
-  size_t commands = 0;
 
   // SADDEX takes a relative TTL. Consecutive members with the same deadline share a command.
   string ttl;
@@ -210,107 +200,64 @@ size_t CmdSerializer::SerializeSetWithExpiry(DbIndex db_index, string_view key,
     absl::InlinedVector<string_view, 8> cmd_args{args[0], ttl};
     cmd_args.insert(cmd_args.end(), args.begin() + 1, args.end());
     SerializeCommand(db_index, "SADDEX", cmd_args);
-    ++commands;
   };
 
-  {
-    CommandAggregator plain(
-        key,
-        [&](absl::Span<const string_view> args) {
-          SerializeCommand(db_index, "SADD", args);
-          ++commands;
-        },
-        max_serialization_buffer_size_);
-    optional<CommandAggregator> timed;
-    uint32_t deadline = 0;
+  CommandAggregator plain(key, Emitter(db_index, "SADD"), max_serialization_buffer_size_);
+  optional<CommandAggregator> timed;
+  uint32_t deadline = 0;
 
-    VisitSet(pv.RObjPtr(), [&](auto* set) {
-      for (auto it = set->begin(); it != set->end(); ++it) {
-        auto member = Key(it);
-        string str{GetKeyView(member)};
-        if (!it.HasExpiry()) {
-          plain.AddArg(std::move(str));
-          continue;
-        }
-
-        // Expired on the source: the target must not see it.
-        if (it.ExpiryTime() <= now)
-          continue;
-        if (!timed || it.ExpiryTime() != deadline) {
-          timed.reset();
-          deadline = it.ExpiryTime();
-          ttl = absl::StrCat(CapMemberDeadline(key, deadline, now) - now);
-          timed.emplace(key, saddex, max_serialization_buffer_size_);
-        }
-        timed->AddArg(std::move(str));
+  VisitSet(pv.RObjPtr(), [&](auto* set) {
+    for (auto it = set->begin(); it != set->end(); ++it) {
+      auto member = Key(it);
+      string str{GetKeyView(member)};
+      if (!it.HasExpiry()) {
+        plain.Add(std::move(str));
+        continue;
       }
-    });
-  }
 
-  return commands;
+      // Expired on the source: the target must not see it.
+      if (it.ExpiryTime() <= now)
+        continue;
+      if (!timed || it.ExpiryTime() != deadline) {
+        timed.reset();
+        deadline = it.ExpiryTime();
+        ttl = absl::StrCat(CapMemberDeadline(key, deadline, now) - now);
+        timed.emplace(key, saddex, max_serialization_buffer_size_);
+      }
+      timed->Add(std::move(str));
+    }
+  });
 }
 
-size_t CmdSerializer::SerializeZSet(DbIndex db_index, string_view key, const PrimeValue& pv) {
-  size_t commands = 0;
-  {
-    CommandAggregator aggregator(
-        key,
-        [&](absl::Span<const string_view> args) {
-          SerializeCommand(db_index, "ZADD", args);
-          ++commands;
-        },
-        max_serialization_buffer_size_);
-
-    container_utils::IterateSortedSet(
-        pv,
-        [&](container_utils::ContainerEntry ce, double score) {
-          aggregator.AddArg(absl::StrCat(score), CommandAggregator::CommitMode::kNoCommit);
-          aggregator.AddArg(ce.ToString());
-          return true;
-        },
-        /*start=*/0, /*end=*/SIZE_MAX, /*reverse=*/false, /*use_score=*/true,
-        /*allow_yield=*/false);
-  }
-  return commands;
+void CmdSerializer::SerializeZSet(DbIndex db_index, string_view key, const PrimeValue& pv) {
+  CommandAggregator aggregator(key, Emitter(db_index, "ZADD"), max_serialization_buffer_size_);
+  container_utils::IterateSortedSet(
+      pv,
+      [&](container_utils::ContainerEntry ce, double score) {
+        aggregator.AddPair(absl::StrCat(score), ce.ToString());
+        return true;
+      },
+      /*start=*/0, /*end=*/SIZE_MAX, /*reverse=*/false, /*use_score=*/true, /*allow_yield=*/false);
 }
 
-size_t CmdSerializer::SerializeHash(DbIndex db_index, string_view key, const PrimeValue& pv) {
-  // Disable lazy expiry during serialization (same as rdb_save.cc).
-  const uint32_t prev_time = pv.MemberTime();
-  pv.SetMemberTime(0);
+void CmdSerializer::SerializeHash(DbIndex db_index, string_view key, const PrimeValue& pv) {
+  MemberTimeGuard guard(pv);
+  if (pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration())
+    return SerializeHashWithExpiry(db_index, key, pv);
 
-  size_t commands = 0;
-  if (pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration()) {
-    commands = SerializeHashWithExpiry(db_index, key, pv);
-  } else {
-    CommandAggregator aggregator(
-        key,
-        [&](absl::Span<const string_view> args) {
-          SerializeCommand(db_index, "HSET", args);
-          ++commands;
-        },
-        max_serialization_buffer_size_);
-
-    container_utils::IterateMap(
-        pv,
-        [&](container_utils::ContainerEntry k, container_utils::ContainerEntry v) {
-          aggregator.AddArg(k.ToString(), CommandAggregator::CommitMode::kNoCommit);
-          aggregator.AddArg(v.ToString());
-          return true;
-        },
-        /*allow_yield=*/false);
-  }
-
-  // Restore previous time so subsequent operations can trigger lazy expiry.
-  pv.SetMemberTime(prev_time);
-
-  return commands;
+  CommandAggregator aggregator(key, Emitter(db_index, "HSET"), max_serialization_buffer_size_);
+  container_utils::IterateMap(
+      pv,
+      [&](container_utils::ContainerEntry k, container_utils::ContainerEntry v) {
+        aggregator.AddPair(k.ToString(), v.ToString());
+        return true;
+      },
+      /*allow_yield=*/false);
 }
 
-size_t CmdSerializer::SerializeHashWithExpiry(DbIndex db_index, string_view key,
-                                              const PrimeValue& pv) {
+void CmdSerializer::SerializeHashWithExpiry(DbIndex db_index, string_view key,
+                                            const PrimeValue& pv) {
   const uint32_t now = MemberTimeSeconds(GetCurrentTimeMs());
-  size_t commands = 0;
 
   // HSETEX takes an absolute deadline. Consecutive fields with the same deadline share a command.
   string exat;
@@ -319,7 +266,6 @@ size_t CmdSerializer::SerializeHashWithExpiry(DbIndex db_index, string_view key,
     absl::InlinedVector<string_view, 16> cmd_args{args[0], "EXAT", exat, "FIELDS", num_fields};
     cmd_args.insert(cmd_args.end(), args.begin() + 1, args.end());
     SerializeCommand(db_index, "HSETEX", cmd_args);
-    ++commands;
   };
 
   // Fields with a TTL go first: HSETEX creates the hash as a StringMap, which tiering never
@@ -339,68 +285,37 @@ size_t CmdSerializer::SerializeHashWithExpiry(DbIndex db_index, string_view key,
         timed.emplace(key, hsetex, max_serialization_buffer_size_);
       }
       const auto& [k, v] = *it;
-      timed->AddArg(string{k, sdslen(k)}, CommandAggregator::CommitMode::kNoCommit);
-      timed->AddArg(string{v, sdslen(v)});
+      timed->AddPair(string{k, sdslen(k)}, string{v, sdslen(v)});
     }
   }
 
-  {
-    CommandAggregator plain(
-        key,
-        [&](absl::Span<const string_view> args) {
-          SerializeCommand(db_index, "HSET", args);
-          ++commands;
-        },
-        max_serialization_buffer_size_);
-    for (auto it = string_map->begin(); it != string_map->end(); ++it) {
-      if (it.HasExpiry())
-        continue;
-      const auto& [k, v] = *it;
-      plain.AddArg(string{k, sdslen(k)}, CommandAggregator::CommitMode::kNoCommit);
-      plain.AddArg(string{v, sdslen(v)});
-    }
+  CommandAggregator plain(key, Emitter(db_index, "HSET"), max_serialization_buffer_size_);
+  for (auto it = string_map->begin(); it != string_map->end(); ++it) {
+    if (it.HasExpiry())
+      continue;
+    const auto& [k, v] = *it;
+    plain.AddPair(string{k, sdslen(k)}, string{v, sdslen(v)});
   }
-
-  return commands;
 }
 
-size_t CmdSerializer::SerializeList(DbIndex db_index, string_view key, const PrimeValue& pv) {
-  size_t commands = 0;
-  {
-    CommandAggregator aggregator(
-        key,
-        [&](absl::Span<const string_view> args) {
-          SerializeCommand(db_index, "RPUSH", args);
-          ++commands;
-        },
-        max_serialization_buffer_size_);
-
-    container_utils::IterateList(
-        pv,
-        [&](container_utils::ContainerEntry ce) {
-          aggregator.AddArg(ce.ToString());
-          return true;
-        },
-        /*start=*/0, /*end=*/SIZE_MAX, /*allow_yield=*/false);
-  }
-  return commands;
+void CmdSerializer::SerializeList(DbIndex db_index, string_view key, const PrimeValue& pv) {
+  CommandAggregator aggregator(key, Emitter(db_index, "RPUSH"), max_serialization_buffer_size_);
+  container_utils::IterateList(
+      pv,
+      [&](container_utils::ContainerEntry ce) {
+        aggregator.Add(ce.ToString());
+        return true;
+      },
+      /*start=*/0, /*end=*/SIZE_MAX, /*allow_yield=*/false);
 }
 
-size_t CmdSerializer::SerializeString(DbIndex db_index, string_view key, const PrimeValue& pv,
-                                      uint64_t expire_ms) {
+void CmdSerializer::SerializeString(DbIndex db_index, string_view key, const PrimeValue& pv,
+                                    uint64_t expire_ms) {
   string str;
   pv.GetString(&str);
-
-  if (expire_ms) {
-    std::string expire_ms_str = to_string(expire_ms);
-    std::string_view args[] = {key, string_view(str), "PXAT", string_view(expire_ms_str)};
-    SerializeCommand(db_index, "SET", args);
-  } else {
-    std::string_view args[] = {key, string_view(str)};
-    SerializeCommand(db_index, "SET", args);
-  }
-
-  return 1;
+  const string pxat = absl::StrCat(expire_ms);
+  const string_view args[] = {key, str, "PXAT", pxat};
+  SerializeCommand(db_index, "SET", absl::MakeConstSpan(args, expire_ms ? 4 : 2));
 }
 
 void CmdSerializer::SerializeRestore(DbIndex db_index, string_view key, const PrimeKey& pk,
