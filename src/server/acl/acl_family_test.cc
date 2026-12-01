@@ -20,6 +20,7 @@
 #include "facade/facade_test.h"
 #include "io/file_util.h"
 #include "server/acl/acl_commands_def.h"
+#include "server/acl/validator.h"
 #include "server/command_registry.h"
 #include "server/test_utils.h"
 
@@ -750,6 +751,16 @@ TEST_F(AclFamilyTest, TestDryRun) {
   // Unknown ACL sub-commands must be reported by their full simulated name, not just "ACL".
   resp = Run("ACL DRYRUN default ACL BOGUSSUBCMD");
   EXPECT_THAT(resp, ErrArg("ERR Command 'ACL BOGUSSUBCMD' not found"));
+}
+
+// ACL LOAD drops connections whose subscriptions the reloaded rules forbid, shard ones included.
+TEST_F(AclFamilyTest, ForbiddenShardSubscription) {
+  ConnectionContext cntx{nullptr, {}};
+  cntx.conn_state.subscribe_info = std::make_unique<ConnectionState::SubscribeInfo>();
+  cntx.conn_state.subscribe_info->Add("secret", SubscriptionKind::kShardChannel);
+  EXPECT_TRUE(acl::HasForbiddenSubscription(cntx, acl::AclPubSub{}));
+  EXPECT_FALSE(acl::HasForbiddenSubscription(cntx, acl::AclPubSub{{}, true}));
+  cntx.conn_state.subscribe_info.reset();
 }
 
 TEST_F(AclFamilyTest, GeoSearchStoreDryRun) {

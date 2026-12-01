@@ -994,13 +994,6 @@ TEST_F(ServerFamilyTest, CommandInfoUnknown) {
 }
 
 TEST_F(ServerFamilyTest, PubSubCommandErr) {
-  // Check conditions only in non cluster mode
-  if (auto cluster_mode = absl::GetFlag(FLAGS_cluster_mode); cluster_mode == "") {
-    EXPECT_THAT(Run({"PUBSUB", "SHARDCHANNELS"}),
-                ErrArg("PUBSUB SHARDCHANNELS is not supported in non cluster mode"));
-    EXPECT_THAT(Run({"PUBSUB", "SHARDNUMSUB"}),
-                ErrArg("PUBSUB SHARDNUMSUB is not supported in non cluster mode"));
-  }
   EXPECT_THAT(Run({"PUBSUB", "INVALIDSUBCOMMAND"}),
               ErrArg("Unknown subcommand or wrong number of arguments for 'INVALIDSUBCOMMAND'. Try "
                      "PUBSUB HELP."));
@@ -1034,8 +1027,9 @@ TEST_F(ServerFamilyTest, DebugPopulateZeroValSize) {
 TEST_F(ServerFamilyTest, SubscriptionMemoryAccounting) {
   ConnectionState::SubscribeInfo info;
   auto check_memory = [&] {
-    EXPECT_EQ(info.UsedMemory(),
-              cmn::SlowHeapSize(info.Channels()) + cmn::SlowHeapSize(info.Patterns()));
+    EXPECT_EQ(info.UsedMemory(), cmn::SlowHeapSize(info.Channels()) +
+                                     cmn::SlowHeapSize(info.Patterns()) +
+                                     cmn::SlowHeapSize(info.ShardChannels()));
   };
   check_memory();
 
@@ -1044,32 +1038,37 @@ TEST_F(ServerFamilyTest, SubscriptionMemoryAccounting) {
   for (unsigned i = 0; i < 64; ++i)
     names.push_back(absl::StrCat(i % 2 ? long_name : "s", i));
 
-  for (bool pattern : {false, true}) {
+  const SubscriptionKind kinds[] = {SubscriptionKind::kChannel, SubscriptionKind::kPattern,
+                                    SubscriptionKind::kShardChannel};
+  for (SubscriptionKind kind : kinds) {
     for (size_t i = 0; i < 2; ++i) {
-      EXPECT_TRUE(info.Add(names[i], pattern));
+      EXPECT_TRUE(info.Add(names[i], kind));
       check_memory();
-      EXPECT_FALSE(info.Add(names[i], pattern));
+      EXPECT_FALSE(info.Add(names[i], kind));
       check_memory();
     }
-    EXPECT_FALSE(info.Remove("missing", pattern));
-    EXPECT_FALSE(info.Remove(string(128, 'z'), pattern));
+    EXPECT_FALSE(info.Remove("missing", kind));
+    EXPECT_FALSE(info.Remove(string(128, 'z'), kind));
     check_memory();
 
-    const auto& subscriptions = pattern ? info.Patterns() : info.Channels();
+    const auto& subscriptions = kind == SubscriptionKind::kPattern        ? info.Patterns()
+                                : kind == SubscriptionKind::kShardChannel ? info.ShardChannels()
+                                                                          : info.Channels();
     const size_t initial_capacity = subscriptions.capacity();
     for (size_t i = 2; i < names.size(); ++i) {
-      EXPECT_TRUE(info.Add(names[i], pattern));
+      EXPECT_TRUE(info.Add(names[i], kind));
       check_memory();
     }
     EXPECT_GT(subscriptions.capacity(), initial_capacity);
   }
-  EXPECT_EQ(info.SubscriptionCount(), 2 * names.size());
+  EXPECT_EQ(info.SubscriptionCount(false), 2 * names.size());
+  EXPECT_EQ(info.SubscriptionCount(true), names.size());
 
-  for (bool pattern : {false, true}) {
+  for (SubscriptionKind kind : kinds) {
     for (const auto& name : names) {
-      EXPECT_TRUE(info.Remove(name, pattern));
+      EXPECT_TRUE(info.Remove(name, kind));
       check_memory();
-      EXPECT_FALSE(info.Remove(name, pattern));
+      EXPECT_FALSE(info.Remove(name, kind));
       check_memory();
     }
   }
@@ -1083,14 +1082,14 @@ TEST_F(ServerFamilyTest, UnsubscribeMemoryAccounting) {
   cntx.subscriptions = 1;
   auto& info = *cntx.conn_state.subscribe_info;
   const string long_name(96, 'x');
-  ASSERT_TRUE(info.Add("short", false));
-  ASSERT_TRUE(info.Add(long_name, false));
-  EXPECT_EQ(cntx.UsedMemory(), baseline + sizeof(info) + cmn::SlowHeapSize(info.Channels()) +
+  ASSERT_TRUE(info.Add("short", SubscriptionKind::kShardChannel));
+  ASSERT_TRUE(info.Add(long_name, SubscriptionKind::kShardChannel));
+  EXPECT_EQ(cntx.UsedMemory(), baseline + sizeof(info) + cmn::SlowHeapSize(info.ShardChannels()) +
                                    cmn::SlowHeapSize(info.Patterns()));
 
   cntx.Unsubscribe(long_name);
   ASSERT_NE(cntx.conn_state.subscribe_info, nullptr);
-  EXPECT_EQ(cntx.UsedMemory(), baseline + sizeof(info) + cmn::SlowHeapSize(info.Channels()) +
+  EXPECT_EQ(cntx.UsedMemory(), baseline + sizeof(info) + cmn::SlowHeapSize(info.ShardChannels()) +
                                    cmn::SlowHeapSize(info.Patterns()));
   EXPECT_EQ(cntx.subscriptions, 1);
 

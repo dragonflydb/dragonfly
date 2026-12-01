@@ -172,9 +172,9 @@ class Service : public facade::ServiceInterface {
   void Pubsub(facade::CmdArgParser parser, CommandContext* cmd_cntx);
   void Command(facade::CmdArgParser parser, CommandContext* cmd_cntx);
 
-  void PubsubChannels(std::string_view pattern, SinkReplyBuilder* builder);
+  void PubsubChannels(std::string_view pattern, bool sharded, SinkReplyBuilder* builder);
   void PubsubPatterns(SinkReplyBuilder* builder);
-  void PubsubNumSub(facade::ParsedArgs channels, SinkReplyBuilder* builder);
+  void PubsubNumSub(facade::ParsedArgs channels, bool sharded, SinkReplyBuilder* builder);
 
   struct EvalArgs {
     std::string_view sha;

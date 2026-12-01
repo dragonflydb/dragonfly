@@ -42,14 +42,14 @@ Dragonfly supports three flavors of Pub/Sub:
 
 | Type | Location | Role |
 |------|----------|------|
-| `ChannelStore` | `src/server/channel_store.h` | Global registry mapping channels/patterns to subscribers. Backed by two `ShardedHashMap` instances (channels and patterns). |
+| `ChannelStore` | `src/server/channel_store.h` | Global registry mapping channels/patterns to subscribers. Backed by three `ShardedHashMap` instances (channels, patterns and shard channels). |
 | `ChannelStoreUpdater` | `src/server/channel_store.h` | Batches subscribe/unsubscribe operations per shard and applies them via `ShardedHashMap::Mutate`. |
 | `ChannelStore::Subscriber` | `src/server/channel_store.h` | Represents a subscribed client. Wraps `facade::ConnectionRef` plus a pattern string. |
 | `ShardedHashMap` | `src/core/sharded_hash_map.h` | Generic thread-safe sharded hash map template with independently locked shards (`write_mu_` and `read_mu_`); shard count depends on the template instantiation. |
 | `ChannelStore::ChannelMap` | `src/server/channel_store.h` | `ShardedHashMap<string, UpdatablePointer, 16, StringViewHash, std::equal_to<>>` — maps channel/pattern names to subscriber lists across 16 independently locked shards, supporting transparent `std::string_view` lookups. |
 | `ChannelStore::SubscribeMap` | `src/server/channel_store.h` | `flat_hash_map<ConnectionContext*, ThreadId>` — maps subscriber contexts to their owning thread. |
 | `ChannelStore::UpdatablePointer` | `src/server/channel_store.h` | Atomic wrapper around `SubscribeMap*`. Supports concurrent reads (per-shard shared `read_mu_` + atomic acquire load) and RCU-style swaps (`release`). |
-| `ConnectionState::SubscribeInfo` | `src/server/conn_context.h` | Per-connection set of subscribed channels and patterns. Created lazily on first subscription. |
+| `ConnectionState::SubscribeInfo` | `src/server/conn_context.h` | Per-connection sets of subscribed channels, patterns and shard channels. Created lazily on first subscription. |
 | `Connection::PubMessage` | `src/facade/dragonfly_connection.h` | Carries a formatted pub/sub message through the async dispatch queue. |
 | `Connection::MessageHandle` | `src/facade/dragonfly_connection.h` | Variant wrapper (`PubMessage`, `MonitorMessage`, `MigrationRequest`, etc.) for the control-path dispatch queue. |
 | `QueueBackpressure` | `src/facade/dragonfly_connection.cc` | Per-thread struct tracking `subscriber_bytes` and enforcing the `publish_buffer_limit`. |
@@ -65,9 +65,10 @@ Dragonfly supports three flavors of Pub/Sub:
 
 ### Data Structure Layout
 
-The `ChannelStore` holds two `ChannelMap` instances — one for exact-channel subscriptions and
-one for pattern subscriptions. Each `ChannelMap` is a `ShardedHashMap<string, UpdatablePointer, 16>`
-backed by 16 independently-locked shards:
+The `ChannelStore` holds three `ChannelMap` instances — one each for exact-channel, pattern and
+shard-channel subscriptions. Shard channels are a namespace of their own: `SPUBLISH` reaches only
+`SSUBSCRIBE` subscribers, and patterns match only the channels of `PUBLISH`. Each `ChannelMap` is a
+`ShardedHashMap<string, UpdatablePointer, 16>` backed by 16 independently-locked shards:
 
 <div align="center">
   <img src="pubsub/pubsub_data_structure_layout.svg" alt="ChannelStore Data Structure Layout" width="700"/>
@@ -180,22 +181,23 @@ Each connection tracks its own subscriptions in `ConnectionState::SubscribeInfo`
 struct SubscribeInfo {
   absl::flat_hash_set<std::string> channels;
   absl::flat_hash_set<std::string> patterns;
+  absl::flat_hash_set<std::string> shard_channels;
 
   bool IsEmpty() const;
-  unsigned SubscriptionCount() const;
+  unsigned SubscriptionCount(bool sharded) const;  // shard channels are counted apart
 };
 ```
 
-- **Created lazily**: `subscribe_info` is allocated on the first `SUBSCRIBE` or `PSUBSCRIBE`.
-  A `subscriptions` counter on `ConnectionContext` is incremented.
-- **Destroyed on empty**: when all channels and patterns are removed, `subscribe_info` is
-  reset and `subscriptions` is decremented.
+- **Created lazily**: `subscribe_info` is allocated on the first `SUBSCRIBE`, `PSUBSCRIBE` or
+  `SSUBSCRIBE`. A `subscriptions` counter on `ConnectionContext` is incremented.
+- **Destroyed on empty**: when all channels, patterns and shard channels are removed,
+  `subscribe_info` is reset and `subscriptions` is decremented.
 - **Gates pub/sub mode**: `AsyncOperations::operator()(PubMessage)` checks
   `cntx()->subscriptions == 0` and discards stale messages that arrive after full
   unsubscription (possible due to inter-thread dispatch delays).
-- **Cleaned up on disconnect**: `Service::OnConnectionClose` calls `UnsubscribeAll()` and
-  `PUnsubscribeAll()` if `subscribe_info` is non-null, ensuring the `ChannelStore` is
-  updated even if the client disconnects abruptly.
+- **Cleaned up on disconnect**: `Service::OnConnectionClose` calls `UnsubscribeAll()` (for channels
+  and for shard channels) and `PUnsubscribeAll()` if `subscribe_info` is non-null, ensuring the
+  `ChannelStore` is updated even if the client disconnects abruptly.
 
 ## Message Publishing and Dispatch
 
@@ -205,9 +207,10 @@ When a client issues `PUBLISH channel message` (or `SPUBLISH`):
 
 ```
 SendMessages(channel, messages, sharded)
-  1. subscribers = FetchSubscribers(channel)
-     → exact match: channels_.FindIf(channel, ...) (shared read lock on shard)
-     → pattern match: patterns_.ForEachShared(...)
+  1. subscribers = FetchSubscribers(channel, sharded)
+     → exact match: (sharded ? shard_channels_ : channels_).FindIf(channel, ...)
+       (shared read lock on shard)
+     → pattern match, skipped for SPUBLISH: patterns_.ForEachShared(...)
          for each (pat, subs): if GlobMatcher{pat}.Matches(channel): Fill(subs, pat, &result)
      → sort result by thread_id  (enables efficient per-thread dispatch)
 
@@ -251,12 +254,12 @@ string allocations.
 ### `FetchSubscribers` — Routing and Pattern Matching
 
 ```
-FetchSubscribers(channel)
-  1. Exact match: channels_.FindIf(channel, ...)
+FetchSubscribers(channel, sharded)
+  1. Exact match: (sharded ? shard_channels_ : channels_).FindIf(channel, ...)
      → acquires read_mu_ shared on the channel's shard
      → if found, Fill() creates Subscriber entries from the SubscribeMap
 
-  2. Pattern match: patterns_.ForEachShared(...)
+  2. Pattern match, skipped for SPUBLISH: patterns_.ForEachShared(...)
      → iterates ALL pattern shards (each read_mu_ shared independently)
      → for each (pat, subs): GlobMatcher{pat, case_sensitive=true}.Matches(channel)
      → matching subscribers are added with their pattern string
@@ -386,8 +389,8 @@ above the configured value.
 
 For `PUBLISH` and the non-cluster `SPUBLISH` path, the delivery sequence is:
 
-1. `ChannelStore::SendMessages` finds exact and pattern subscribers and sorts
-   them by their owning I/O thread.
+1. `ChannelStore::SendMessages` finds exact subscribers (plus pattern subscribers for `PUBLISH`)
+   and sorts them by their owning I/O thread.
 2. Before dispatching, it calls
    `Connection::EnsureMemoryBudget(thread_id)` once per destination thread.
    `QueueBackpressure::EnsureBelowLimit` parks the publishing fiber only while
@@ -521,9 +524,9 @@ is called:
 
 ```
 UnsubscribeAfterClusterSlotMigration(deleted_slots)
-  1. Collect: ForEachShared over channels_, collect subscribers for channels
+  1. Collect: ForEachShared over shard_channels_, collect subscribers for shard channels
      whose slot is in deleted_slots
-  2. Remove: RemoveAllSubscribers(channel) for each matched channel
+  2. Remove: RemoveAllSubscribers(kShardChannel, channel) for each matched channel
      → uses Mutate() to erase under exclusive read_mu_
   3. Notify: AwaitFiberOnAll dispatches force-unsubscribe messages
      to affected connections on their owning threads

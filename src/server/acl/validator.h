@@ -31,7 +31,8 @@ struct AclRulesView {
   size_t db;  // The only database the user may access, or kAllDbs.
 };
 
-// Whether the connection holds a channel or pattern subscription that `pub_sub` does not allow.
+// Whether the connection holds a channel, pattern or shard channel subscription that `pub_sub` does
+// not allow.
 bool HasForbiddenSubscription(const ConnectionContext& cntx, const AclPubSub& pub_sub);
 
 // Checks whether `rules` allow running `id` with `tail_args` while `db_index` is selected.

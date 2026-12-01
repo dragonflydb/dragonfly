@@ -13,6 +13,7 @@
 #include "facade/parsed_command.h"
 #include "facade/reply_mode.h"
 #include "server/acl/acl_commands_def.h"
+#include "server/channel_store.h"
 #include "server/common.h"
 #include "server/tx_base.h"
 #include "server/version.h"
@@ -184,11 +185,12 @@ struct ConnectionState {
   // PUB-SUB messaging related data.
   struct SubscribeInfo {
     bool IsEmpty() const {
-      return channels_.empty() && patterns_.empty();
+      return channels_.empty() && patterns_.empty() && shard_channels_.empty();
     }
 
-    unsigned SubscriptionCount() const {
-      return channels_.size() + patterns_.size();
+    // Replies count shard channels apart from channels and patterns.
+    unsigned SubscriptionCount(bool sharded) const {
+      return sharded ? shard_channels_.size() : channels_.size() + patterns_.size();
     }
 
     const auto& Channels() const {
@@ -199,15 +201,22 @@ struct ConnectionState {
       return patterns_;
     }
 
-    bool Add(std::string_view channel, bool pattern);
-    bool Remove(std::string_view channel, bool pattern);
+    const auto& ShardChannels() const {
+      return shard_channels_;
+    }
+
+    bool Add(std::string_view channel, SubscriptionKind kind);
+    bool Remove(std::string_view channel, SubscriptionKind kind);
 
     size_t UsedMemory() const;
 
    private:
+    absl::flat_hash_set<std::string>& Store(SubscriptionKind kind);
+
     // TODO: to provide unique_strings across service. This will allow us to use string_view here.
     absl::flat_hash_set<std::string> channels_;
     absl::flat_hash_set<std::string> patterns_;
+    absl::flat_hash_set<std::string> shard_channels_;
     size_t strings_heap_bytes_ = 0;
   };
 
@@ -382,7 +391,7 @@ class ConnectionContext : public facade::ConnectionContext {
 
   void ChangePSubscription(bool to_add, bool to_reply, const facade::ParsedArgs& args,
                            facade::RedisReplyBuilder* rb);
-  void UnsubscribeAll(bool to_reply, facade::RedisReplyBuilder* rb);
+  void UnsubscribeAll(bool to_reply, bool sharded, facade::RedisReplyBuilder* rb);
   void PUnsubscribeAll(bool to_reply, facade::RedisReplyBuilder* rb);
   void ChangeMonitor(bool start);  // either start or stop monitor on a given connection
 
@@ -460,8 +469,8 @@ class ConnectionContext : public facade::ConnectionContext {
     monitor = false;
   }
 
-  std::vector<unsigned> ChangeSubscriptions(facade::ParsedArgs channels, bool pattern, bool to_add,
-                                            bool to_reply);
+  std::vector<unsigned> ChangeSubscriptions(facade::ParsedArgs channels, SubscriptionKind kind,
+                                            bool to_add, bool to_reply);
 
   size_t acl_globs_heap_bytes_ = 0;
 };
