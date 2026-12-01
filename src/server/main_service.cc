@@ -3057,16 +3057,29 @@ bool Service::IsLoadingExclusively() {
 
 void Service::ConfigureHttpHandlers(util::HttpListenerBase* base, bool is_privileged) {
   // We skip authentication on privileged listener if the flag admin_nopass is set
-  // We also skip authentication if requirepass is empty
-  const bool should_skip_auth =
-      (is_privileged && !RequirePrivilegedAuth()) || GetPassword().empty();
-  if (!should_skip_auth) {
-    base->SetAuthFunctor([pass = GetPassword()](std::string_view path, std::string_view username,
-                                                std::string_view password) {
+  if (!(is_privileged && !RequirePrivilegedAuth())) {
+    base->SetAuthFunctor([this, is_privileged](std::string_view path, std::string_view username,
+                                               std::string_view password) {
       if (path == "/metrics" || path == "/healthz")
         return true;
-      const bool pass_verified = pass.empty() ? true : password == pass;
-      return username == "default" && pass_verified;
+
+      if (is_privileged) {
+        // The admin port authenticates against --requirepass only, like RESP AUTH on it.
+        const string pass = GetPassword();
+        return pass.empty() || password == pass;
+      }
+
+      // Mirror the RESP auth decision on the main port: the default ACL user decides, so
+      // passwords set via ACL SETUSER, CONFIG SET requirepass or aclfile are honored and
+      // rotation takes effect without a restart. JWT validation is not supported here
+      // because it performs blocking I/O.
+      if (acl::AuthValidator::IsEnabled())
+        return false;
+
+      if (user_registry_.GetCredentials("default").nopass)
+        return true;
+
+      return username == "default" && user_registry_.AuthUser(username, password);
     });
   }
   server_family_.ConfigureMetrics(base);
