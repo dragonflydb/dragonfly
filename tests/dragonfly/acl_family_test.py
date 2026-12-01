@@ -614,6 +614,21 @@ async def test_require_pass_with_acl_file_order(df_factory, tmp_dir):
     assert await client.set("foo", "bar")
 
 
+async def test_acl_reset_requires_auth_after_default_password(df_factory):
+    df = df_factory.create()
+    df.start()
+    client = aioredis.Redis(port=df.port, decode_responses=True, single_connection_client=True)
+    assert await client.ping()
+
+    # Like Valkey, RESET checks the default user's current password.
+    await client.execute_command("ACL SETUSER default resetpass >secret")
+    assert await client.execute_command("RESET") == "RESET"
+    with pytest.raises(redis.exceptions.AuthenticationError, match="Authentication required"):
+        await client.get("foo")
+
+    await client.aclose()
+
+
 async def test_set_acl_file(async_client: aioredis.Redis, tmp_dir):
     # Note the extra space below, it's intented to also check that we properly parse extra spaces
     acl_file_content = "USER    roy ON #ea71c25a7a602246b4c39824b855678894a96f43bb9b71319c39700a1e045222 +@string +@fast +hset\nUSER john on nopass +@string"
