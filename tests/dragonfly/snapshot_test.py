@@ -1,5 +1,6 @@
 import asyncio
 import glob
+import http.server
 import logging
 import os
 import random
@@ -7,6 +8,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -534,6 +536,95 @@ async def test_s3_init_failure_at_runtime_does_not_exit(df_factory, tmp_path, mo
 
     await client.aclose()
     df_server.stop()
+
+
+class _SlowUploadStartS3(http.server.ThreadingHTTPServer):
+    """Minimal S3 multipart upload endpoint whose CreateMultipartUpload is slow."""
+
+    daemon_threads = True
+
+    def __init__(self, create_delay):
+        self.create_delay = create_delay
+        self.create_started = threading.Event()
+        super().__init__(("127.0.0.1", 0), _SlowUploadStartS3Handler)
+
+
+class _SlowUploadStartS3Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, code, body=b"", headers={}):
+        self.send_response(code)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+    def do_POST(self):
+        self._read_body()
+        if self.path.endswith("?uploads"):
+            self.server.create_started.set()
+            time.sleep(self.server.create_delay)
+            body = "<InitiateMultipartUploadResult><UploadId>{}</UploadId></InitiateMultipartUploadResult>"
+            self._reply(200, body.format(uuid.uuid4().hex).encode())
+        else:
+            self._reply(200, b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>")
+
+    def do_PUT(self):
+        self._read_body()
+        self._reply(200, headers={"ETag": '"etag"'})
+
+    def do_DELETE(self):
+        self._reply(204)
+
+
+async def test_s3_save_does_not_block_commands_on_upload_start(df_factory, tmp_path, monkeypatch):
+    """Starting an S3 upload takes a network round trip. A DF save must not wait for it inside its
+    global transaction, where it would block commands on every shard until S3 replies."""
+    create_delay = 2.0
+    s3 = _SlowUploadStartS3(create_delay)
+    threading.Thread(target=s3.serve_forever, daemon=True).start()
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("MINIO_S3_ENDPOINT", raising=False)
+
+    df_server = df_factory.create(
+        proactor_threads=4,
+        dir=str(tmp_path),
+        s3_endpoint=f"127.0.0.1:{s3.server_address[1]}",
+        s3_use_https="false",
+    )
+    df_server.start()
+    client = df_server.client()
+    save_client = df_server.client()
+    await client.execute_command("DEBUG", "POPULATE", 1000)
+
+    save = asyncio.create_task(save_client.execute_command("SAVE", "DF", "s3://bucket/dir", "snap"))
+    async with timeout(5):
+        while not s3.create_started.is_set():
+            await asyncio.sleep(0.01)
+
+    # MGET over many keys touches every shard.
+    start = time.monotonic()
+    values = await client.mget([f"key:{i}" for i in range(100)])
+    elapsed = time.monotonic() - start
+    assert all(values)
+    assert elapsed < create_delay / 2, f"MGET blocked for {elapsed:.2f}s by upload start"
+
+    assert await save
+    await client.aclose()
+    await save_client.aclose()
+    df_server.stop()
+    s3.shutdown()
 
 
 # If DRAGONFLY_S3_BUCKET is configured, AWS credentials must also be
