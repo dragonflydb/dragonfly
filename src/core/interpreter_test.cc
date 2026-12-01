@@ -486,6 +486,27 @@ TEST_F(InterpreterTest, CallArray) {
   intptr_.SetRedisFunc(cb);
   EXPECT_TRUE(Execute("local var = redis.call(''); return {type(var), var}"));
   EXPECT_EQ("[str(table) [[[bool(0) str(s2)]] i(42)]]", ser_.res);
+
+  // Deep replies take more lua stack than lua guarantees to C functions.
+  int depth = 5000;
+  intptr_.SetRedisFunc([&depth](auto ca) {
+    for (int i = 0; i < depth; ++i)
+      ca.translator->OnArrayStart(1);
+    ca.translator->OnInt(1);
+    for (int i = 0; i < depth; ++i)
+      ca.translator->OnArrayEnd();
+  });
+  EXPECT_TRUE(Execute(
+      "local r, d = redis.call(''), 0; while type(r) == 'table' do d = d + 1; r = r[1] end; "
+      "return d"));
+  EXPECT_EQ("i(5000)", ser_.res);
+
+  // Past the most the stack can grow, the script gets an error instead.
+  depth = 10000;
+  EXPECT_TRUE(Execute("return redis.pcall('')"));
+  EXPECT_EQ("err(ERR reached lua stack limit)", ser_.res);
+  EXPECT_FALSE(Execute("return redis.call('')"));
+  EXPECT_THAT(error_, testing::HasSubstr("reached lua stack limit"));
 }
 
 TEST_F(InterpreterTest, ArgKeys) {

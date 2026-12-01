@@ -201,6 +201,11 @@ class RedisTranslator : public ObjectExplorer {
 
   bool HasError();
 
+  // Whether the reply nests deeper than the lua stack can grow, so it can't be translated.
+  bool TooDeep() const {
+    return too_deep_;
+  }
+
  private:
   void ArrayPre() {
   }
@@ -213,6 +218,7 @@ class RedisTranslator : public ObjectExplorer {
 
   lua_State* lua_;
   bool has_error_{false};
+  bool too_deep_{false};
   // Keep nesting indices inline to avoid a heap allocation for each shallow redis.call array reply.
   absl::InlinedVector<unsigned, 4> array_index_;
 };
@@ -273,12 +279,19 @@ void RedisTranslator::OnError(std::string_view str) {
 }
 
 void RedisTranslator::OnArrayStart(unsigned len) {
+  // The table and its next element take slots beyond those lua guarantees to C functions.
+  if (too_deep_ || !lua_checkstack(lua_, 2)) {
+    too_deep_ = true;
+    return;
+  }
   ArrayPre();
   lua_createtable(lua_, len, 0);
   array_index_.push_back(1);
 }
 
 void RedisTranslator::OnArrayEnd() {
+  if (too_deep_)
+    return;
   CHECK(!array_index_.empty());
   DCHECK(lua_istable(lua_, -1));
 
@@ -1419,6 +1432,7 @@ bool Interpreter::CallRedisFunction(CallArgs::Type call_type, ObjectExplorer* ex
     explorer = &*translator;
   }
 
+  int top = lua_gettop(lua_);
   cmd_depth_++;
   redis_func_(CallArgs{&backed_args_, explorer, call_type, &raise_error});
   cmd_depth_--;
@@ -1427,6 +1441,12 @@ bool Interpreter::CallRedisFunction(CallArgs::Type call_type, ObjectExplorer* ex
 
   if (!translator)
     return true;
+
+  // Replace the part of the reply that fit on the stack with the error.
+  if (translator->TooDeep()) {
+    lua_settop(lua_, top);
+    translator->OnError(kReplyDepthError);
+  }
 
   // Raise error for regular 'call' command if needed.
   if (raise_error && translator->HasError()) {
