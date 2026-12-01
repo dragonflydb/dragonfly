@@ -63,6 +63,9 @@ class Namespaces {
   Namespace& GetDefaultNamespace() const;  // No locks
   Namespace& GetOrInsert(std::string_view ns) ABSL_LOCKS_EXCLUDED(mu_);
 
+  // Returns null if `ns` was never created.
+  const Namespace* Find(std::string_view ns) ABSL_LOCKS_EXCLUDED(mu_);
+
   // Applies to all namespaces and becomes the default for namespaces created later.
   void SetExpiredEventsRecording(bool enable) ABSL_LOCKS_EXCLUDED(mu_);
 
