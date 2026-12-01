@@ -22,7 +22,6 @@
 #include "server/journal/tx_executor.h"
 #include "server/journal/types.h"
 #include "server/namespaces.h"
-#include "server/rdb_save.h"
 #include "server/serializer_commons.h"
 #include "server/test_utils.h"
 #include "strings/human_readable.h"
@@ -321,16 +320,15 @@ TEST_F(CmdSerializerTest, AggregatesUpToChunkSize) {
   for (const Case& c : {Case{"set", OBJ_SET, 11}, Case{"list", OBJ_LIST, 11},
                         Case{"hash", OBJ_HASH, 21}, Case{"small", OBJ_SET, 1}}) {
     SCOPED_TRACE(c.key);
-    size_t emitted = 0, reported = 0;
+    size_t emitted = 0;
     pp_->at(0)->Await([&] {
       DbContext ctx{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()};
       auto it = ctx.GetDbSlice(0).FindReadOnly(ctx, c.key, c.type);
       ASSERT_TRUE(it.ok());
       CmdSerializer serializer([&](string) { ++emitted; }, 100);
-      reported = serializer.SerializeEntry(0, c.key, it.value()->first, it.value()->second, 0);
+      serializer.SerializeEntry(0, it.value()->first, it.value()->second, 0);
     });
     EXPECT_EQ(emitted, c.expected);
-    EXPECT_EQ(reported, emitted);
   }
 }
 

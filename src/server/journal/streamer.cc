@@ -186,6 +186,7 @@ SlotMigrationStreamer::SlotMigrationStreamer(DbSlice* slice, cluster::SlotSet sl
 
   cmd_serializer_ = std::make_unique<CmdSerializer>(
       [&](std::string s) {
+        ++migration_stats_.commands;
         writer_.Write(std::move(s));
         writer_.Throttle();
       },
@@ -373,8 +374,7 @@ void SlotMigrationStreamer::SerializeEntryLocked(DbIndex db_index, const PrimeKe
                                                  const PrimeValue& pv, time_t expire,
                                                  uint32_t mc_flags) {
   ++EngineShard::tlocal()->stats().total_migrated_keys;
-  migration_stats_.commands +=
-      cmd_serializer_->SerializeEntry(db_index, pk.ToString(), pk, pv, expire);
+  cmd_serializer_->SerializeEntry(db_index, pk, pv, expire);
 }
 
 }  // namespace dfly
