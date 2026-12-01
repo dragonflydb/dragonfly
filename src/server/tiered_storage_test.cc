@@ -702,7 +702,7 @@ TEST_F(PureDiskTSTest, SortByGetOffloaded) {
   EXPECT_THAT(Run({"SORT_RO", "src", "BY", "w_*", "GET", "o_*"}), RespElementsAre(o2, o1));
   EXPECT_THAT(Run({"SORT", "src", "BY", "nosort", "GET", "#", "GET", "o_*"}),
               RespElementsAre("1", o1, "2", o2));
-  EXPECT_THAT(Run({"SORT", "src", "ALPHA", "GET", "o_1"}), RespElementsAre(o1, o1));
+  EXPECT_THAT(Run({"SORT", "src", "ALPHA", "GET", "o_*"}), RespElementsAre(o1, o2));
   EXPECT_THAT(Run({"SORT", "src", "BY", "w_*", "DESC", "GET", "o_*", "STORE", "dst"}), IntArg(2));
   EXPECT_THAT(Run({"LRANGE", "dst", "0", "-1"}), RespElementsAre(o1, o2));
   EXPECT_THAT(Run({"SORT", "src", "BY", "nosort", "GET", "o_*", "STORE", "dst"}), IntArg(2));
@@ -713,7 +713,16 @@ TEST_F(PureDiskTSTest, SortByGetOffloaded) {
   ExpectConditionWithinTimeout([&] { return GetMetrics().db_stats[0].tiered_entries == 4; });
   EXPECT_THAT(Run({"SORT", "src", "BY", "w_*"}), ErrArg("can't be converted into double"));
 
-  EXPECT_EQ(GetMetrics().db_stats[0].tiered_entries, 4u);  // nothing was uploaded
+  // Hash fields are read back from offloaded hashes, too.
+  SetFlag(&FLAGS_tiered_experimental_hash_support, true);
+  UpdateFromFlags();
+  Run({"HSET", "h_1", "v", o1});
+  Run({"HSET", "h_2", "v", o2});
+  ExpectConditionWithinTimeout([&] { return GetMetrics().db_stats[0].tiered_entries == 6; });
+  EXPECT_THAT(Run({"SORT", "src", "BY", "h_*->v", "ALPHA", "GET", "h_*->v", "GET", "h_*->x"}),
+              RespElementsAre(o1, ArgType(RespExpr::NIL), o2, ArgType(RespExpr::NIL)));
+
+  EXPECT_EQ(GetMetrics().db_stats[0].tiered_entries, 6u);  // nothing was uploaded
 }
 
 // The lookups block inside RunBlockingInParallel fibers while the operands live on other shards;
