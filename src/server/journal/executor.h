@@ -30,6 +30,11 @@ class JournalExecutor {
   // Returns the result of Service::DispatchCommand
   facade::DispatchResult Execute(DbIndex dbid, journal::ParsedEntry::CmdData& cmd);
 
+  // Runs every command at time_ms instead of the wall clock, for AOF replay.
+  void PinTime(uint64_t time_ms) {
+    conn_context_.pinned_time_ms = time_ms;
+  }
+
   void FlushAll();  // Execute FLUSHALL.
   void FlushSlots(const cluster::SlotRange& slot_range);
 

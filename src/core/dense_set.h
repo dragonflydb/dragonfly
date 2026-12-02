@@ -7,10 +7,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
 #include "core/detail/stateless_allocator.h"
+#include "core/member_expiry.h"
 
 namespace dfly {
 
@@ -278,6 +280,9 @@ class DenseSet {
   virtual uint32_t ObjExpireTime(const void* obj) const = 0;
   virtual void ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) = 0;
   virtual void ObjDelete(void* obj) const = 0;
+
+  // The member's key, reported to tl_member_expiry_hook when lazy expiry deletes it.
+  virtual std::string_view ObjKey(const void* obj) const = 0;
   virtual void* ObjectClone(const void* obj, bool has_ttl, bool add_ttl) const = 0;
 
   void CollectExpired();

@@ -19,6 +19,7 @@
 
 #include "common/rapidhash.h"
 #include "core/detail/stateless_allocator.h"
+#include "core/member_expiry.h"
 #include "core/oah_base.h"
 #include "core/oah_ptr.h"
 #include "core/simd_op.h"
@@ -145,6 +146,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
           if (!entry)
             continue;
           if (now != 0 && entry.HasExpiry() && entry.GetExpiry() <= now) {
+            NotifyExpiry(owner_, entry, now);
             entry.ExpireIfNeeded(now, &owner_->size_, &owner_->obj_alloc_used_);
             continue;
           }
@@ -832,8 +834,18 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   // Lazily expires `entry` when it carries a live TTL. Templated on Expire so no-TTL callers
   // select the <false> instantiation, whose body compiles to nothing.
   template <bool Expire> void ExpireIfNeeded(Entry entry) {
-    if constexpr (Expire)
+    if constexpr (Expire) {
+      NotifyExpiry(this, entry, time_now_);
       entry.ExpireIfNeeded(time_now_, &size_, &obj_alloc_used_);
+    }
+  }
+
+  // Reports an entry that lazy expiry is about to delete to tl_member_expiry_hook.
+  static void NotifyExpiry(const void* owner, Entry entry, uint32_t now) {
+    if (tl_member_expiry_hook && entry.HasExpiry() && entry.GetExpiry() <= now) {
+      const oah::key::Decoded key = oah::key::Decode(entry.StoredKey());
+      tl_member_expiry_hook(owner, GetKeyView(key));
+    }
   }
 
   // Runtime dispatch on expiration_used_: no-TTL sets run no expiry code at all.

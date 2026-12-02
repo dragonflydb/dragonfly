@@ -1371,8 +1371,6 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
   // would expire it. Resumed once the streamers run, so every expiry is logged.
   AllowExpiryOnAllShards(false);
 
-  // TODO(#8410): RdbLoader still drops keys whose TTL passed (ShouldDiscardKey), so a key the log
-  // later PERSISTs is lost. The base must load as it was, as Valkey does for AOF preambles.
   if (!manifest.base_path.empty() && !LoadAofBase(dir, manifest.base_path, load))
     return AofResumeResult::kStopped;
 
@@ -1923,8 +1921,9 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
     aof_restore_.done.Start(1);
     load_fiber_ = service_.proactor_pool().GetNextProactor()->LaunchFiber(
         "aof_load", [this, dir, plan = std::move(plan)] {
+          // The base keeps keys past their deadline: the log replays on top at its own times.
           AofBase base = RunAof(dir, plan, &service_, &aof_restore_, [this](const string& path) {
-            return Load(path, LoadExistingKeys::kFail).Get();
+            return Load(path, LoadExistingKeys::kFail, /*keep_expired=*/true).Get();
           });
           if (base.cancelled) {
             service_.RemoveLoadingState();
@@ -2120,7 +2119,7 @@ GenericError ServerFamily::CheckSnapshotLoadable(const std::string& path) {
 // It starts one more fiber that waits for all load fibers to finish and returns the first
 // error (if any occurred) with a future.
 fb2::Future<GenericError> ServerFamily::Load(const std::string& path,
-                                             LoadExistingKeys existing_keys) {
+                                             LoadExistingKeys existing_keys, bool keep_expired) {
   DCHECK(!path.empty());
   DCHECK_GT(shard_count(), 0u);
 
@@ -2157,6 +2156,7 @@ fb2::Future<GenericError> ServerFamily::Load(const std::string& path,
   load_fibers.reserve(paths.size());
 
   LoadOptions load_opts;
+  load_opts.keep_expired = keep_expired;
   auto load_context = std::make_unique<RdbLoadContext>();
   if (absl::EndsWith(path, "summary.dfs")) {
     // we read summary first to get snapshot_id and load data correctly
@@ -2422,6 +2422,7 @@ std::error_code ServerFamily::LoadRdb(const std::string& rdb_file, LoadExistingK
 
     RdbLoader loader{&service_, load_context, filt_snapshot_id};
     loader.SetShardCount(load_opts->shard_count);
+    loader.SetKeepExpired(load_opts->keep_expired);
     loader.set_source_size_provider([file = res.value()] { return file->Size(); });
     if (existing_keys == LoadExistingKeys::kOverride) {
       loader.SetOverrideExistingKeys(true);

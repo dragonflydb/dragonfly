@@ -1964,6 +1964,13 @@ TEST_F(GenericFamilyTest, FieldExpireSet) {
   EXPECT_EQ(10, CheckedInt({"fieldttl", "key", "a"}));
   AdvanceTime(10'000);
   EXPECT_THAT(Run({"SMEMBERS", "key"}), RespArray(ElementsAre()));
+
+  // The absolute form, as the journal records it.
+  Run("SADD key a b");
+  string at_ms = absl::StrCat(TEST_current_time_ms + 20'000);
+  EXPECT_THAT(Run(absl::StrCat("FIELDEXPIRE key PXAT ", at_ms, " a b")),
+              RespArray(ElementsAre(IntArg(1), IntArg(1))));
+  EXPECT_EQ(20, CheckedInt({"fieldttl", "key", "a"}));
 }
 
 TEST_F(GenericFamilyTest, FieldExpireHset) {

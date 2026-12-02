@@ -33,6 +33,11 @@ class JournalApplier {
   // A global command waits in multi_shard_exe_ for every flow, and exactly one of them executes it.
   bool Apply(TransactionData&& tx_data, ExecutionState* cntx);
 
+  // Runs every record at time_ms instead of the wall clock, for AOF replay.
+  void PinTime(uint64_t time_ms) {
+    executor_.PinTime(time_ms);
+  }
+
  private:
   bool Execute(TransactionData&& tx_data);
 

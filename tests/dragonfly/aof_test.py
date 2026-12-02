@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import time
 
 import async_timeout
 import pytest
@@ -43,9 +44,43 @@ async def test_replay_restores_data(df_factory: DflyInstanceFactory, tmp_path):
     assert await SeederV2.capture(client) == before
 
 
-# TODO: a test with TTLs: keys whose deadline passes during replay must survive until a later
-# record (PERSIST, PEXPIRE) changes them. Deadlines that passed while the server was down need the
-# time-based commands fix first, see docs/aof.md.
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2})
+async def test_replay_repeats_time_decisions(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+
+    # Before the deadline: k becomes 15 expiring at it, and p loses its TTL.
+    deadline_ms = int(time.time() * 1000) + 1500
+    await client.execute_command(f"SET k 10 PXAT {deadline_ms}")
+    await client.incrby("k", 5)
+    await client.execute_command(f"SET p 1 PXAT {deadline_ms}")
+    await client.persist("p")
+
+    # f expires when HINCRBY touches it, so HINCRBY starts over. The entry read by c1 is idle long
+    # enough for XAUTOCLAIM to move it to c2.
+    await client.execute_command("HSETEX h 1 f 5")
+    await client.execute_command("XADD s 1-0 a 1")
+    await client.execute_command("XGROUP CREATE s g 0")
+    await client.execute_command("XREADGROUP GROUP g c1 STREAMS s >")
+    await asyncio.sleep(1.2)
+    assert await client.hincrby("h", "f", 1) == 1
+    await client.execute_command("XAUTOCLAIM s g c2 1000 0")
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    # Replay decides nothing by the clock: each expiry and claim replays as it happened.
+    await asyncio.sleep(max(0.0, deadline_ms / 1000 - time.time()) + 0.5)
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.get("k") is None
+    assert await client.get("p") == "1"
+    assert await client.ttl("p") == -1
+    assert await client.hget("h", "f") == "1"
+    assert await client.execute_command("FIELDTTL h f") == -1
+    pending = await client.execute_command("XPENDING s g - + 10")
+    assert pending[0][1] == "c2"
 
 
 @pytest.mark.exclude_epoll

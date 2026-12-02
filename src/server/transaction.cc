@@ -500,7 +500,8 @@ void Transaction::StartMultiNonAtomic(MultiRole role) {
 }
 
 void Transaction::InitTxTime() {
-  time_now_ms_ = GetCurrentTimeMs();
+  if (!time_pinned_)
+    time_now_ms_ = GetCurrentTimeMs();
 }
 
 void Transaction::MultiSwitchCmd(const CommandId* cid) {
@@ -700,6 +701,7 @@ void Transaction::RunCallback(EngineShard* shard) {
 
   auto& db_slice = GetDbSlice(shard->shard_id());
   db_slice.SetTrackingNoLoopClient(tracking_noloop_client_);
+  ResetMemberOwners();
 
   RunnableResult result;
   try {
@@ -730,6 +732,7 @@ void Transaction::RunCallback(EngineShard* shard) {
 
   db_slice.SetTrackingNoLoopClient(0);
   db_slice.OnCbFinishBlocking();
+  ResetMemberOwners();
 
   // Handle result flags to alter behaviour.
   if (result.flags & RunnableResult::AVOID_CONCLUDING) {

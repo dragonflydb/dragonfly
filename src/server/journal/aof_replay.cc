@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "base/logging.h"
+#include "server/common.h"
 #include "server/engine_shard_set.h"
 #include "server/error.h"
 #include "server/journal/aof_chain_reader.h"
@@ -34,6 +35,11 @@ error_code ReplayChain(string_view dir, ShardId sid, AofManifest::Cut cut, Servi
   JournalReader reader{&chain, /*dbid=*/0};
   TransactionReader tx_reader;
   JournalApplier applier(service, std::move(mse));
+
+  // The log holds the outcome of every time decision: deadlines are absolute, and each expiry is a
+  // DEL, HDEL or SREM where it happened. Replay must not decide anything by the clock, so it runs
+  // at the earliest time the member clock can express, before any logged deadline.
+  applier.PinTime(kMemberExpiryBase * 1000);
   TransactionData tx;
 
   // Records read, compared with the block headers below.

@@ -579,6 +579,13 @@ OpResult<array<int64_t, 5>> OpThrottle(const OpArgs& op_args, const string_view 
         return res.status();
       }
     }
+
+    // Journal the resulting state, so replay and replicas do not decide by the clock again.
+    if (op_args.shard->journal()) {
+      const string tat_str = absl::StrCat(new_tat_ns);
+      const string at_str = absl::StrCat(new_tat_ms);
+      RecordJournal(op_args, "SET", {key, tat_str, "PXAT", at_str});
+    }
   }
 
   return array<int64_t, 5>{limited ? 1 : 0, limit, remaining, retry_after_ms, reset_after_ms};
@@ -1904,8 +1911,9 @@ void RegisterStringFamily(CommandRegistry* registry) {
       << CI{"GETRANGE", CO::READONLY, 4, 1, 1}.SetAsyncHandler(CmdGetRange)
       << CI{"SUBSTR", CO::READONLY, 4, 1, 1}.SetAsyncHandler(CmdGetRange)  // Alias for GetRange
       << CI{"SETRANGE", CO::JOURNALED | CO::DENYOOM, 4, 1, 1}.SetAsyncHandler(CmdSetRange)
-      << CI{"CL.THROTTLE", CO::RW | CO::DENYOOM | CO::FAST, -5, 1, 1, acl::THROTTLE}.HFUNC(
-             ClThrottle)
+      << CI{"CL.THROTTLE", CO::RW | CO::DENYOOM | CO::FAST | CO::NO_AUTOJOURNAL, -5, 1, 1,
+            acl::THROTTLE}
+             .HFUNC(ClThrottle)
       << CI{"GAT", CO::RW | CO::DENYOOM | CO::NO_AUTOJOURNAL | CO::HIDDEN, -2, 1, -1}
              .SetAsyncHandler(CmdGAT);
 }

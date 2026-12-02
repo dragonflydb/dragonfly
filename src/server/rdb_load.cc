@@ -585,7 +585,8 @@ void RdbLoaderBase::OpaqueObjLoader::CreateSet(const LoadTrace* ltrace) {
         set = static_cast<Set*>(pv_->RObjPtr());
       } else {
         set = CompactObj::AllocateMR<Set>();
-        set->set_time(MemberTimeSeconds(GetCurrentTimeMs()));
+        // A zero clock keeps every member, with ttl_sec below then holding its absolute deadline.
+        set->set_time(config_.keep_expired ? 0 : MemberTimeSeconds(GetCurrentTimeMs()));
         inner_obj = set;
 
         // Expand the set up front to avoid rehashing.
@@ -710,7 +711,8 @@ void RdbLoaderBase::OpaqueObjLoader::CreateHMap(const LoadTrace* ltrace) {
         string_map = static_cast<Map*>(pv_->RObjPtr());
       } else {
         string_map = CompactObj::AllocateMR<Map>();
-        string_map->set_time(MemberTimeSeconds(GetCurrentTimeMs()));
+        // A zero clock keeps every field, with ttl_sec below then holding its absolute deadline.
+        string_map->set_time(config_.keep_expired ? 0 : MemberTimeSeconds(GetCurrentTimeMs()));
 
         // Expand the map up front to avoid rehashing.
         string_map->Reserve((config_.reserve > len) ? config_.reserve : len);
@@ -3560,7 +3562,7 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
     return;
   }
 
-  if (item->expire_ms > 0 && db_cntx.time_now_ms >= item->expire_ms) {
+  if (item->expire_ms > 0 && db_cntx.time_now_ms >= item->expire_ms && !keep_expired_) {
     VLOG(2) << "Expire key on load: " << item->key;
     return;
   }
@@ -3752,6 +3754,7 @@ auto RdbLoader::ReadAndDispatchObject(int object_type, std::string& key,
       // finalize is the post-read state and tells the caller whether this call finished reading
       // the object or has remaining data to read.
       .finalize = finalized,
+      .keep_expired = keep_expired_,
   };
   pending_read_.reserve = 0;
 
@@ -3804,7 +3807,7 @@ bool RdbLoader::ShouldDiscardKey(std::string_view key, const ObjSettings& settin
    * Similarly if the RDB is the preamble of an AOF file, we want to
    * load all the keys as they are, since the log of operations later
    * assume to work in an exact keyspace state. */
-  if (ServerState::tlocal()->is_master && (settings.has_expired)) {
+  if (ServerState::tlocal()->is_master && settings.has_expired && !keep_expired_) {
     VLOG(3) << "Expire key on read: " << key;
     return true;
   }

@@ -119,6 +119,7 @@ class StringSet : public DenseSet {
   uint32_t ObjExpireTime(const void* obj) const final;
   void ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) final;
   void ObjDelete(void* obj) const final;
+  std::string_view ObjKey(const void* obj) const final;
   void* ObjectClone(const void* obj, bool has_ttl, bool add_ttl) const final;
   sds MakeSetSds(std::string_view src, uint32_t ttl_sec) const;
 

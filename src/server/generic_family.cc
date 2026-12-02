@@ -1024,9 +1024,11 @@ OpResult<vector<long>> OpFieldExpire(const OpArgs& op_args, string_view key, uin
       if (missing.size() > 1)
         RecordJournal(op_args, "SREM"sv, missing);
     }
-    // FIELDEXPIRE is NO_AUTOJOURNAL because the hash branch above journals its own effect.
-    string ttl = absl::StrCat(ttl_sec);
-    absl::InlinedVector<std::string_view, 6> args{key, ttl};
+    // FIELDEXPIRE is NO_AUTOJOURNAL because the hash branch above journals its own effect. The
+    // deadline is absolute, so a replica or a replay that applies it later keeps it unchanged.
+    uint64_t member_deadline = uint64_t(MemberTimeSeconds(op_args.db_cntx.time_now_ms)) + ttl_sec;
+    string at_ms = absl::StrCat((member_deadline + kMemberExpiryBase) * 1000);
+    absl::InlinedVector<std::string_view, 6> args{key, "PXAT", at_ms};
     args.insert(args.end(), values.begin(), values.end());
     RecordJournal(op_args, "FIELDEXPIRE"sv, args);
   }
@@ -2581,7 +2583,17 @@ void GenericFamily::Restore(CmdArgParser parser, CommandContext* cmd_cntx) {
 
 void GenericFamily::FieldExpire(CmdArgParser parser, CommandContext* cmd_cntx) {
   string_view key = parser.Next();
-  uint32_t ttl_sec = parser.Next<FInt<uint32_t{1}, uint32_t{kMaxExpireDeadlineSec}>>();
+  uint32_t ttl_sec;
+
+  // PXAT <unix-ms> sets an absolute deadline, as the journal records it.
+  if (parser.Check("PXAT")) {
+    uint64_t at_ms = parser.Next<uint64_t>();
+    int64_t now_sec = MemberTimeSeconds(cmd_cntx->tx()->GetDbContext().time_now_ms);
+    int64_t ttl = int64_t(at_ms / 1000) - int64_t(kMemberExpiryBase) - now_sec;
+    ttl_sec = uint32_t(std::clamp<int64_t>(ttl, 1, kMaxExpireDeadlineSec));
+  } else {
+    ttl_sec = parser.Next<FInt<uint32_t{1}, uint32_t{kMaxExpireDeadlineSec}>>();
+  }
   if (auto err = parser.TakeError(); err) {
     return cmd_cntx->SendError(err.MakeReply());
   }
