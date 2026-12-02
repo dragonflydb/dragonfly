@@ -22,6 +22,10 @@ namespace dfly {
 
 #ifdef __linux__
 
+// A shard's log failed: a write or fdatasync failed, and no checkpoint has superseded it yet.
+// Callable from any thread.
+bool AofLogFailed();
+
 // Writes a shard's journal records to its AOF segments. Used only from the shard's thread.
 // One writer receives the records; a second one is the spare, an empty next segment prepared in
 // the background, so a rotation only switches between the two and never creates a file.
@@ -68,6 +72,9 @@ class AofStreamer : public journal::JournalConsumerInterface {
   void Seal();
 
   AofStats GetStats() const;
+
+  // No write or fdatasync failed since the last checkpoint that superseded the failed segment.
+  bool WriteOk() const;
 
  private:
   // Starts spare_fb_: it shuts down the writer standby_ holds, if any (the one a rotation left),
@@ -116,10 +123,20 @@ class AofStreamer : public journal::JournalConsumerInterface {
   // Total time the shard was blocked by backpressure.
   uint64_t throttle_usec_ = 0;
 
+  // Counted in AofLogFailed(), see UpdateFailed().
+  bool counted_failed_ = false;
+
+  // Brings AofLogFailed() in line with WriteOk().
+  void UpdateFailed();
+
   friend class AofStreamerOneShardTest;
 };
 
 #else
+
+inline bool AofLogFailed() {
+  return false;
+}
 
 // No-op: the AOF segment writer needs io_uring files, so --aof is rejected at startup.
 class AofStreamer : public journal::JournalConsumerInterface {

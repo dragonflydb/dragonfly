@@ -272,8 +272,8 @@ void AofSegmentWriter::OnSyncDone(size_t sync_offset, uint64_t sync_lsn, uint64_
   RecordSync(start_cycles);
   if (res < 0) {
     // Never retried: the kernel may have dropped the dirty pages ("fsyncgate"), so a later
-    // success would prove nothing.
-    // TODO: decide how to trigger an immediate checkpoint (#8410) to recover.
+    // success would prove nothing. The checkpoint fiber recovers with a checkpoint, and writes
+    // are rejected meanwhile (AofLogFailed()).
     if (!ec_)
       ec_ = IoError(res);
     LOG(ERROR) << "AOF fdatasync failed: " << IoError(res).message();

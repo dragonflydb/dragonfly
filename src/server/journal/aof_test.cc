@@ -20,6 +20,7 @@
 #include "util/fibers/pool.h"
 
 #ifdef __linux__
+#include "facade/facade_test.h"
 #include "io/file_util.h"
 #include "server/engine_shard_set.h"
 #include "server/journal/aof_chain_reader.h"
@@ -39,6 +40,7 @@ ABSL_DECLARE_FLAG(bool, force_epoll);
 namespace dfly {
 
 using namespace std;
+using facade::ErrArg;
 
 class AofTest : public ::testing::Test {
  protected:
@@ -467,6 +469,11 @@ class AofStreamerOneShardTest : public AofStreamerTest {
   static void SetRetiring(AofStreamer* streamer, bool retiring) {
     streamer->spare_ready_ = !retiring;
   }
+
+  // As if the final write or fdatasync of the segment a rotation left had failed.
+  static void SetRetiredError(AofStreamer* streamer, error_code ec) {
+    streamer->retired_ec_ = ec;
+  }
 };
 
 // TODO: cover a crash while preparing a spare. Leave each partial state on disk (a leftover
@@ -537,6 +544,24 @@ TEST_F(AofStreamerOneShardTest, DurableLsnWaitsForRetiredSegment) {
     SetRetiring(streamer, false);
     EXPECT_EQ(streamer->DurableLsn(), cut);
   });
+}
+
+TEST_F(AofStreamerOneShardTest, FailedLogRejectsWrites) {
+  Run("set a 1");
+  AofStreamer* streamer = shard_set->Await(0, [] { return EngineShard::tlocal()->aof_streamer(); });
+
+  // The heartbeat notices the failed segment.
+  shard_set->Await(0, [&] {
+    SetRetiredError(streamer, make_error_code(errc::io_error));
+    streamer->Seal();
+  });
+  EXPECT_TRUE(AofLogFailed());
+  EXPECT_THAT(Run("set a 2"), ErrArg("MISCONF"));
+  EXPECT_EQ(Run("get a"), "1");
+
+  // The checkpoint fiber takes a checkpoint, which supersedes the failed segment.
+  ASSERT_TRUE(WaitUntilCondition([] { return !AofLogFailed(); }, 10s));
+  EXPECT_EQ(Run("set a 2"), "OK");
 }
 
 class AofChainReaderTest : public AofSegmentWriterTest {

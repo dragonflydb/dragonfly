@@ -2295,6 +2295,15 @@ void ServerFamily::AofCheckpointScheduling() {
     if (save_info.aof_rebase == AofRebase::kSyncing)
       continue;
 
+    // A failed write or fdatasync stopped a shard's log, and writes are rejected meanwhile: only a
+    // checkpoint lets it log again.
+    if (AofLogFailed()) {
+      LOG(WARNING) << "An AOF shard cannot log writes: taking a checkpoint";
+      if (GenericError ec = DoAofCheckpoint(); ec)
+        LOG(WARNING) << "AOF checkpoint after a write failure failed: " << ec.Format();
+      continue;
+    }
+
     atomic_size_t total_log_size = 0;
     shard_set->RunBriefInParallel([&](EngineShard* shard) {
       if (AofStreamer* streamer = shard->aof_streamer(); streamer)
