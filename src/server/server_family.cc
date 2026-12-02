@@ -174,6 +174,9 @@ ABSL_DECLARE_FLAG(std::string, notify_keyspace_events);
 ABSL_DECLARE_FLAG(bool, cache_mode);
 ABSL_DECLARE_FLAG(int32_t, hz);
 ABSL_DECLARE_FLAG(bool, experimental_cascaded_partial_sync);
+#ifdef __linux__
+ABSL_DECLARE_FLAG(strings::MemoryBytesFlag, aof_max_buffered_bytes);
+#endif
 ABSL_DECLARE_FLAG(bool, tls);
 ABSL_DECLARE_FLAG(string, tls_ca_cert_file);
 ABSL_DECLARE_FLAG(string, tls_ca_cert_dir);
@@ -1075,6 +1078,12 @@ string AofStartupError(string_view dir) {
     return "--aof needs io_uring";
   if (GetFlag(FLAGS_hz) <= 0)
     return "--aof needs --hz > 0, the heartbeat seals AOF blocks";
+
+#ifdef __linux__
+  // Smaller, the heartbeat could wait on the unsealed block holding its own records.
+  if (GetFlag(FLAGS_aof_max_buffered_bytes).value < kAofBlockBytes)
+    return absl::StrCat("--aof_max_buffered_bytes must be at least ", kAofBlockBytes);
+#endif
   if (GetFlag(FLAGS_experimental_cascaded_partial_sync))
     return "--aof does not support --experimental_cascaded_partial_sync, it resets journal LSNs";
 
@@ -2264,6 +2273,16 @@ void ServerFamily::AofCheckpointScheduling() {
     // Appending is paused until the rebase, so the log does not grow meanwhile.
     if (save_info.aof_rebase == AofRebase::kSyncing)
       continue;
+
+    // A failed write or fdatasync stopped a shard's log, and writes are rejected meanwhile: only a
+    // checkpoint lets it log again.
+    if (AofLogFailed()) {
+      // Retried every second while the failure lasts.
+      LOG_EVERY_T(WARNING, 60) << "An AOF shard cannot log writes: taking a checkpoint";
+      if (GenericError ec = DoAofCheckpoint(); ec)
+        LOG_EVERY_T(WARNING, 60) << "AOF checkpoint after a write failure failed: " << ec.Format();
+      continue;
+    }
 
     atomic_size_t total_log_size = 0;
     shard_set->RunBriefInParallel([&](EngineShard* shard) {

@@ -9,8 +9,10 @@
 #include "base/cycle_clock.h"
 #include "base/logging.h"
 #include "facade/facade_types.h"
+#include "server/engine_shard_set.h"
 #include "server/error.h"
 #include "server/journal/journal.h"
+#include "server/server_state.h"
 #include "strings/human_readable.h"
 
 using facade::operator""_MB;
@@ -22,6 +24,10 @@ ABSL_FLAG(strings::MemoryBytesFlag, aof_max_buffered_bytes, 64_MB,
 namespace dfly {
 
 using namespace std;
+
+bool AofLogFailed() {
+  return ServerState::tlocal()->aof_failed_shards > 0;
+}
 
 AofStreamer::AofStreamer(string dir, uint32_t shard_id, uint32_t shard_count)
     : dir_(std::move(dir)),
@@ -59,12 +65,23 @@ error_code AofStreamer::Shutdown() {
     error_code discard_ec = standby_->Discard();
     LOG_IF(WARNING, discard_ec) << "Failed to remove the AOF spare: " << discard_ec.message();
   }
+
+  // The shard stops logging anyway.
+  if (counted_failed_)
+    PublishFailed(-1);
+  counted_failed_ = false;
   return retired_ec_ ? retired_ec_ : ec;
 }
 
 bool AofStreamer::WaitSpareReady() {
   // May yield, so Rotate() does not have to.
   spare_fb_.JoinIfNeeded();
+
+  // A spare whose open failed is retried by each checkpoint, so a recovered disk resumes the log.
+  if (!spare_ready_) {
+    PrepareSpare(seq_ + 1);
+    spare_fb_.JoinIfNeeded();
+  }
   return spare_ready_;
 }
 
@@ -111,8 +128,7 @@ void AofStreamer::PrepareSpare(uint64_t seq) {
 
     auto spare = make_shared<AofSegmentWriter>(dir_, shard_id_, shard_count_);
 
-    // No retries: a failed open means a failing disk, as with write errors (#8464). Without a
-    // spare, every later checkpoint fails before its cut, so only a restart recovers.
+    // Until a checkpoint's WaitSpareReady() retries it, every checkpoint fails before its cut.
     // TODO: report it through the checkpoint's error, not only this log line.
     if (error_code ec = spare->Open(seq); ec) {
       LOG(ERROR) << "Failed to prepare AOF segment " << seq << ": " << ec.message();
@@ -157,10 +173,7 @@ void AofStreamer::ConsumeJournalChange(const journal::JournalChangeItem& item) {
 void AofStreamer::ThrottleIfNeeded() {
   // TODO: decide whether backpressure should ever give up instead of stalling the shard.
   // The open block leaves PendingBytes() only once sealed: when it fills up, or by the heartbeat.
-  // With a limit below kAofBlockBytes, the heartbeat can wait here on the unsealed block holding
-  // its own expiry records, and nothing seals it.
-  // TODO: refuse to start with --aof_max_buffered_bytes below kAofBlockBytes (8KB), or seal the
-  // open block before waiting.
+  // Hence --aof_max_buffered_bytes is at least kAofBlockBytes (see AofStartupError).
 
   // A rotation may retire and release the writer while ThrottleIfNeeded() waits in it; this
   // reference keeps it alive until the wait returns.
@@ -174,6 +187,32 @@ void AofStreamer::ThrottleIfNeeded() {
 
 void AofStreamer::Seal() {
   active_->Seal();
+  UpdateFailed();
+}
+
+bool AofStreamer::WriteOk() const {
+  return !active_->error() && !retired_ec_ && !(Retiring() && standby_->error());
+}
+
+void AofStreamer::UpdateFailed() {
+  bool failed = !WriteOk();
+  if (failed == counted_failed_)
+    return;
+  counted_failed_ = failed;
+  if (failed) {
+    LOG(ERROR) << "AOF shard " << shard_id_ << " cannot log writes until a checkpoint succeeds";
+    PublishFailed(1);
+  } else {
+    LOG(INFO) << "AOF shard " << shard_id_ << " logs writes again";
+    PublishFailed(-1);
+  }
+}
+
+void AofStreamer::PublishFailed(int delta) {
+  // Non-blocking, so the heartbeat never yields here. Each thread applies them in order.
+  shard_set->pool()->DispatchBrief([delta](unsigned, util::ProactorBase*) {
+    ServerState::tlocal()->aof_failed_shards += delta;
+  });
 }
 
 AofStats AofStreamer::GetStats() const {
@@ -192,7 +231,7 @@ AofStats AofStreamer::GetStats() const {
     st.fsync += standby_->fsync_stats();
   }
   st.throttle_usec = throttle_usec_;
-  st.write_ok = !active_->error() && !retired_ec_ && !(Retiring() && standby_->error());
+  st.write_ok = WriteOk();
   return st;
 }
 

@@ -55,6 +55,7 @@ extern "C" {
 #include "server/generic_family.h"
 #include "server/hset_family.h"
 #include "server/http_api.h"
+#include "server/journal/aof_streamer.h"
 #include "server/multi_command_squasher.h"
 #include "server/namespaces.h"
 #include "server/script_mgr.h"
@@ -183,6 +184,9 @@ using namespace facade;
 namespace h2 = boost::beast::http;
 
 namespace {
+
+constexpr char kAofFailedErr[] =
+    "-MISCONF Errors writing to the AOF file: writes are rejected until a checkpoint succeeds";
 
 std::optional<VarzFunction> engine_varz;
 
@@ -1431,6 +1435,16 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
         "-MISCONF AOF is rebasing and does not log writes: send REPLICAOF to resync, or REPLICAOF "
         "NO ONE to take a new base"};
 
+  // A shard's AOF failed, so a write would not be logged until a checkpoint supersedes the failed
+  // segment. A replica still applies its master's stream, as data must follow the master.
+  // A script was checked when it started, so it runs whole (see EvalInternal).
+  if (is_write_cmd && !under_script && AofLogFailed()) {
+    if (!dfly_cntx.is_replicating) {
+      return ErrorReply{kAofFailedErr};
+    }
+    LOG_EVERY_T(ERROR, 10) << "Replica applies writes that its AOF cannot log";
+  }
+
   if (multi_active) {
     if (cmd_name == "WATCH" || cmd_name == "FLUSHALL" || cmd_name == "FLUSHDB" ||
         cid.IsSubscribeFamily())
@@ -2380,6 +2394,11 @@ void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, 
   auto* conn_cntx = cmd_cntx->server_conn_cntx();
   DCHECK(!conn_cntx->conn_state.script_info);  // we should not call eval from the script.
 
+  // Checked once, so a log failing midway cannot reject the rest. EXEC checked its own scripts.
+  if (!read_only && !conn_cntx->conn_state.exec_info.IsRunning() && !conn_cntx->is_replicating &&
+      AofLogFailed())
+    return cmd_cntx->SendError(kAofFailedErr);
+
   // TODO: to determine whether the script is RO by scanning all "redis.p?call" calls
   // and checking whether all invocations consist of RO commands.
   // we can do it once during script insertion into script mgr.
@@ -2648,6 +2667,13 @@ void Service::Exec(CmdArgParser, CommandContext* cmd_cntx) {
         return rb->SendError(std::move(error));
     }
   }
+
+  // Writes queued before a shard's AOF failed must not run unlogged.
+  if (AofLogFailed() && ranges::any_of(exec_info.body, [](const auto& scmd) {
+        return scmd.Cid()->IsJournaled() ||
+               (scmd.Cid()->IsEvalGroup() && !scmd.Cid()->IsReadOnly());
+      }))
+    return rb->SendError(kAofFailedErr);
 
   // The transaction can contain script load script execution, determine their presence ahead to
   // customize logic below.

@@ -258,6 +258,9 @@ class ServerState {  // public struct - to allow initialization.
 
   // The AOF is rebasing: appending is paused until a new base commits.
   bool aof_rebasing = false;
+
+  // Shards whose AOF log failed, see AofStreamer::UpdateFailed().
+  uint32_t aof_failed_shards = 0;
   uint32_t log_slower_than_usec = UINT32_MAX;
   uint32_t max_squash_cmd_num = 32;
 
