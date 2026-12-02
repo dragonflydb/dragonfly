@@ -490,7 +490,7 @@ TEST_F(SearchTest, CheckFuzzy) {
     PrepareQuery("%jane%");
 
     ExpectAll("jane", "jan", "janet", "jayne", "jone", "JANE doe", "about jane");
-    ExpectNone("janexy", "jnae", "joan", "dev");
+    ExpectNone("janexy", "jnae", "joan", "john", "maryjane", "dev");
 
     EXPECT_TRUE(Check()) << GetError();
   }
@@ -2757,6 +2757,31 @@ BENCHMARK(BM_SearchByType_Diverse)
     ->Args({10000, 5, static_cast<int>(SearchType::INFIX)})
     ->ArgNames({"docs", "pattern_len", "search_type"})
     ->Unit(benchmark::kMicrosecond);
+
+// A fuzzy query walks the dictionary of the field: e-mail words as in one shard of a big index,
+// mostly a name with a number.
+static void BM_SearchFuzzy(benchmark::State& state) {
+  auto schema = MakeSimpleSchema({{"email", SchemaField::TEXT}});
+  FieldIndices indices{schema, kEmptyOptions, PMR_NS::get_default_resource(), nullptr};
+
+  const string_view kNames[] = {"jane", "john", "mary", "joan", "dane", "emma", "jan", "june"};
+  for (size_t i = 0; i < 50'000; i++) {
+    string word{kNames[i % size(kNames)]};
+    if (i % 49 != 0)
+      absl::StrAppend(&word, i);
+    indices.Add(i, MockedDocument{Map{{"email", word}}});
+  }
+
+  string percents(state.range(0), '%');
+  SearchAlgorithm algo{};
+  QueryParams params;
+  CHECK(algo.Init(absl::StrCat(percents, "jane", percents), &params));
+  while (state.KeepRunning()) {
+    auto result = algo.Search(&indices);
+    benchmark::DoNotOptimize(result);
+  }
+}
+BENCHMARK(BM_SearchFuzzy)->DenseRange(1, 3)->ArgName("distance")->Unit(benchmark::kMicrosecond);
 
 // Helper function to generate random vector
 static std::vector<float> GenerateRandomVector(size_t dims, unsigned seed = 42) {

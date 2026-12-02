@@ -111,6 +111,16 @@ template <typename V> struct RaxTreeMap {
       return *this;
     }
 
+    // Moves to the first key not less than `key`: one seek, while assigning a new lower_bound()
+    // seeks twice.
+    void SeekLowerBound(std::string_view key) {
+      assert(IsValid());
+      if (raxSeek(&it_, ">=", to_key_ptr(key), key.size()))
+        operator++();
+      else
+        InvalidateIterator();
+    }
+
     /* After operator++() the first value (string_view) is invalid. So make sure your copied it to
      * string */
     std::pair<std::string_view, V&> operator*() const {

@@ -300,31 +300,31 @@ EditDistanceMatcher::EditDistanceMatcher(string_view query, uint32_t max_edits)
   }
 }
 
-bool EditDistanceMatcher::Matches(string_view text) const {
-  absl::InlinedVector<uint32_t, 32> chars;
-  for (size_t i = 0, len = 0; i < text.size(); i += len) {
-    if (chars.size() == query_.size() + max_edits_)
-      return false;
-    len = Utf8CodepointLen(text, i);
-    chars.push_back(PackCodepoint(text, i, len));
-  }
-  if (chars.size() + max_edits_ < query_.size())
-    return false;
+bool EditDistanceMatcher::Matches(string_view text, size_t* dead_len) const {
+  if (dead_len)
+    *dead_len = 0;
 
-  // Two rows of the edit distance table; once a whole row is out of reach, so is the end.
+  // Two rows of the edit distance table; once a whole row is out of reach, so is every text that
+  // starts with the letters read.
   absl::InlinedVector<uint32_t, 32> prev(query_.size() + 1), cur(query_.size() + 1);
   for (size_t j = 0; j < prev.size(); ++j)
     prev[j] = j;
-  for (size_t i = 0; i < chars.size(); ++i) {
-    cur[0] = i + 1;
+  for (size_t i = 0, len = 0; i < text.size(); i += len) {
+    len = Utf8CodepointLen(text, i);
+    uint32_t letter = PackCodepoint(text, i, len);
+    cur[0] = prev[0] + 1;
     uint32_t row_min = cur[0];
     for (size_t j = 0; j < query_.size(); ++j) {
-      uint32_t replace = prev[j] + (chars[i] == query_[j] ? 0 : 1);
+      uint32_t replace = prev[j] + (letter == query_[j] ? 0 : 1);
       cur[j + 1] = std::min({prev[j + 1] + 1, cur[j] + 1, replace});
       row_min = std::min(row_min, cur[j + 1]);
     }
-    if (row_min > max_edits_)
+    if (row_min > max_edits_) {
+      // A byte that is not a whole letter can be part of one in a longer text.
+      if (dead_len && (len > 1 || static_cast<unsigned char>(text[i]) < 0x80))
+        *dead_len = i + len;
       return false;
+    }
     prev.swap(cur);
   }
   return prev.back() <= max_edits_;
@@ -702,9 +702,21 @@ void BaseStringIndex<C>::MatchFuzzyWithTerm(
     absl::FunctionRef<void(std::string_view term, const Container*)> cb) const {
   StringOrView word_norm{NormalizeQueryWord(word)};
   EditDistanceMatcher matcher{word_norm.view(), max_edits};
-  for (const auto& entry : entries_) {
-    if (!IsGroupSentinel(entry.first) && matcher.Matches(entry.first))
-      cb(entry.first, &entry.second);
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    string_view term = (*it).first;
+    size_t dead_len = 0;
+    if (matcher.Matches(term, &dead_len) && !IsGroupSentinel(term))
+      cb(term, &(*it).second);
+
+    if (dead_len > 0) {
+      // Jump past every term starting with the dead prefix. It ends with a whole letter, so its
+      // last byte is below 0xFF and can be raised by one.
+      string next{term.substr(0, dead_len)};
+      ++next.back();
+      it.SeekLowerBound(next);
+    } else {
+      ++it;
+    }
   }
 }
 

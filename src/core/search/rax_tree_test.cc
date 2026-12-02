@@ -81,6 +81,16 @@ TEST_F(RaxTreeTest, LowerBound) {
   for (auto it = map.lower_bound(string_view{}); it != map.end(); ++it)
     keys2.emplace_back((*it).first);
   EXPECT_EQ(keys, keys2);
+
+  // An iterator seeks on to the first key not less than the given one: the first of a prefix, an
+  // existing key, or the end.
+  auto it = map.begin();
+  it.SeekLowerBound("key-c");
+  EXPECT_EQ((*it).first, "key-c-0");
+  it.SeekLowerBound("key-d-2");
+  EXPECT_EQ((*it).first, "key-d-2");
+  it.SeekLowerBound("key-f");
+  EXPECT_TRUE(it == map.end());
 }
 
 TEST_F(RaxTreeTest, Find) {

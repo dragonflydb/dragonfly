@@ -51,7 +51,9 @@ class EditDistanceMatcher {
  public:
   EditDistanceMatcher(std::string_view query, uint32_t max_edits);
 
-  bool Matches(std::string_view text) const;
+  // On a mismatch, `*dead_len` gets the length of the shortest prefix of `text` that rules out
+  // every text starting with it, or 0.
+  bool Matches(std::string_view text, size_t* dead_len = nullptr) const;
 
  private:
   std::vector<uint32_t> query_;  // code points, each packed from its UTF-8 bytes
@@ -137,6 +139,9 @@ template <typename C> struct BaseStringIndex : public BaseIndex {
   // Posting list key that Matching() looks up for a query word.
   cmn::StringOrView NormalizeForExactQuery(std::string_view word) const;
 
+  // Query word as the affix walks compare it with keys: case folded, not stemmed.
+  cmn::StringOrView NormalizeQueryWord(std::string_view word) const;
+
   // Iterate over all nodes matching on prefix.
   void MatchPrefix(std::string_view prefix, absl::FunctionRef<void(const Container*)> cb) const;
 
@@ -165,7 +170,8 @@ template <typename C> struct BaseStringIndex : public BaseIndex {
       std::string_view pattern,
       absl::FunctionRef<void(std::string_view term, const Container*)> cb) const;
 
-  // Iterate over all terms within `max_edits` Levenshtein edits of `word`.
+  // Iterate over all terms within `max_edits` Levenshtein edits of `word`, skipping the terms that
+  // start with a prefix already too far from it.
   void MatchFuzzyWithTerm(
       std::string_view word, uint32_t max_edits,
       absl::FunctionRef<void(std::string_view term, const Container*)> cb) const;
@@ -221,7 +227,6 @@ template <typename C> struct BaseStringIndex : public BaseIndex {
   virtual void Tokenize(std::string_view value, uint32_t* pos_counter,
                         absl::flat_hash_map<std::string, TermInfo>* out) const = 0;
 
-  cmn::StringOrView NormalizeQueryWord(std::string_view word) const;
   static Container* GetOrCreate(search::RaxTreeMap<Container>* map, std::string_view word,
                                 bool store_freq = false, bool store_positions = false);
   static void Remove(search::RaxTreeMap<Container>* map, DocId id, std::string_view word);

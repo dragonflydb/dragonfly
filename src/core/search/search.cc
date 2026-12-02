@@ -139,16 +139,13 @@ absl::Span<const string> SynonymTokens(const FieldIndices* indices, string_view 
 }
 
 // The test BaseStringIndex::Match*WithTerm applies to index keys.
-template <TagType T>
-bool MatchesAffix(string_view term, string_view affix, const AstAffixNode<T>& node) {
+template <TagType T> bool MatchesAffix(string_view term, string_view affix) {
   if constexpr (T == TagType::PREFIX)
     return term.starts_with(affix);
   else if constexpr (T == TagType::SUFFIX)
     return term.ends_with(affix);
   else if constexpr (T == TagType::INFIX)
     return term.find(affix) != string_view::npos;
-  else if constexpr (T == TagType::FUZZY)
-    return EditDistanceMatcher{affix, node.distance}.Matches(term);
   else
     return GlobMatch(term, affix);
 }
@@ -166,11 +163,21 @@ vector<string_view> GroupTokensForAffix(const Synonyms& syn, const AstAffixNode<
   else if constexpr (T == TagType::WILDCARD)
     prefix = GlobLiteralPrefix(affix);
 
+  // A fuzzy word is decoded once for the whole scan.
+  optional<EditDistanceMatcher> fuzzy;
+  if constexpr (T == TagType::FUZZY)
+    fuzzy.emplace(affix, node.distance);
+
   const auto& terms = syn.TermTokens();
   vector<string_view> tokens;
   for (auto it = terms.lower_bound(prefix); it != terms.end() && it->first.starts_with(prefix);
        ++it) {
-    if (MatchesAffix(it->first, affix, node))
+    bool matches;
+    if constexpr (T == TagType::FUZZY)
+      matches = fuzzy->Matches(it->first);
+    else
+      matches = MatchesAffix<T>(it->first, affix);
+    if (matches)
       tokens.insert(tokens.end(), it->second.begin(), it->second.end());
   }
   rng::sort(tokens);
@@ -392,8 +399,9 @@ struct BasicSearch {
       else if constexpr (T == TagType::FUZZY) {
         index->MatchFuzzyWithTerm(node.affix, node.distance, term_cb);
 
-        // The empty value is as many edits away as the word has letters.
-        if (EditDistanceMatcher{node.affix, node.distance}.Matches(""))
+        // The empty value is as many edits away as the normalized word has letters.
+        cmn::StringOrView word = index->NormalizeQueryWord(node.affix);
+        if (EditDistanceMatcher{word.view(), node.distance}.Matches(""))
           Merge(IndexResult{index->GetEmptyDocs()}, &per_index, LogicOp::OR);
       }
       for (string_view group_token : group_tokens) {

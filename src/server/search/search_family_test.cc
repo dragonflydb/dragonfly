@@ -2713,9 +2713,10 @@ TEST_F(SearchFamilyTest, FuzzySearch) {
   ASSERT_HYBRID_RESP(hybrid);
   EXPECT_THAT(HybridKeys(hybrid), UnorderedElementsAre("d:1", "d:2"));
 
-  // An empty value is as many edits away as the word has letters.
+  // An empty value is as many edits away as the lowercase word has letters (İ gives two).
   EXPECT_THAT(Run({"FT.SEARCH", "idx", "@e:%%ab%%", "NOCONTENT"}), AreNoContentDocIds("d:4"));
   EXPECT_THAT(Run({"FT.SEARCH", "idx", "@e:%ab%", "NOCONTENT"}), kNoResults);
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "@e:%İ%", "NOCONTENT"}), kNoResults);
 
   // A fuzzy match scores as the same word found by prefix, also through a synonym group.
   auto d1_score = [this](string_view query) {
@@ -2733,8 +2734,15 @@ TEST_F(SearchFamilyTest, FuzzySearch) {
   EXPECT_GT(d1_score("@email:%jane%"), 0);
   EXPECT_EQ(d1_score("@email:%jane%"), d1_score("@email:jane*"));
 
+  // A typo reaches the synonym group of the word it is an edit away from.
+  EXPECT_EQ(d1_score("@email:%jand%"), d1_score("@email:%jane%"));
+
   // The key of a synonym group is no word to match.
   EXPECT_THAT(Run({"FT.SEARCH", "idx", "%g1%", "NOCONTENT"}), kNoResults);
+
+  // A group name that is not text does not hang the search.
+  Run({"FT.SYNUPDATE", "idx", "\xff", "jane"});
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "%jane%", "NOCONTENT"}), AreNoContentDocIds("d:1", "d:2"));
 }
 
 TEST_F(SearchFamilyTest, FtProfile) {
