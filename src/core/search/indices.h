@@ -45,6 +45,19 @@ bool GlobMatch(std::string_view text, std::string_view pattern);
 // Literal characters of `pattern` before the first `*` or `?`: every match starts with them.
 std::string GlobLiteralPrefix(std::string_view pattern);
 
+// Whether a text is within `max_edits` Levenshtein edits of the query, counting code points; the
+// test the fuzzy walk applies to index keys. The query is decoded once for all the keys.
+class EditDistanceMatcher {
+ public:
+  EditDistanceMatcher(std::string_view query, uint32_t max_edits);
+
+  bool Matches(std::string_view text) const;
+
+ private:
+  std::vector<uint32_t> query_;  // code points, each packed from its UTF-8 bytes
+  uint32_t max_edits_;
+};
+
 // Per-token indexing payload. `positions` is sorted ascending (1-based per field value,
 // continuous across multi-value fields). Empty when the owning index doesn't store positions.
 struct TermInfo {
@@ -150,6 +163,11 @@ template <typename C> struct BaseStringIndex : public BaseIndex {
   void MatchWildcard(std::string_view pattern, absl::FunctionRef<void(const Container*)> cb) const;
   void MatchWildcardWithTerm(
       std::string_view pattern,
+      absl::FunctionRef<void(std::string_view term, const Container*)> cb) const;
+
+  // Iterate over all terms within `max_edits` Levenshtein edits of `word`.
+  void MatchFuzzyWithTerm(
+      std::string_view word, uint32_t max_edits,
       absl::FunctionRef<void(std::string_view term, const Container*)> cb) const;
 
   // Returns all the terms that appear as keys in the reverse index.

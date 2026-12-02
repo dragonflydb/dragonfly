@@ -484,6 +484,35 @@ TEST_F(SearchTest, CheckPrefix) {
   }
 }
 
+TEST_F(SearchTest, CheckFuzzy) {
+  {
+    // Levenshtein distance: a swap of two letters is two edits.
+    PrepareQuery("%jane%");
+
+    ExpectAll("jane", "jan", "janet", "jayne", "jone", "JANE doe", "about jane");
+    ExpectNone("janexy", "jnae", "joan", "dev");
+
+    EXPECT_TRUE(Check()) << GetError();
+  }
+  {
+    PrepareQuery("%%%jane%%%");
+
+    ExpectAll("ab", "joan", "janexyz");
+    ExpectNone("dev", "abcdefgh");
+
+    EXPECT_TRUE(Check()) << GetError();
+  }
+  {
+    // Edits count letters, not bytes: an added Cyrillic letter is one edit.
+    PrepareQuery("%джейн%");
+
+    ExpectAll("джейн", "ДЖЕЙНИ", "джейк");
+    ExpectNone("джекки");
+
+    EXPECT_TRUE(Check()) << GetError();
+  }
+}
+
 using Map = MockedDocument::Map;
 
 TEST_F(SearchTest, MatchField) {
@@ -3500,6 +3529,28 @@ TEST_F(ScoringTest, SearchPrefixWithScorer) {
   EXPECT_GT(score0, score1) << "Doc matching more prefix terms should score higher";
   EXPECT_GT(score0, 0.0f);
   EXPECT_GT(score1, 0.0f);
+}
+
+TEST_F(ScoringTest, SearchFuzzyWithScorer) {
+  Schema schema = MakeSimpleSchema({{"field", SchemaField::TEXT}});
+  FieldIndices index{schema, kEmptyOptions, PMR_NS::get_default_resource(), nullptr};
+
+  index.Add(0, MockedDocument{"jane jayne janet"});  // 3 terms within one edit of "jane"
+  index.Add(1, MockedDocument{"jane world"});
+  index.Add(2, MockedDocument{"goodbye world"});
+  index.FinalizeInitialization();
+
+  QueryParams params;
+  SearchAlgorithm algo;
+  ASSERT_TRUE(algo.Init("%jane%", &params));
+  algo.SetScorer(ScorerSpec{});
+  auto result = algo.Search(&index);
+
+  // Every matched term is scored, so the doc with more of them ranks higher.
+  ASSERT_EQ(result.text_scores.size(), 2u);
+  absl::flat_hash_map<DocId, float> scores(result.text_scores.begin(), result.text_scores.end());
+  EXPECT_GT(scores[0], scores[1]);
+  EXPECT_GT(scores[1], 0.0f);
 }
 
 TEST_F(ScoringTest, SearchWithoutScorerNoScores) {
