@@ -915,6 +915,10 @@ void DebugCmd::Populate(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
   if (absl::GetFlag(FLAGS_aof) && ServerState::tlocal()->gstate() == GlobalState::LOADING)
     return cmd_cntx->SendError(kLoadingErr);
 
+  // Nor while the AOF is rebasing: nothing logs them until a new base commits.
+  if (ServerState::tlocal()->aof_rebasing)
+    return cmd_cntx->SendError("AOF is rebasing and does not log writes");
+
   optional<PopulateOptions> options = ParsePopulateArgs(parser, cmd_cntx);
   if (!options.has_value()) {
     return;
