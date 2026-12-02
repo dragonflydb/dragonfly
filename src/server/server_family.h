@@ -237,8 +237,10 @@ class ServerFamily {
   // future with error_code. Returns at once while fibers load; whoever waits on the future holds
   // the server LOADING (e.g. a Service::LoadingScope) until it resolves.
   enum class LoadExistingKeys : uint8_t { kFail, kOverride };
-  util::fb2::Future<GenericError> Load(const std::string& file_name,
-                                       LoadExistingKeys existing_keys);
+
+  // keep_expired keeps keys whose deadline passed, see RdbLoader::SetKeepExpired().
+  util::fb2::Future<GenericError> Load(const std::string& file_name, LoadExistingKeys existing_keys,
+                                       bool keep_expired = false);
 
   bool TEST_IsSaving() const;
 
@@ -335,6 +337,7 @@ class ServerFamily {
     std::string snapshot_id;
     uint32_t shard_count = 0;      // Shard count of the snapshot being loaded.
     uint64_t num_loaded_keys = 0;  // Number of keys loaded.
+    bool keep_expired = false;     // See RdbLoader::SetKeepExpired().
   };
 
   // Updates LoadOptions if successful. If snapshot_id and shard_count are passed in,

@@ -939,6 +939,9 @@ bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const {
     // which dangles `node` (= &prev->AsLink()->next).
     const bool node_in_prev_link = prev != nullptr && node->IsObject();
 
+    if (tl_member_expiry_hook)
+      tl_member_expiry_hook(this, ObjKey(node->GetObject()));
+
     // updates the *node to next item if relevant or resets it to empty.
     const_cast<DenseSet*>(this)->Delete(prev, node);
     deleted = true;

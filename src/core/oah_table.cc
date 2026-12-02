@@ -103,8 +103,10 @@ template <typename Entry> void OAHTable<Entry>::CollectExpired() {
     auto bucket = At(b);
     for (uint32_t i = 0, m = bucket.ElementsNum(); i < m; ++i) {
       auto entry = bucket[i];
-      if (entry && entry.HasExpiry() && entry.GetExpiry() <= now)
+      if (entry && entry.HasExpiry() && entry.GetExpiry() <= now) {
+        NotifyExpiry(this, entry, now);
         entry.ExpireIfNeeded(now, &size_, &obj_alloc_used_);
+      }
     }
   }
 }

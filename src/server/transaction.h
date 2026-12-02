@@ -371,6 +371,12 @@ class Transaction {
     return DbContext{namespace_, db_index_, time_now_ms_};
   }
 
+  // Runs the transaction at time_ms instead of the wall clock, for AOF replay.
+  void PinTime(uint64_t time_ms) {
+    time_now_ms_ = time_ms;
+    time_pinned_ = true;
+  }
+
   Namespace& GetNamespace() const {
     return *namespace_;
   }
@@ -670,6 +676,9 @@ class Transaction {
   Namespace* namespace_{nullptr};
   DbIndex db_index_{0};
   uint64_t time_now_ms_{0};
+
+  // Set by PinTime(): a scheduling retry keeps the time.
+  bool time_pinned_ = false;
 
   std::atomic_uint32_t use_count_{0};  // transaction exists only as an intrusive_ptr
 

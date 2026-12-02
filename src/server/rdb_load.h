@@ -229,6 +229,7 @@ class RdbLoaderBase {
     bool append = false;          // Append chunk to existing object
     bool finalize = false;        // Last portion of chunked stream, finalize object
     bool deep_integrity = false;  // Validate every entry (untrusted RESTORE input)
+    bool keep_expired = false;    // Keep members whose deadline passed, see SetKeepExpired()
   };
 
   class OpaqueObjLoader;
@@ -378,6 +379,12 @@ class RdbLoader : protected RdbLoaderBase {
 
   void SetLoadUnownedSlots(bool load_unowned) {
     load_unowned_slots_ = load_unowned;
+  }
+
+  // Keeps keys and members whose deadline passed: the AOF log holds every expiry that happened
+  // after the base as a DEL, HDEL or SREM, and expiry after the replay removes what is past due.
+  void SetKeepExpired(bool keep_expired) {
+    keep_expired_ = keep_expired;
   }
 
   // Sets shard count of the snapshot being loaded.
@@ -542,6 +549,7 @@ class RdbLoader : protected RdbLoaderBase {
   std::string snapshot_id_;
   bool override_existing_keys_ = false;
   bool load_unowned_slots_ = false;
+  bool keep_expired_ = false;
   bool rdb_ignore_expiry_;
   const bool deserialize_hnsw_index_;
   uint32_t shard_id_ = UINT32_MAX;

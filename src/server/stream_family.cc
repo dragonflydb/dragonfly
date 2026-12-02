@@ -1912,6 +1912,55 @@ struct ClaimInfo {
   vector<streamID> deleted_ids;  // only for XAUTOCLAIM
 };
 
+// What a claim changed in the group's pending entries, journaled as its effect: idle times and
+// delivery times depend on the clock, so replay must not decide them again.
+struct ClaimEffects {
+  struct Claimed {
+    streamID id;
+    uint64_t delivery_time;
+    uint64_t delivery_count;
+  };
+  vector<Claimed> claimed;
+
+  // Pending entries whose stream entry was deleted.
+  vector<streamID> dropped;
+  bool consumer_created = false;
+  bool last_id_changed = false;
+};
+
+string StreamIdStr(streamID id) {
+  return absl::StrCat(id.ms, "-", id.seq);
+}
+
+// Journals the effects as XCLAIM ... FORCE JUSTID with the exact delivery time and count, XACK for
+// dropped entries, and XGROUP for a created consumer or a new last id, as Valkey does.
+void JournalClaimEffects(const OpArgs& op_args, string_view key, string_view group,
+                         string_view consumer, streamID last_id, const ClaimEffects& effects) {
+  if (!op_args.shard->journal())
+    return;
+  string last_id_str = StreamIdStr(last_id);
+  for (const ClaimEffects::Claimed& c : effects.claimed) {
+    string id = StreamIdStr(c.id), time = absl::StrCat(c.delivery_time),
+           count = absl::StrCat(c.delivery_count);
+    string_view args[] = {key,          group, consumer, "0",      id,       "TIME",     time,
+                          "RETRYCOUNT", count, "FORCE",  "JUSTID", "LASTID", last_id_str};
+    RecordJournal(op_args, "XCLAIM"sv, ArgSlice{args});
+  }
+  for (streamID dropped : effects.dropped) {
+    string id = StreamIdStr(dropped);
+    string_view args[] = {key, group, id};
+    RecordJournal(op_args, "XACK"sv, ArgSlice{args});
+  }
+  if (effects.claimed.empty() && effects.consumer_created) {
+    string_view args[] = {"CREATECONSUMER", key, group, consumer};
+    RecordJournal(op_args, "XGROUP"sv, ArgSlice{args});
+  }
+  if (effects.claimed.empty() && effects.last_id_changed) {
+    string_view args[] = {"SETID", key, group, last_id_str};
+    RecordJournal(op_args, "XGROUP"sv, ArgSlice{args});
+  }
+}
+
 void AppendClaimResultItem(ClaimInfo& result, stream* s, streamID id) {
   int64_t numfields;
   if (result.justid) {
@@ -1952,16 +2001,19 @@ OpResult<ClaimInfo> OpClaim(const OpArgs& op_args, string_view key, const ClaimO
   ClaimInfo result;
   result.justid = (opts.flags & kClaimJustID);
 
+  ClaimEffects effects;
   streamID last_id = opts.last_id;
   if (opts.flags & kClaimLastID) {
     if (streamCompareID(&last_id, &cgr_res->cg->last_id) > 0) {
       cgr_res->cg->last_id = last_id;
+      effects.last_id_changed = true;
     }
   }
 
   StreamMemTracker tracker;
 
-  streamConsumer* consumer = FindOrAddConsumer(opts.consumer, cgr_res->cg, now_ms, nullptr);
+  streamConsumer* consumer =
+      FindOrAddConsumer(opts.consumer, cgr_res->cg, now_ms, &effects.consumer_created);
 
   for (streamID id : ids) {
     std::array<uint8_t, sizeof(streamID)> buf;
@@ -1976,6 +2028,7 @@ OpResult<ClaimInfo> OpClaim(const OpArgs& op_args, string_view key, const ClaimO
         raxRemove(nack->consumer->pel, buf.begin(), sizeof(buf), nullptr);
         LOG_IF(DFATAL, nack->consumer->pel->numnodes == 0) << "Invalid rax state";
         streamFreeNACK(nack);
+        effects.dropped.push_back(id);
       }
       continue;
     }
@@ -2012,10 +2065,14 @@ OpResult<ClaimInfo> OpClaim(const OpArgs& op_args, string_view key, const ClaimO
 
       /* Send the reply for this entry. */
       AppendClaimResultItem(result, cgr_res->s, id);
-      // TODO: propagate this change with streamPropagateXCLAIM
+      effects.claimed.push_back({id, uint64_t(nack->delivery_time), nack->delivery_count});
     }
   }
+  streamID group_last_id = cgr_res->cg->last_id;
   tracker.UpdateStreamSize(cgr_res->it.it->second);
+
+  // Last: journaling may yield, and the stream may change meanwhile.
+  JournalClaimEffects(op_args, key, opts.group, opts.consumer, group_last_id, effects);
   return result;
 }
 
@@ -2285,7 +2342,9 @@ OpResult<ClaimInfo> OpAutoClaim(const OpArgs& op_args, string_view key, const Cl
   uint64_t now_ms = op_args.db_cntx.time_now_ms;
   int count = opts.count;
 
-  streamConsumer* consumer = FindOrAddConsumer(opts.consumer, group, now_ms, nullptr);
+  ClaimEffects effects;
+  streamConsumer* consumer =
+      FindOrAddConsumer(opts.consumer, group, now_ms, &effects.consumer_created);
 
   while (attempts-- && count && raxNext(&ri)) {
     streamNACK* nack = (streamNACK*)ri.data;
@@ -2294,12 +2353,11 @@ OpResult<ClaimInfo> OpAutoClaim(const OpArgs& op_args, string_view key, const Cl
     streamDecodeID(ri.key, &id);
 
     if (!StreamEntryExists(stream, &id)) {
-      // TODO: to propagate this change to replica as XCLAIM command
-      // - since we delete it from NACK. See streamPropagateXCLAIM call.
       raxRemove(group->pel, ri.key, ri.key_len, nullptr);
       raxRemove(nack->consumer->pel, ri.key, ri.key_len, nullptr);
       streamFreeNACK(nack);
       result.deleted_ids.push_back(id);
+      effects.dropped.push_back(id);
       raxSeek(&ri, ">=", ri.key, ri.key_len);
 
       count--; /* Count is a limit of the command response size. */
@@ -2318,8 +2376,8 @@ OpResult<ClaimInfo> OpAutoClaim(const OpArgs& op_args, string_view key, const Cl
     }
     ReassignNACKToConsumer(nack, consumer, ri.key, ri.key_len, now_ms);
     AppendClaimResultItem(result, stream, id);
+    effects.claimed.push_back({id, uint64_t(nack->delivery_time), nack->delivery_count});
     count--;
-    // TODO: propagate xclaim to replica
   }
 
   raxNext(&ri);
@@ -2332,8 +2390,11 @@ OpResult<ClaimInfo> OpAutoClaim(const OpArgs& op_args, string_view key, const Cl
   raxStop(&ri);
   result.end_id = end_id;
 
+  streamID group_last_id = group->last_id;
   mem_tracker.UpdateStreamSize(cgr_res->it.it->second);
 
+  // Last: journaling may yield, and the stream may change meanwhile.
+  JournalClaimEffects(op_args, key, opts.group, opts.consumer, group_last_id, effects);
   return result;
 }
 
@@ -4315,33 +4376,35 @@ void StreamFamily::Register(CommandRegistry* registry) {
   using CI = CommandId;
   registry->StartFamily();
   constexpr auto kReadFlags = CO::READONLY | CO::BLOCKING | CO::VARIADIC_KEYS;
-  *registry << CI{"XADD",    CO::JOURNALED | CO::DENYOOM | CO::FAST | CO::NO_AUTOJOURNAL, -5, 1, 1,
-                  acl::kXAdd}
-                   .HFUNC(XAdd)
-            << CI{"XCLAIM", CO::JOURNALED | CO::FAST, -6, 1, 1, acl::kXClaim}.HFUNC(XClaim)
-            << CI{"XDEL", CO::JOURNALED | CO::FAST, -3, 1, 1, acl::kXDel}.HFUNC(XDel)
-            << CI{"XGROUP", CO::JOURNALED | CO::DENYOOM, -3, 2, 2, acl::kXGroup}.HFUNC(XGroup)
-            << CI{"XINFO", CO::READONLY, -2, 2, 2, acl::kXInfo}.HFUNC(XInfo)
-            << CI{"XLEN", CO::READONLY | CO::FAST, 2, 1, 1, acl::kXLen}.HFUNC(XLen)
-            << CI{"XPENDING", CO::READONLY, -3, 1, 1, acl::kXPending}.HFUNC(XPending)
-            << CI{"XRANGE", CO::READONLY, -4, 1, 1, acl::kXRange}.HFUNC(XRange)
-            << CI{"XREVRANGE", CO::READONLY, -4, 1, 1, acl::kXRevRange}.HFUNC(XRevRange)
-            << CI{"XREAD", kReadFlags, -3, 3, 3, acl::kXRead}.HFUNC(XRead)
-            << CI{"XREADGROUP",
-                  CO::VARIADIC_KEYS | CO::BLOCKING | CO::JOURNALED | CO::NO_AUTOJOURNAL |
-                      CO::WAKE_ALL_READY_KEYS,
-                  -6,
-                  6,
-                  6,
-                  acl::kXReadGroup}
-                   .HFUNC(XReadGroup)
-            << CI{"XSETID", CO::JOURNALED | CO::FAST, 3, 1, 1, acl::kXSetId}.HFUNC(XSetId)
-            << CI{"XTRIM", CO::JOURNALED | CO::NO_AUTOJOURNAL, -4, 1, 1, acl::kXTrim}.HFUNC(XTrim)
-            << CI{"_XGROUP_HELP", CO::NOSCRIPT | CO::HIDDEN, 1, 0, 0, acl::kXGroupHelp}.SetHandler(
-                   XGroupHelp)
-            << CI{"XACK", CO::JOURNALED | CO::FAST, -4, 1, 1, acl::kXAck}.HFUNC(XAck)
-            << CI{"XAUTOCLAIM", CO::JOURNALED | CO::FAST, -6, 1, 1, acl::kXAutoClaim}.HFUNC(
-                   XAutoClaim);
+  *registry
+      << CI{"XADD",    CO::JOURNALED | CO::DENYOOM | CO::FAST | CO::NO_AUTOJOURNAL, -5, 1, 1,
+            acl::kXAdd}
+             .HFUNC(XAdd)
+      << CI{"XCLAIM", CO::JOURNALED | CO::FAST | CO::NO_AUTOJOURNAL, -6, 1, 1, acl::kXClaim}.HFUNC(
+             XClaim)
+      << CI{"XDEL", CO::JOURNALED | CO::FAST, -3, 1, 1, acl::kXDel}.HFUNC(XDel)
+      << CI{"XGROUP", CO::JOURNALED | CO::DENYOOM, -3, 2, 2, acl::kXGroup}.HFUNC(XGroup)
+      << CI{"XINFO", CO::READONLY, -2, 2, 2, acl::kXInfo}.HFUNC(XInfo)
+      << CI{"XLEN", CO::READONLY | CO::FAST, 2, 1, 1, acl::kXLen}.HFUNC(XLen)
+      << CI{"XPENDING", CO::READONLY, -3, 1, 1, acl::kXPending}.HFUNC(XPending)
+      << CI{"XRANGE", CO::READONLY, -4, 1, 1, acl::kXRange}.HFUNC(XRange)
+      << CI{"XREVRANGE", CO::READONLY, -4, 1, 1, acl::kXRevRange}.HFUNC(XRevRange)
+      << CI{"XREAD", kReadFlags, -3, 3, 3, acl::kXRead}.HFUNC(XRead)
+      << CI{"XREADGROUP",
+            CO::VARIADIC_KEYS | CO::BLOCKING | CO::JOURNALED | CO::NO_AUTOJOURNAL |
+                CO::WAKE_ALL_READY_KEYS,
+            -6,
+            6,
+            6,
+            acl::kXReadGroup}
+             .HFUNC(XReadGroup)
+      << CI{"XSETID", CO::JOURNALED | CO::FAST, 3, 1, 1, acl::kXSetId}.HFUNC(XSetId)
+      << CI{"XTRIM", CO::JOURNALED | CO::NO_AUTOJOURNAL, -4, 1, 1, acl::kXTrim}.HFUNC(XTrim)
+      << CI{"_XGROUP_HELP", CO::NOSCRIPT | CO::HIDDEN, 1, 0, 0, acl::kXGroupHelp}.SetHandler(
+             XGroupHelp)
+      << CI{"XACK", CO::JOURNALED | CO::FAST, -4, 1, 1, acl::kXAck}.HFUNC(XAck)
+      << CI{"XAUTOCLAIM", CO::JOURNALED | CO::FAST | CO::NO_AUTOJOURNAL, -6, 1, 1, acl::kXAutoClaim}
+             .HFUNC(XAutoClaim);
 }
 
 }  // namespace dfly

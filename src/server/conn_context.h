@@ -402,6 +402,9 @@ class ConnectionContext : public facade::ConnectionContext {
   // instance that helps applying commands coming from master.
   bool is_replicating = false;
 
+  // AOF replay: transactions of this connection run at this time instead of the wall clock.
+  uint64_t pinned_time_ms = 0;
+
   bool monitor = false;  // when a monitor command is sent over a given connection, we need to aware
                          // of it as a state for the connection
   bool journal_emulated = false;  // whether it is used to dispatch journal commands

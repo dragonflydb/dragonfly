@@ -204,12 +204,9 @@ bases are usually regular dumps.) Startup then proceeds as follows:
 
 **Time-based commands** need special handling, because replay can run long after a deadline the
 original command still had ahead of it. Suspending background expiry is not enough, because
-commands such as `SET ... EXAT` themselves delete a key whose deadline has passed. Two options are
-under consideration (see [Time-based commands](#time-based-commands)):
-- **No expiry during replay:** commands store a past deadline instead of deleting, as Valkey does
-  while loading its AOF.
-- **Logical time:** persist each record's original time, and replay it with the clock pinned to
-  that time.
+commands such as `SET ... EXAT` themselves delete a key whose deadline has passed. The log records
+the outcome of every time decision, and replay runs with a clock before every logged deadline, so
+it decides nothing by the clock (see [Time-based commands](#time-based-commands)).
 
 On the first start with `--aof` there is no manifest yet. The server loads `--dbfilename` as
 usual, and that dump becomes the first base (adopted directly, or through an initial
@@ -312,8 +309,6 @@ block's `first_lsn` gives it.
   included. `n_records` counts the records that end in the block; a middle block of a huge
   record has `n_records = 0`. For consecutive blocks, `next.first_lsn == prev.first_lsn +
   prev.n_records` always holds.
-- With the logical-time option for [Time-based commands](#time-based-commands), each record
-  also carries its original time. How the block encodes it is an open edge case below.
 - `crc32c` covers, in this order, `segment_uid`, `payload`, then `total_block_bytes`, `first_lsn`,
   `n_records` and `flags`, each integer in its little-endian on-disk encoding. The CRC field
   itself is not covered. The payload comes before the header fields so the CRC can be computed
@@ -336,7 +331,6 @@ contains:
 - format version and `shard_count`
 - current checkpoint id, the base's path (relative to `--dir`) and format (DFS or RDB), and
   whether the base is AOF-owned
-- the cut's logical time, `cut_time_ms` (logical-time option only)
 - per shard: `cut_seq` (the first segment to read) and `cut_lsn`
 - a `bootstrapping` state for the very first start (see [Bootstrap](#bootstrap))
 
@@ -344,20 +338,16 @@ Segments describe themselves, so rotation never touches the manifest. Only a che
 does.
 
 Base files store each shard's cut in aux fields: the cut LSN in `aof-cut-lsn` (replacing the
-always-zero `aof-preamble`) and the cut segment in `aof-cut-seq` (and, with the logical-time
-option, the cut's time in `aof-cut-time`). Replay takes the cuts from the base itself, so a base
+always-zero `aof-preamble`) and the cut segment in `aof-cut-seq`. Replay takes the cuts from the base itself, so a base
 is never paired with the wrong cuts:
 - A save that reuses a file name renames its new dump over the old base before it commits the
   manifest. After a crash in between, the old manifest points at the new dump. Replay still uses
   that dump's own cuts and starts reading at its own cut segment, so the old segments are never
   read, whether they are torn or damaged by a failed sync.
 - A dump written before AOF was enabled (see [Bootstrap](#bootstrap)) has no aux fields. The
-  manifest's `cut_lsn` and `cut_seq` (and `cut_time_ms`) apply to it.
+  manifest's `cut_lsn` and `cut_seq` apply to it.
 
 **Open edge cases.**
-- **Encoding logical time** (logical-time option only). A `base_time_ms` in the block header
-  plus a varint delta per record (which requires per-record framing in the payload), or a time
-  field in the journal record itself (which also changes the replication format).
 - Very large records. A single journal record can be gigabytes (`max_bulk_len` bounds each
   argument, not the record). Records already span blocks; still open is batching many blocks
   into one write, so a 1GB record does not cost about 125k ring submissions.
@@ -677,92 +667,39 @@ deadline and deletes the key (`SetCmd::DeleteExpiredKey`); `PEXPIREAT` does the 
 (`DbSlice::UpdateExpire`). `INCRBY` then recreates `k` as `5`, with no TTL. Turning off lazy and
 active expiry (`expire_allowed_`) does not help, because the command itself makes the check.
 
-Two options are under consideration.
+**Design: the log records outcomes, and replay decides nothing by the clock,** as Valkey does
+while loading its AOF.
+- Every time decision is journaled as its outcome:
+  - deadlines are absolute: `SET`/`GETEX` with `PXAT`, the expire family as `PEXPIREAT`, `RESTORE`
+    with `ABSTTL`, hash fields through `HSETEX`/`HGETEX` with `PXAT`, set members through
+    `FIELDEXPIRE ... PXAT`;
+  - a deadline already elapsed when the command ran is a `DEL`;
+  - key expiry (lazy, by reads or writes, active, and eviction) is a `DEL`;
+  - member expiry, by any command that touches the hash or set, is an `HDEL` or `SREM`, written
+    when the container deletes the member, so it comes before the command's own records;
+  - `XCLAIM` and `XAUTOCLAIM` are journaled as `XCLAIM ... TIME <abs> RETRYCOUNT <n> FORCE JUSTID
+    LASTID <id>` per claimed entry and `XACK` per dropped one, as `XREADGROUP` is, and
+    `CL.THROTTLE` as `SET ... PXAT`.
+- Replay pins every record's transaction clock to the earliest time the member clock can express
+  (2023-02-01). Every logged deadline is later, so nothing expires during replay and absolute
+  deadlines are stored unchanged. Expiry resumes after replay and removes what is past due.
+- The base keeps keys and members whose deadline passed when it loads.
 
-**Option 1: no expiry during replay.** Replay never deletes anything because of a past deadline:
-- `SET` and the expire family store a past deadline instead of deleting. Lazy and active expiry
-  are off, and the base loader keeps expired keys and members. Normal expiry runs after replay
-  and removes whatever is past due.
-- This is sound because the journal records the *outcome* of every time decision, not the
-  decision itself:
-  - a `SET` whose deadline had already passed is journaled as `DEL`
-    ([string_family.cc](../src/server/string_family.cc), `DeleteExpiredKey`);
-  - the expire family journals an elapsed deadline as `DEL`, and otherwise as
-    `PEXPIREAT <absolute>` ([generic_family.cc](../src/server/generic_family.cc));
-  - lazy and active expiry are journaled as `DEL` (`RecordExpiryBlocking`), and expired set
-    members as `SREM`.
+**Why member expiry must be journaled.** Example, with hash `h` on shard 0:
+1. At 90s, `HSETEX h 10 f 5`: `f` expires at 100s.
+2. At 100.001s, `HGET h f` expires `f`.
+3. Then `HINCRBY h f 1` finds no `f` and creates `f = 1`.
 
-  So every deadline in the log was still in the future when its command ran, and every expiry the
-  original server observed is already a `DEL` in the log. There is one known exception: member
-  expiry by read commands (below).
-- Valkey does the same while loading its AOF: nothing counts as expired during the load.
-- **Requires every journaled deadline to be absolute.** A relative TTL would be re-anchored at
-  replay time and extend the key's life. Set-member `FIELDEXPIRE` is journaled with a relative TTL
-  today, and auto-journaled commands that take relative TTLs need an audit.
-- At bootstrap, the first load of `--dbfilename` must keep expired keys too, so that their removal
-  is journaled as `DEL` rather than dropped silently.
-- Implemented in `JournalExecutor`, the same mode could also fix replicas, which today delete a key
-  when they apply `SET ... PXAT T` after `T`.
-
-**Option 2: logical time.** Replay runs each record at the time it originally ran:
-- Persist each record's logical time: the transaction's `time_now_ms_`, carried into the journal
-  entry. `JournalItem::time_ms` is not a substitute, because `JournalSlice::CallOnChange` sets it
-  from the wall clock, later than the transaction's clock.
-- Replay pins the transaction clock (`DbContext::time_now_ms`) to that time. Commands then make the
-  same decisions as before, and lazy expiry during replay happens where it could have happened
-  originally. Active expiry runs on the wall clock, so it stays off until replay ends.
-- The base is loaded as of its cut time (`aof-cut-time`, or `cut_time_ms` for a dump adopted at
-  bootstrap, recorded as the load time).
-- Handles relative TTLs without changing what is journaled.
-
-| | Option 1: no expiry during replay | Option 2: logical time |
-|---|---|---|
-| Log format | No change | A time per record |
-| Code | A replay mode in the paths that delete on a past deadline (`SET`, the expire family, field expiry, the loader) | A clock hook in `JournalExecutor`, and every time-dependent path reading the transaction clock |
-| Relies on | Every journaled deadline being absolute | Nothing extra |
-| Precedent | Valkey's AOF load | None |
-
-**A gap that affects both options: member expiry by reads.** Read commands lazily expire hash
-fields and set members without journaling it. Example, with hash `h` on shard 0:
-1. At 90s, `HSETEX h EX 10 FIELDS 1 f 5`: `f` expires at 100s.
-2. At 99.999s, a multi-shard transaction takes its clock and queues `HINCRBY h f 1` on shard 0.
-3. At 100.001s, `HGET h f` runs inline on shard 0, expires `f`, and journals nothing.
-4. The queued `HINCRBY` then runs and recreates `f = 1`.
-
-The log holds only `HSETEX` and `HINCRBY`. Originally, `HINCRBY` found no `f` and created
-`f = 1` with no TTL. On replay, with either option, `HINCRBY` finds the stale `f = 5` and makes it
-`f = 6`, keeping its deadline (the hash `AddOrUpdate` wrapper keeps an existing field's TTL).
-Expiry after replay then removes `f`, so `HGET h f` returns `1` originally and `nil` after
-recovery. Option 2 does not help, because the transaction clock (99.999s) does not follow
-execution order.
-
-The silent expiry alone is harmless: if no write follows, expiry after replay gives the same
-state. It diverges only when a later write depends on whether the member existed, or on its TTL.
-Two fixes are under consideration:
-- **Journal member expirations done by reads** (`HDEL` / `SREM`), as key-level lazy expiry already
-  does with `DEL`. This fixes the whole class in one place, and costs a record only when a read
-  actually expires a member.
-- **Journal read-modify-write commands as their effect:** the resulting value plus the member's
-  exact TTL state, for example `HINCRBY` as an `HSETEX`-style record of `f = 1` with no TTL.
-  `HSETEX` already journals its effect with absolute deadlines. The record then no longer depends
-  on prior state, but every affected command needs it: `HINCRBY`, `HINCRBYFLOAT`, `HSETNX`, `SADD`
-  (which would otherwise leave the stale TTL in place), and others to be found.
-
-The two are not exclusive and could both be implemented: journaled expirations as the general
-safety net, and effect records where their independence from prior state is worth the extra
-work. Either fix would also remove the same divergence on replicas today.
+Without a record of step 2, replay keeps `f = 5` and `HINCRBY` makes it `6`, keeping its deadline.
+With step 2 journaled as `HDEL h f`, replay gives `f = 1` as originally. Each shard's log is in
+execution order, so this also holds when `HINCRBY`'s transaction took its clock before step 2.
 
 **Open edge cases.**
-- Member expiry by reads (see above): journal the expirations, journal read-modify-write
-  commands as their effect, or both. At least one is a prerequisite for both options.
-- Which option to choose.
-- Option 1: audit that every time-based decision is journaled as its outcome, and that every
-  journaled deadline is absolute (starting with `FIELDEXPIRE` and `RESTORE`, which can carry a
-  relative TTL).
-- Option 2: how the time is encoded (see [On-Disk Format](#on-disk-format)); an audit of command
-  paths that call `GetCurrentTimeMs()` directly (hash field expiry, `GETEX`, streams, scripts);
-  `RdbLoader` deciding expiry against a given time instead of the wall clock.
-- Both: whether a snapshot serializes a key whose deadline passes between the cut and its
+- Every new journaled command must record its outcome: no relative times, no decision by the clock.
+- Stream consumer seen and active times are set at replay time (metadata only), as in Valkey.
+- A member expired outside a transaction (for example, by search indexing reading a hash) is not
+  journaled.
+- Whether a snapshot serializes a key whose deadline passes between the cut and its
   serialization.
 
 ### Global-command barrier
@@ -1068,7 +1005,7 @@ and `CONFIG SET appendonly`.
 | Async fsync, `rw_flags`, fallback `sync_file_range` / `fadvise` (option A) | `helio/util/fibers/uring_file.{h,cc}` | MVP |
 | Shared apply logic for replica and replay | `src/server/journal/journal_applier.{h,cc}` (new, from `replica.cc`) | MVP |
 | End-of-log-aware barrier for all global commands; MOVE bypasses it (`IsGlobalCmd` only knows FLUSH\* today) | [tx_executor.cc](../src/server/journal/tx_executor.cc) | MVP |
-| Time-based commands in replay: a no-expiry replay mode, or persisted logical time and a pinned clock | [string_family.cc](../src/server/string_family.cc), [generic_family.cc](../src/server/generic_family.cc), [executor.cc](../src/server/journal/executor.cc), [transaction.cc](../src/server/transaction.cc) | MVP |
+| Time-based commands in replay: outcomes in the log (member expiry, `XCLAIM`, `FIELDEXPIRE`, `CL.THROTTLE`), a pinned replay clock | [db_slice.cc](../src/server/db_slice.cc), [dense_set.cc](../src/core/dense_set.cc), [oah_table.h](../src/core/oah_table.h), [stream_family.cc](../src/server/stream_family.cc), [executor.h](../src/server/journal/executor.h), [transaction.cc](../src/server/transaction.cc) | MVP |
 | Seal the open block at the top of `Heartbeat()` | [engine_shard.cc](../src/server/engine_shard.cc) | MVP |
 | Always-on journal user; seal and rotate at the cut | [journal_slice.cc](../src/server/journal/journal_slice.cc), [journal.cc](../src/server/journal/journal.cc) | MVP |
 | Cut capture, fsync, `aof-cut-lsn` / `aof-cut-seq` aux fields, manifest commit | [snapshot.cc](../src/server/snapshot.cc), [save_stages_controller.cc](../src/server/detail/save_stages_controller.cc) | MVP |
@@ -1131,8 +1068,6 @@ with pipelining.
 
 ## Open Questions
 
-- Time-based commands in replay: no expiry during replay, or logical time (see
-  [Time-based commands](#time-based-commands))?
 - Defaults for `--aof_max_buffered_bytes` and `kAofBlockBytes`.
 - Should `ThrottleIfNeeded` ever drop AOF instead of stalling the shard?
 - Group latency coupling under `always` (see [Atomic groups](#atomic-groups)).

@@ -96,6 +96,9 @@ struct SliceEvents {
   SliceEvents& operator+=(const SliceEvents& o);
 };
 
+// Forgets the containers the previous transaction callback looked up, see JournalMemberExpiry().
+void ResetMemberOwners();
+
 class DbSlice {
   DbSlice(const DbSlice&) = delete;
   void operator=(const DbSlice&) = delete;

@@ -830,6 +830,8 @@ pair<intrusive_ptr<Transaction>, OpStatus> PrepareTransaction(const CommandId* c
     if (cid->IsTransactional()) {
       res.reset(new Transaction{cid});
       init = !res->IsMulti();  // Multi command initialize themselves based on their mode
+      if (dfly_cntx->pinned_time_ms)
+        res->PinTime(dfly_cntx->pinned_time_ms);
     }
     dfly_cntx->transaction = res.get();
   }

@@ -74,6 +74,36 @@ namespace {
 
 constexpr auto kPrimeSegmentSize = PrimeTable::kSegBytes;
 
+// A container with member TTLs that the running transaction callback looked up, so lazy expiry
+// inside it is journaled under its key.
+struct MemberOwner {
+  const void* obj;
+  DbIndex db;
+  string key;
+  bool is_hash;
+};
+thread_local vector<MemberOwner> tl_member_owners;
+
+// Bounds the list for lookups outside a transaction callback, which never reset it.
+constexpr size_t kMaxMemberOwners = 64;
+
+// Journals a member lazy expiry deletes as HDEL or SREM, where it happens, so replay and replicas
+// see the same deletion. Runs inside a container operation, so it must not yield.
+void JournalMemberExpiry(const void* container, string_view member) {
+  EngineShard* shard = EngineShard::tlocal();
+  if (!shard || !shard->journal())
+    return;
+  for (const MemberOwner& owner : tl_member_owners) {
+    if (owner.obj != container)
+      continue;
+    journal::DisableFlushGuard flush_guard;
+    string_view args[] = {owner.key, member};
+    journal::RecordEntry(0, journal::Op::COMMAND, owner.db, KeySlot(owner.key),
+                         journal::Entry::Payload(owner.is_hash ? "HDEL" : "SREM", ArgSlice{args}));
+    return;
+  }
+}
+
 // mi_malloc good size is 32768. i.e. we have malloc waste of 1.5%.
 static_assert(kPrimeSegmentSize <= 32304);
 
@@ -488,6 +518,10 @@ class DbSlice::PrimeBumpPolicy {
   }
 };
 
+void ResetMemberOwners() {
+  tl_member_owners.clear();
+}
+
 DbSlice::DbSlice(uint32_t index, bool cache_mode, EngineShard* owner, Namespace* ns)
     : shard_id_(index),
       cache_mode_(cache_mode),
@@ -495,6 +529,7 @@ DbSlice::DbSlice(uint32_t index, bool cache_mode, EngineShard* owner, Namespace*
       ns_(ns),
       client_tracking_map_(owner->memory_resource()) {
   CHECK(ns_ != nullptr);
+  tl_member_expiry_hook = &JournalMemberExpiry;
   db_arr_.emplace_back();
   CreateDb(0);
   journal_omit_redundant_writes_ = absl::GetFlag(FLAGS_journal_omit_redundant_writes);
@@ -804,6 +839,13 @@ auto DbSlice::FindInternal(const Context& cntx, string_view key, optional<unsign
   if (req_obj_type.has_value() && it->second.ObjType() != req_obj_type.value()) {
     record_miss();
     return OpStatus::WRONG_TYPE;
+  }
+
+  if (it->second.HasMemberExpiration()) {
+    if (tl_member_owners.size() >= kMaxMemberOwners)
+      tl_member_owners.clear();
+    tl_member_owners.push_back(
+        {it->second.RObjPtr(), cntx.db_index, string(key), it->second.ObjType() == OBJ_HASH});
   }
 
   // A bump moves an entry one slot left in its regular bucket or out of a stash bucket, so an
