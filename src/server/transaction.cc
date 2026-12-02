@@ -700,6 +700,7 @@ void Transaction::RunCallback(EngineShard* shard) {
 
   auto& db_slice = GetDbSlice(shard->shard_id());
   db_slice.SetTrackingNoLoopClient(tracking_noloop_client_);
+  optional<MemberExpiryScope> member_expiry{std::in_place};
 
   RunnableResult result;
   try {
@@ -746,6 +747,8 @@ void Transaction::RunCallback(EngineShard* shard) {
     MaybeInvokeTrackingCb();
   }
 
+  // After the command's own records, which the member-expiry records must precede.
+  member_expiry.reset();
   shard->set_running_tx(nullptr);
 }
 
@@ -1541,6 +1544,7 @@ OpStatus Transaction::RunSquashedMultiCb(RunnableType cb) {
   // The caller holds running_tx_ while stubs run: the parent transaction's RunCallback, or
   // DEBUG POPULATE, which runs its stub without a parent hop.
   DCHECK(shard->running_tx() != nullptr);
+  MemberExpiryScope member_expiry;
 
   // An escaping exception would skip the cleanup below and leave the EXEC reply incomplete.
   RunnableResult result;

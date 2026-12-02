@@ -35,6 +35,11 @@ class SetFamily {
 
   static std::vector<long> SetFieldsExpireTime(const OpArgs& op_args, uint32_t ttl_sec,
                                                facade::CmdArgList values, PrimeValue* pv);
+
+  // Journals members given ttl_sec as SADDEX with their deadline, or as SREM for ttl_sec 0, so a
+  // lagging replica re-adds or deletes them as the master did.
+  static void JournalMemberTtl(const OpArgs& op_args, std::string_view key, uint32_t ttl_sec,
+                               absl::Span<const std::string_view> members);
 };
 
 }  // namespace dfly

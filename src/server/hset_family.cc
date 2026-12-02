@@ -619,8 +619,7 @@ void JournalHGetEx(const OpArgs& op_args, string_view key, uint64_t expire_at_ms
   RecordJournal(op_args, "HGETEX", args);
 }
 
-// Keeps field-TTL updates, replay data, and mutable-entry cleanup together. Construct before
-// reading fields so lazy expiry does not hide the need to compensate a lagging replica.
+// Keeps field-TTL updates, replay data, and mutable-entry cleanup together.
 class FieldExpiry {
  public:
   FieldExpiry(const OpArgs& op_args, string_view key, const ParsedArgs& fields,
@@ -631,13 +630,12 @@ class FieldExpiry {
         exp_params_(exp_params),
         entry_(entry),
         pv_(entry.it->second),
-        had_member_expiry_(pv_.Encoding() == kEncodingStrMap2 && pv_.HasMemberExpiration()),
         journal_(op_args.shard->journal()),
         restored_{key} {
   }
 
   // Apply once, completing the database update before journaling can yield. HGETEX supplies
-  // its saved reply values for PERSIST and for deletions caused by lazy expiry during the read.
+  // its saved reply values for PERSIST.
   vector<long> Apply(ExpireFlags flags, absl::Span<const OptStr> values = {});
 
  private:
@@ -645,7 +643,7 @@ class FieldExpiry {
 
   template <typename Map> vector<long> UpdateTTL(Map* owner, ExpireFlags flags);
   template <typename Map> vector<long> PersistFields(Map* sm, absl::Span<const OptStr> values);
-  void Journal(absl::Span<const long> results, absl::Span<const OptStr> values);
+  void Journal(absl::Span<const long> results);
 
   const OpArgs& op_args_;
   string_view key_;
@@ -653,7 +651,6 @@ class FieldExpiry {
   const DbSlice::ExpireParams& exp_params_;
   DbSlice::ItAndUpdater& entry_;
   PrimeValue& pv_;
-  const bool had_member_expiry_;
   const bool journal_;
   Args restored_;
 };
@@ -692,23 +689,18 @@ vector<long> FieldExpiry::Apply(ExpireFlags flags, absl::Span<const OptStr> valu
 
   entry_.post_updater.Run();
   if (journal_)
-    Journal(results, values);
+    Journal(results);
   return results;
 }
 
 // Records the applied effects using values captured during the update, without looking them
 // up again. Only an extended or cleared deadline can need restoring on a lagging replica.
-void FieldExpiry::Journal(absl::Span<const long> results, absl::Span<const OptStr> values) {
-  DCHECK(!results.empty() || values.size() == fields_.size());
-
+void FieldExpiry::Journal(absl::Span<const long> results) {
   Args updated, deleted{key_};
-  for (size_t i = 0; i < fields_.size(); ++i) {
-    // A read without an expiry option has no result codes; there a missing value means the field
-    // was lazily expired while HGETEX read it.
-    const long code = results.empty() ? (values[i] ? 0 : -2) : results[i];
-    if (code == 1 && !exp_params_.persist)
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (results[i] == 1 && !exp_params_.persist)
       updated.push_back(fields_[i]);
-    else if (code == 2 || (had_member_expiry_ && code == -2))
+    else if (results[i] == 2)
       deleted.push_back(fields_[i]);
   }
 
@@ -1025,29 +1017,19 @@ OpResult<bool> CheckHSetExCondition(const OpArgs& op_args, string_view key,
   if (pv.IsExternal() && !pv.IsCool())
     return OpStatus::CANCELLED;  // can't inspect offloaded hashes synchronously
 
-  // Only a TTL-carrying StringMap can hold lazily expired fields needing compensation.
-  const bool had_member_expiry = pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration();
-
   HMapWrap hw{pv, op_args.db_cntx};
   bool holds = true;
-  absl::InlinedVector<string_view, 4> missing{key};
   for (size_t i = 0; i < fields.size(); i += 2) {
     const bool found = bool(hw.Find(fields[i]));
-    if (had_member_expiry && !found)
-      missing.push_back(fields[i]);
+
     // FNX requires every field to be absent; FXX requires every field to be present.
     if (fnx == found) {
       holds = false;
       break;
     }
   }
-  if (hw.Length() == 0) {  // Find() may have lazily expired fields and emptied the hash.
+  if (hw.Length() == 0)  // Find() may have lazily expired fields and emptied the hash.
     DeleteHw(hw, op_args, key);
-  } else if (missing.size() > 1 && op_args.shard->journal()) {
-    // A field probed while lazily expired is still alive on a lagging replica and the
-    // replayed condition would decide differently there; delete it explicitly first.
-    RecordJournal(op_args, "HDEL"sv, missing);
-  }
   return holds;
 }
 

@@ -15,6 +15,7 @@
 #include "facade/resp_parser.h"
 #include "facade/socket_utils.h"
 #include "server/db_slice.h"
+#include "server/dflycmd.h"
 #include "server/engine_shard_set.h"
 #include "server/error.h"
 #include "server/journal/journal.h"
@@ -167,6 +168,8 @@ OutgoingMigration::OutgoingMigration(MigrationInfo info, ClusterFamily* cf, Serv
 
 OutgoingMigration::~OutgoingMigration() {
   main_sync_fb_.JoinIfNeeded();
+  if (target_version_)
+    DflyCmd::RemoveMigrationTarget(*target_version_);
 
   exec_st_.JoinErrorHandler();
   // Destroy each flow in its dedicated thread, because we could be the last
@@ -300,6 +303,27 @@ void OutgoingMigration::SyncFb() {
                    << " for migration: " << ec.message() << ", socket state: " + SockInfo();
       exec_st_.ReportError(GenericError(ec, "Couldn't connect to source."));
       continue;
+    }
+
+    // Learn the target's version before streaming the journal it will replay.
+    ResetReplyParser();
+    auto version_reply = SendCommandAndTakeReply("DFLYMIGRATE VERSION");
+    if (!version_reply) {
+      exec_st_.ReportError(GenericError(version_reply.error(), "Could not send VERSION command."));
+      continue;
+    }
+
+    // Targets before VER8 reject the query.
+    DflyVersion version = DflyVersion::VER7;
+    if (version_reply->GetType() == RESPObj::Type::INTEGER) {
+      version = DflyVersion(
+          std::min(*version_reply->As<int64_t>(), static_cast<int64_t>(DflyVersion::CURRENT_VER)));
+    }
+    if (target_version_ != version) {
+      DflyCmd::AddMigrationTarget(version);
+      if (target_version_)
+        DflyCmd::RemoveMigrationTarget(*target_version_);
+      target_version_ = version;
     }
 
     VLOG(1) << "Migration initiating";

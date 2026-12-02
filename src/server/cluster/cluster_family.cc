@@ -880,6 +880,8 @@ void ClusterFamily::DflyMigrate(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   if (sub_cmd == "INIT") {
     InitMigration(parser, cmd_cntx);
+  } else if (sub_cmd == "VERSION") {
+    cmd_cntx->SendLong(static_cast<int64_t>(DflyVersion::CURRENT_VER));
   } else if (sub_cmd == "FLOW") {
     DflyMigrateFlow(parser, cmd_cntx);
   } else if (sub_cmd == "ACK") {

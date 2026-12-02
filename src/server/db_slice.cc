@@ -74,6 +74,49 @@ namespace {
 
 constexpr auto kPrimeSegmentSize = PrimeTable::kSegBytes;
 
+// A container with member TTLs that the running transaction callback looked up, so lazy expiry
+// inside it is journaled under its key.
+struct MemberOwner {
+  const void* obj;
+  const DbSlice* slice;
+  DbIndex db;
+  string key;
+  bool is_hash;
+  bool expired = false;  // a member of it expired
+};
+
+struct MemberExpiryState {
+  bool active = false;  // inside a MemberExpiryScope
+  vector<MemberOwner> owners;
+};
+thread_local MemberExpiryState tl_member_expiry;
+
+// The key's entry if it still holds `container`; the key may have been renamed or its storage
+// reused.
+PrimeConstIterator FindOwner(const MemberOwner& owner, const void* container) {
+  if (owner.obj != container || !owner.slice->IsDbValid(owner.db))
+    return {};
+  auto it = owner.slice->GetDBTable(owner.db)->prime.Find(owner.key);
+  return IsValid(it) && it->second.RObjPtr() == container ? it : PrimeConstIterator{};
+}
+
+// Journals a member lazy expiry deletes as HDEL or SREM, so replay and replicas see the same
+// deletion. Runs inside a container operation, where recording could block, so it defers the
+// record.
+void JournalMemberExpiry(const void* container, string_view member) {
+  auto& state = tl_member_expiry;
+
+  // Newest first, so a container moved by RENAME is matched under its current key.
+  for (auto it = state.owners.rbegin(); it != state.owners.rend(); ++it) {
+    if (!IsValid(FindOwner(*it, container)))
+      continue;
+    it->expired = true;
+    string_view args[] = {it->key, member};
+    journal::DeferEntry(it->db, KeySlot(it->key), it->is_hash ? "HDEL" : "SREM", ArgSlice{args});
+    return;
+  }
+}
+
 // mi_malloc good size is 32768. i.e. we have malloc waste of 1.5%.
 static_assert(kPrimeSegmentSize <= 32304);
 
@@ -488,6 +531,42 @@ class DbSlice::PrimeBumpPolicy {
   }
 };
 
+MemberExpiryScope::MemberExpiryScope()
+    : prev_active_(std::exchange(tl_member_expiry.active, true)) {
+  tl_member_expiry.owners.clear();
+}
+
+MemberExpiryScope::~MemberExpiryScope() {
+  vector<MemberOwner> owners = std::move(tl_member_expiry.owners);
+  tl_member_expiry.owners.clear();
+  tl_member_expiry.active = prev_active_;
+  journal::FlushDeferred();
+
+  // If the expiry record empties the key on a replica, the replica deletes the key and the command
+  // recreates it without its TTL and STICK. Re-apply them after the command's records.
+  for (const MemberOwner& owner : owners) {
+    if (!owner.expired)
+      continue;
+    PrimeConstIterator it = FindOwner(owner, owner.obj);
+    if (!IsValid(it))
+      continue;
+
+    // Read both before recording, which may suspend.
+    const bool sticky = it->first.IsSticky();
+    const string at = it->first.HasExpire() ? absl::StrCat(it->first.GetExpireTime()) : "";
+    const SlotId slot = KeySlot(owner.key);
+    if (!at.empty()) {
+      string_view args[] = {owner.key, at};
+      journal::RecordEntry(0, journal::Op::COMMAND, owner.db, slot,
+                           Payload("PEXPIREAT", ArgSlice{args}));
+    }
+    if (sticky) {
+      journal::RecordEntry(0, journal::Op::COMMAND, owner.db, slot,
+                           Payload("STICK", ArgSlice{owner.key}));
+    }
+  }
+}
+
 DbSlice::DbSlice(uint32_t index, bool cache_mode, EngineShard* owner, Namespace* ns)
     : shard_id_(index),
       cache_mode_(cache_mode),
@@ -495,6 +574,7 @@ DbSlice::DbSlice(uint32_t index, bool cache_mode, EngineShard* owner, Namespace*
       ns_(ns),
       client_tracking_map_(owner->memory_resource()) {
   CHECK(ns_ != nullptr);
+  tl_member_expiry_hook = &JournalMemberExpiry;
   db_arr_.emplace_back();
   CreateDb(0);
   journal_omit_redundant_writes_ = absl::GetFlag(FLAGS_journal_omit_redundant_writes);
@@ -849,6 +929,11 @@ auto DbSlice::FindInternal(const Context& cntx, string_view key, optional<unsign
   if (pv.IsExternal() && pv.IsCool()) {
     pv = owner_->tiered_storage()->Warmup(cntx.db_index, key, pv.GetCool());
   }
+
+  // After the warmup, which replaces a cool value's container.
+  if (tl_member_expiry.active && pv.HasMemberExpiration() && owner_->journal())
+    tl_member_expiry.owners.push_back(
+        {pv.RObjPtr(), this, cntx.db_index, string(key), pv.ObjType() == OBJ_HASH});
 
   // Mark this entry as being looked up. We use key (first) deliberately to preserve the hotness
   // attribute of the entry in case of value overrides.

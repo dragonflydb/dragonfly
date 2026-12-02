@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <set>
 
 #include "facade/cmd_arg_parser.h"
 #include "server/conn_context.h"
@@ -274,10 +275,16 @@ class DflyCmd {
   // Master-side command. Provides Replica info.
   std::vector<ReplicaRoleInfo> GetReplicasRoleInfo() const ABSL_LOCKS_EXCLUDED(mu_);
 
-  // Oldest connected replica version, or CURRENT_VER if none. Reads the cache without locking.
+  // Oldest version among connected replicas and slot migration targets, or CURRENT_VER if none.
+  // Reads the caches without locking.
   static DflyVersion GetMinReplicaVersion() {
-    return min_replica_version_.load(std::memory_order_relaxed);
+    return std::min(min_replica_version_.load(std::memory_order_relaxed),
+                    min_migration_version_.load(std::memory_order_relaxed));
   }
+
+  // A slot migration target replays this node's journal, so its version limits journal formats.
+  static void AddMigrationTarget(DflyVersion version);
+  static void RemoveMigrationTarget(DflyVersion version);
 
   // Must be called on the given shard's thread (e.g. from the GetMetrics
   // fan-out). Lock-free: reads thread-local replica infos.
@@ -389,6 +396,10 @@ class DflyCmd {
 
   // Writes are serialized by mu_. Readers only need the version, so relaxed ordering suffices.
   static std::atomic<DflyVersion> min_replica_version_;
+
+  static util::fb2::Mutex migration_targets_mu_;
+  static std::multiset<DflyVersion> migration_targets_ ABSL_GUARDED_BY(migration_targets_mu_);
+  static std::atomic<DflyVersion> min_migration_version_;
 
   mutable util::fb2::Mutex mu_;  // Guard global operations. See header top for locking levels.
 };

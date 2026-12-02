@@ -50,6 +50,9 @@ using std::string;
 using util::ProactorBase;
 
 std::atomic<DflyVersion> DflyCmd::min_replica_version_{DflyVersion::CURRENT_VER};
+util::fb2::Mutex DflyCmd::migration_targets_mu_;
+std::multiset<DflyVersion> DflyCmd::migration_targets_;
+std::atomic<DflyVersion> DflyCmd::min_migration_version_{DflyVersion::CURRENT_VER};
 
 std::string_view SyncStateName(DflyCmd::SyncState sync_state) {
   switch (sync_state) {
@@ -1060,6 +1063,20 @@ void DflyCmd::UpdateMinReplicaVersionLocked() {
     min_version = std::min(min_version, info->GetVersion());
   }
   min_replica_version_.store(min_version, std::memory_order_relaxed);
+}
+
+void DflyCmd::AddMigrationTarget(DflyVersion version) {
+  util::fb2::LockGuard lk(migration_targets_mu_);
+  migration_targets_.insert(version);
+  min_migration_version_.store(*migration_targets_.begin(), std::memory_order_relaxed);
+}
+
+void DflyCmd::RemoveMigrationTarget(DflyVersion version) {
+  util::fb2::LockGuard lk(migration_targets_mu_);
+  migration_targets_.erase(migration_targets_.find(version));
+  DflyVersion min_version =
+      migration_targets_.empty() ? DflyVersion::CURRENT_VER : *migration_targets_.begin();
+  min_migration_version_.store(min_version, std::memory_order_relaxed);
 }
 
 void DflyCmd::UpdateReplicaInfoCacheLocked() {

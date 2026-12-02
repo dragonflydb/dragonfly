@@ -45,8 +45,11 @@ enum class DflyVersion {
   // - Valkey hash field expiration encoding in snapshots and full sync
   VER7,
 
+  // - SADDEX with a PXAT deadline in the journal
+  VER8,
+
   // Always points to the latest version
-  CURRENT_VER = VER7,
+  CURRENT_VER = VER8,
 };
 
 }  // namespace dfly
