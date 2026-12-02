@@ -117,6 +117,13 @@ GenericError ValidateFilename(const fs::path& filename, bool new_version) {
 GenericError RdbSnapshot::Start(SaveMode save_mode, const std::string& path,
                                 const RdbSaver::GlobalData& glob_data,
                                 const std::string& snapshot_id) {
+  if (auto err = Open(save_mode, path, snapshot_id); err)
+    return err;
+  return WriteHeader(glob_data);
+}
+
+GenericError RdbSnapshot::Open(SaveMode save_mode, const std::string& path,
+                               const std::string& snapshot_id) {
   VLOG(1) << "Saving RDB " << path;
 
   CHECK_NOTNULL(snapshot_storage_);
@@ -130,8 +137,11 @@ GenericError RdbSnapshot::Start(SaveMode save_mode, const std::string& path,
   bool align_writes = !snapshot_storage_->IsCloud();
   saver_.reset(
       new RdbSaver(io_sink_.get(), save_mode, align_writes, snapshot_id, DflyVersion::CURRENT_VER));
+  return {};
+}
 
-  auto ec = saver_->SaveHeader(std::move(glob_data));
+GenericError RdbSnapshot::WriteHeader(const RdbSaver::GlobalData& glob_data) {
+  auto ec = saver_->SaveHeader(glob_data);
   if (ec) {
     cntx_->ReportError(ec);
     Close();  // Aborts the cloud upload because the save has failed.
@@ -305,37 +315,46 @@ void SaveStagesController::SaveDfs() {
   absl::InsecureBitGen gen;
   std::string snapshot_id = GetRandomHex(gen, 32);
 
+  // Open shard files before the hop: opening a cloud file is a network round trip and the hop
+  // blocks every shard's queue. A cloud file must be opened on the thread that writes to it.
+  shard_set->RunBlockingInParallel([&](EngineShard* shard) {
+    auto& [snapshot, filename] = snapshots_[shard->shard_id()];
+    if (auto err = snapshot->Open(SaveMode::SINGLE_SHARD, filename, snapshot_id); err) {
+      cntx_.ReportError(err);
+      snapshot.reset();
+    }
+  });
+
   // Save shard files. The summary's global data (search aliases, synonyms) is collected in the same
   // hop, so a global command like FT.ALIASADD lands either before every shard's cut or after it.
   optional<RdbSaver::GlobalData> summary_data;
   auto cb = [&](Transaction* t, EngineShard* shard) {
     if (shard->shard_id() == 0)
       summary_data.emplace(RdbSaver::GetGlobalData(service_, true));
-    SaveDfsSingle(shard, snapshot_id, RdbSaver::GetGlobalData(service_, false));
+    StartDfsShard(shard, RdbSaver::GetGlobalData(service_, false));
     return OpStatus::OK;
   };
   trans_->ScheduleSingleHop(std::move(cb));
 
   // Save summary file.
-  SaveDfsSingle(nullptr, snapshot_id, *summary_data);
+  auto& [summary, summary_filename] = snapshots_[shard_set->size()];
+  if (auto err = summary->Start(SaveMode::SUMMARY, summary_filename, *summary_data, snapshot_id);
+      err) {
+    cntx_.ReportError(err);
+    summary.reset();
+  }
 }
 
-// Start saving a dfs file on shard
-void SaveStagesController::SaveDfsSingle(EngineShard* shard, const std::string& snapshot_id,
+void SaveStagesController::StartDfsShard(EngineShard* shard,
                                          const RdbSaver::GlobalData& glob_data) {
-  // for summary file, shard=null and index=shard_set->size(), see SaveDfs() above
-  auto& [snapshot, filename] = snapshots_[shard ? shard->shard_id() : shard_set->size()];
+  auto& snapshot = snapshots_[shard->shard_id()].first;
+  if (!snapshot)  // Failed to open.
+    return;
 
-  SaveMode mode = shard == nullptr ? SaveMode::SUMMARY : SaveMode::SINGLE_SHARD;
-
-  if (auto err = snapshot->Start(mode, filename, glob_data, snapshot_id); err) {
-    cntx_.ReportError(err);
+  if (auto err = snapshot->WriteHeader(glob_data); err) {
     snapshot.reset();
     return;
   }
-
-  if (mode != SaveMode::SINGLE_SHARD)
-    return;
 
   // No yield from the AOF cut to the snapshot's change listener, so every record below the cut lsn
   // is in the snapshot and every later one in the new segment.

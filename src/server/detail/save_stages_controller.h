@@ -51,8 +51,15 @@ class RdbSnapshot {
       : snapshot_storage_{snapshot_storage}, cntx_{cntx} {
   }
 
+  // Open + WriteHeader.
   GenericError Start(SaveMode save_mode, const string& path, const RdbSaver::GlobalData& glob_data,
                      const std::string& snapshot_id);
+
+  // Opens the file. May block on network I/O for cloud storage.
+  GenericError Open(SaveMode save_mode, const string& path, const std::string& snapshot_id);
+
+  // Writes the header to an opened file. Closes the file on failure.
+  GenericError WriteHeader(const RdbSaver::GlobalData& glob_data);
   void StartInShard(EngineShard* shard);
 
   error_code SaveBody();
@@ -122,9 +129,8 @@ struct SaveStagesController : public SaveStagesInputs {
   // Summary file is always last in snapshots array.
   void SaveDfs();
 
-  // Start saving a dfs file on shard
-  void SaveDfsSingle(EngineShard* shard, const std::string& snapshot_id,
-                     const RdbSaver::GlobalData& glob_data);
+  // Write the header and start serializing an opened dfs shard file.
+  void StartDfsShard(EngineShard* shard, const RdbSaver::GlobalData& glob_data);
   void SaveSnashot(EngineShard* shard);
   void WaitSnapshotInShard(EngineShard* shard);
 
