@@ -950,7 +950,8 @@ A replica can crash between the start of its full sync and the commit of the bas
 it. Its manifest is then `rebasing`. A restart loads nothing: the node starts empty, keeps every
 AOF file and keeps appending paused, so `aof_state` stays `rebasing`. Only `REPLICAOF` (a full
 sync, then the re-base) or `REPLICAOF NO ONE` (the promotion takes the re-base checkpoint) ends
-that state. Until then, writes the node accepts are not logged and do not survive a restart.
+that state. Until then, the node rejects writes with `-MISCONF`, since none would be logged; it
+still serves reads.
 
 #### Future recovery design (proposal)
 
