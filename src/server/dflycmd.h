@@ -153,7 +153,7 @@ class DflyCmd {
     // Thread-safe: id is written at most once via SetId, with release/acquire
     // ordering enforced by id_set_.
     std::string_view GetId() const {
-      if (id_set_.load(std::memory_order_relaxed)) {
+      if (id_set_.load(std::memory_order_acquire)) {
         return id_;
       }
       return {};
@@ -163,7 +163,7 @@ class DflyCmd {
     void SetId(std::string_view id) {
       DCHECK(!id_set_.load(std::memory_order_relaxed)) << "SetId called more than once";
       id_.assign(id);
-      id_set_.store(true, std::memory_order_relaxed);
+      id_set_.store(true, std::memory_order_release);
     }
 
     // Atomic to allow cross-thread access: SetDflyClientVersion writes under DflyCmd::mu_,
