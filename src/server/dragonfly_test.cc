@@ -788,6 +788,66 @@ TEST_F(DflyEngineTest, PUnsubscribe) {
   EXPECT_THAT(resp.GetVec(), ElementsAre("punsubscribe", "b*", IntArg(0)));
 }
 
+TEST_F(DflyEngineTest, ShardChannels) {
+  single_response_ = false;
+
+  // Shard channels are a namespace of their own, which patterns do not match.
+  pp_->at(1)->Await([&] { return Run({"subscribe", "c"}); });
+  auto resp = pp_->at(1)->Await([&] { return Run({"psubscribe", "p*"}); });
+  EXPECT_THAT(resp, RespElementsAre("psubscribe", "p*", IntArg(2)));
+  resp = pp_->at(1)->Await([&] { return Run({"ssubscribe", "p1"}); });
+  EXPECT_THAT(resp, RespElementsAre("ssubscribe", "p1", IntArg(1)));
+
+  EXPECT_THAT(Run({"spublish", "p1", "shard"}), IntArg(1));
+  EXPECT_THAT(Run({"publish", "p1", "regular"}), IntArg(1));
+  EXPECT_THAT(Run({"spublish", "c", "none"}), IntArg(0));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c", "p1"}),
+              RespElementsAre("c", IntArg(1), "p1", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "c", "p1"}),
+              RespElementsAre("c", IntArg(0), "p1", IntArg(1)));
+  EXPECT_THAT(Run({"pubsub", "channels"}), RespElementsAre("c"));
+  EXPECT_THAT(Run({"pubsub", "shardchannels"}), RespElementsAre("p1"));
+
+  pp_->AwaitFiberOnAll([](ProactorBase* pb) {});
+  ASSERT_EQ(2, SubscriberMessagesLen("IO1"));
+  EXPECT_TRUE(GetPublishedMessage("IO1", 0).is_sharded);
+  EXPECT_EQ("shard", GetPublishedMessage("IO1", 0).message);
+  EXPECT_EQ("p*", GetPublishedMessage("IO1", 1).pattern);
+  EXPECT_EQ("regular", GetPublishedMessage("IO1", 1).message);
+
+  // Unsubscribing from all channels of one kind keeps the other kinds.
+  resp = pp_->at(1)->Await([&] { return Run({"sunsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("sunsubscribe", "p1", IntArg(0)));
+  EXPECT_THAT(Run({"publish", "c", "kept"}), IntArg(1));
+  resp = pp_->at(1)->Await([&] { return Run({"sunsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("sunsubscribe", ArgType(RespExpr::NIL), IntArg(0)));
+
+  pp_->at(1)->Await([&] { return Run({"ssubscribe", "s"}); });
+  resp = pp_->at(1)->Await([&] { return Run({"unsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("unsubscribe", "c", IntArg(1)));
+  resp = pp_->at(1)->Await([&] { return Run({"unsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("unsubscribe", ArgType(RespExpr::NIL), IntArg(1)));
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(1)));
+
+  // RESET drops shard channels too.
+  pp_->at(1)->Await([&] { return Run({"subscribe", "c"}); });
+  pp_->at(1)->Await([&] { return Run({"reset"}); });
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c"}), RespElementsAre("c", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numpat"}), IntArg(0));
+
+  // So does closing the connection.
+  pp_->at(1)->Await([&] {
+    Run({"subscribe", "c"});
+    Run({"psubscribe", "p*"});
+    Run({"ssubscribe", "s"});
+    service_->OnConnectionClose(GetConnection(GetId())->cntx());
+  });
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c"}), RespElementsAre("c", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numpat"}), IntArg(0));
+}
+
 TEST_F(DflyEngineTest, MonitorSubscriptionsAccounting) {
   EXPECT_EQ(Run({"monitor"}), "OK");
   EXPECT_EQ(1u, NumSubscriptions("IO0"));

@@ -41,6 +41,18 @@ void SendSubscriptionChangedResponse(string_view action, std::optional<string_vi
   rb->SendLong(count);
 }
 
+string_view SubscriptionAction(SubscriptionKind kind, bool to_add) {
+  switch (kind) {
+    case SubscriptionKind::kChannel:
+      return to_add ? "subscribe" : "unsubscribe";
+    case SubscriptionKind::kPattern:
+      return to_add ? "psubscribe" : "punsubscribe";
+    case SubscriptionKind::kShardChannel:
+      return to_add ? "ssubscribe" : "sunsubscribe";
+  }
+  ABSL_UNREACHABLE();
+}
+
 vector<string> FormatExecSlowlog(const ConnectionState& state) {
   const auto& info = state.exec_info;
   return {absl::StrCat("num_cmds: ", info.body.size()), absl::StrCat("is_write: ", info.is_write)};
@@ -137,59 +149,31 @@ void ConnectionContext::ChangeMonitor(bool start) {
   }
 }
 
-void ConnectionContext::ChangeSubscription(bool to_add, bool to_reply, bool sharded,
+void ConnectionContext::ChangeSubscription(SubscriptionKind kind, bool to_add, bool to_reply,
                                            const facade::ParsedArgs& args,
                                            facade::RedisReplyBuilder* rb) {
-  vector<unsigned> result = ChangeSubscriptions(args, false, to_add, to_reply);
+  vector<unsigned> result = ChangeSubscriptions(args, kind, to_add, to_reply);
 
   if (to_reply) {
-    const string_view actionRegular[2] = {"unsubscribe", "subscribe"};
-    const string_view actionSharded[2] = {"sunsubscribe", "ssubscribe"};
-    const absl::Span<const string_view> action = sharded ? actionSharded : actionRegular;
     SinkReplyBuilder::ReplyScope scope{rb};
     for (size_t i = 0; i < result.size(); ++i) {
-      SendSubscriptionChangedResponse(action[to_add], args[i], result[i], rb);
+      SendSubscriptionChangedResponse(SubscriptionAction(kind, to_add), args[i], result[i], rb);
     }
   }
 }
 
-void ConnectionContext::ChangePSubscription(bool to_add, bool to_reply,
-                                            const facade::ParsedArgs& args,
-                                            facade::RedisReplyBuilder* rb) {
-  vector<unsigned> result = ChangeSubscriptions(args, true, to_add, to_reply);
-
-  if (to_reply) {
-    const char* action[2] = {"punsubscribe", "psubscribe"};
-    if (result.size() == 0) {
-      return SendSubscriptionChangedResponse(action[to_add], std::nullopt, 0, rb);
-    }
-
-    SinkReplyBuilder::ReplyScope scope{rb};
-    for (size_t i = 0; i < result.size(); ++i) {
-      SendSubscriptionChangedResponse(action[to_add], args[i], result[i], rb);
-    }
+void ConnectionContext::UnsubscribeAll(SubscriptionKind kind, bool to_reply,
+                                       facade::RedisReplyBuilder* rb) {
+  const auto* sinfo = conn_state.subscribe_info.get();
+  if (to_reply && (!sinfo || sinfo->Subscriptions(kind).empty())) {
+    unsigned count = sinfo ? sinfo->SubscriptionCount(kind) : 0;
+    return SendSubscriptionChangedResponse(SubscriptionAction(kind, false), std::nullopt, count,
+                                           rb);
   }
-}
-
-void ConnectionContext::UnsubscribeAll(bool to_reply, facade::RedisReplyBuilder* rb) {
-  if (to_reply && (!conn_state.subscribe_info || conn_state.subscribe_info->Channels().empty())) {
-    return SendSubscriptionChangedResponse("unsubscribe", std::nullopt, 0, rb);
-  }
-  const auto& subscriptions = conn_state.subscribe_info->Channels();
+  const auto& subscriptions = sinfo->Subscriptions(kind);
   StringVec channels(subscriptions.begin(), subscriptions.end());
   CmdArgVec arg_vec(channels.begin(), channels.end());
-  ChangeSubscription(false, to_reply, false, CmdArgList{arg_vec}, rb);
-}
-
-void ConnectionContext::PUnsubscribeAll(bool to_reply, facade::RedisReplyBuilder* rb) {
-  if (to_reply && (!conn_state.subscribe_info || conn_state.subscribe_info->Patterns().empty())) {
-    return SendSubscriptionChangedResponse("punsubscribe", std::nullopt, 0, rb);
-  }
-
-  const auto& subscriptions = conn_state.subscribe_info->Patterns();
-  StringVec patterns(subscriptions.begin(), subscriptions.end());
-  CmdArgVec arg_vec(patterns.begin(), patterns.end());
-  ChangePSubscription(false, to_reply, CmdArgList{arg_vec}, rb);
+  ChangeSubscription(kind, false, to_reply, CmdArgList{arg_vec}, rb);
 }
 
 size_t ConnectionState::ExecInfo::UsedMemory() const {
@@ -220,16 +204,44 @@ size_t ConnectionState::ScriptInfo::UsedMemory() const {
   return CapBytes(lock_tags) + async_cmds_heap_mem + CapBytes(acl_commands) + acl_globs_heap_bytes_;
 }
 
-bool ConnectionState::SubscribeInfo::Add(string_view channel, bool pattern) {
-  auto& store = pattern ? patterns_ : channels_;
+unsigned ConnectionState::SubscribeInfo::SubscriptionCount(SubscriptionKind kind) const {
+  switch (kind) {
+    case SubscriptionKind::kChannel:
+    case SubscriptionKind::kPattern:
+      return channels_.size() + patterns_.size();
+    case SubscriptionKind::kShardChannel:
+      return shard_channels_.size();
+  }
+  ABSL_UNREACHABLE();
+}
+
+const absl::flat_hash_set<string>& ConnectionState::SubscribeInfo::Subscriptions(
+    SubscriptionKind kind) const {
+  switch (kind) {
+    case SubscriptionKind::kChannel:
+      return channels_;
+    case SubscriptionKind::kPattern:
+      return patterns_;
+    case SubscriptionKind::kShardChannel:
+      return shard_channels_;
+  }
+  ABSL_UNREACHABLE();
+}
+
+absl::flat_hash_set<string>& ConnectionState::SubscribeInfo::Store(SubscriptionKind kind) {
+  return const_cast<absl::flat_hash_set<string>&>(Subscriptions(kind));
+}
+
+bool ConnectionState::SubscribeInfo::Add(string_view channel, SubscriptionKind kind) {
+  auto& store = Store(kind);
   auto [it, inserted] = store.emplace(channel);
   if (inserted)
     strings_heap_bytes_ += HeapSize(*it);
   return inserted;
 }
 
-bool ConnectionState::SubscribeInfo::Remove(string_view channel, bool pattern) {
-  auto& store = pattern ? patterns_ : channels_;
+bool ConnectionState::SubscribeInfo::Remove(string_view channel, SubscriptionKind kind) {
+  auto& store = Store(kind);
   auto it = store.find(channel);
   if (it == store.end())
     return false;
@@ -240,7 +252,8 @@ bool ConnectionState::SubscribeInfo::Remove(string_view channel, bool pattern) {
 }
 
 size_t ConnectionState::SubscribeInfo::UsedMemory() const {
-  return CapBytes(channels_) + CapBytes(patterns_) + strings_heap_bytes_;
+  return CapBytes(channels_) + CapBytes(patterns_) + CapBytes(shard_channels_) +
+         strings_heap_bytes_;
 }
 
 size_t ConnectionState::UsedMemory() const {
@@ -260,7 +273,9 @@ void ConnectionContext::OnSocketError(uint32_t /* epoll_mask */) {
 void ConnectionContext::Unsubscribe(std::string_view channel) {
   auto* sinfo = conn_state.subscribe_info.get();
   DCHECK(sinfo);
-  bool erased = sinfo->Remove(channel, false);
+
+  // Only cluster slot migrations unsubscribe a connection on its behalf, from shard channels.
+  bool erased = sinfo->Remove(channel, SubscriptionKind::kShardChannel);
   DCHECK(erased);
   if (sinfo->IsEmpty()) {
     conn_state.subscribe_info.reset();
@@ -269,8 +284,9 @@ void ConnectionContext::Unsubscribe(std::string_view channel) {
   }
 }
 
-vector<unsigned> ConnectionContext::ChangeSubscriptions(facade::ParsedArgs channels, bool pattern,
-                                                        bool to_add, bool to_reply) {
+vector<unsigned> ConnectionContext::ChangeSubscriptions(facade::ParsedArgs channels,
+                                                        SubscriptionKind kind, bool to_add,
+                                                        bool to_reply) {
   vector<unsigned> result(to_reply ? channels.size() : 0, 0);
 
   if (!to_add && !conn_state.subscribe_info)
@@ -288,17 +304,17 @@ vector<unsigned> ConnectionContext::ChangeSubscriptions(facade::ParsedArgs chann
   int32_t tid = util::ProactorBase::me()->GetPoolIndex();
   DCHECK_GE(tid, 0);
 
-  ChannelStoreUpdater csu{pattern, to_add, this, uint32_t(tid)};
+  ChannelStoreUpdater csu{kind, to_add, this, uint32_t(tid)};
 
   // Gather all the channels we need to subscribe to / remove.
   size_t i = 0;
   for (string_view channel : channels) {
-    bool changed = to_add ? sinfo.Add(channel, pattern) : sinfo.Remove(channel, pattern);
+    bool changed = to_add ? sinfo.Add(channel, kind) : sinfo.Remove(channel, kind);
     if (changed)
       csu.Record(channel);
 
     if (to_reply)
-      result[i++] = sinfo.SubscriptionCount();
+      result[i++] = sinfo.SubscriptionCount(kind);
   }
 
   csu.Apply();

@@ -219,7 +219,8 @@ bool HasForbiddenSubscription(const ConnectionContext& cntx, const AclPubSub& pu
       return !IsChannelAllowed(pub_sub, channel, literal);
     });
   };
-  return any_denied(info->Channels(), false) || any_denied(info->Patterns(), true);
+  return any_denied(info->Channels(), false) || any_denied(info->Patterns(), true) ||
+         any_denied(info->ShardChannels(), false);
 }
 
 std::optional<AclLog::Reason> CheckCommand(const AclRulesView& rules, size_t db_index,

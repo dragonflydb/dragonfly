@@ -22,10 +22,14 @@ namespace cluster {
 class SlotSet;
 }
 
+// Kinds of PUB/SUB subscriptions. Shard channels are a namespace of their own: SPUBLISH reaches
+// only SSUBSCRIBE subscribers, and patterns match only the channels of PUBLISH.
+enum class SubscriptionKind : uint8_t { kChannel, kPattern, kShardChannel };
+
 // ChannelStore manages PUB/SUB subscriptions.
 //
-// The store is backed by two ChannelMap instances (ShardedHashMap<string, UpdatablePointer, 16>)
-// — one for exact-channel subscriptions and one for pattern subscriptions.
+// The store is backed by three ChannelMap instances (ShardedHashMap<string, UpdatablePointer, 16>)
+// — one each for exact-channel, pattern and shard-channel subscriptions.
 // Each of the 16 shards carries two independent fiber-aware mutexes:
 //
 //   write_mu_  — serializes all writers within the shard; readers never acquire it.
@@ -73,14 +77,13 @@ class ChannelStore {
   ChannelStore(const ChannelStore&) = delete;
   ChannelStore& operator=(const ChannelStore&) = delete;
 
-  // Send messages to channel, block on connection backpressure.
-  unsigned SendMessages(std::string_view channel, facade::ArgRange messages, bool sharded) const;
+  class ChannelSet;
 
-  // Fetch all subscribers for channel, including matching patterns.
-  // Note: not a global snapshot — each shard is locked independently.
-  std::vector<Subscriber> FetchSubscribers(std::string_view channel) const;
+  // Channels of PUBLISH and SUBSCRIBE, which patterns match too.
+  ChannelSet Channels() const;
 
-  std::vector<std::string> ListChannels(const std::string_view pattern) const;
+  // Shard channels of SPUBLISH and SSUBSCRIBE, which patterns never match.
+  ChannelSet ShardChannels() const;
 
   size_t PatternCount() const;
 
@@ -132,7 +135,9 @@ class ChannelStore {
       ShardedHashMap<std::string, UpdatablePointer, 16, StringViewHash, std::equal_to<>>;
 
   // Remove all subscribers from a channel, erasing it from the map.
-  void RemoveAllSubscribers(bool pattern, std::string_view channel);
+  void RemoveAllSubscribers(SubscriptionKind kind, std::string_view channel);
+
+  ChannelMap& Map(SubscriptionKind kind);
 
   static void Fill(const SubscribeMap& src, const std::string& pattern,
                    std::vector<Subscriber>* out);
@@ -141,6 +146,33 @@ class ChannelStore {
 
   ChannelMap channels_;
   ChannelMap patterns_;
+  ChannelMap shard_channels_;
+};
+
+// Publishing to and listing the channels of one namespace.
+class ChannelStore::ChannelSet {
+ public:
+  // Send messages to channel, block on connection backpressure.
+  unsigned SendMessages(std::string_view channel, facade::ArgRange messages) const;
+
+  // Fetch all subscribers for channel, including matching patterns.
+  // Note: not a global snapshot — each shard is locked independently.
+  std::vector<Subscriber> FetchSubscribers(std::string_view channel) const;
+
+  // Number of subscribers of the channel itself, without the patterns that match it.
+  size_t NumSubscribers(std::string_view channel) const;
+
+  std::vector<std::string> ListChannels(std::string_view pattern) const;
+
+ private:
+  friend class ChannelStore;
+
+  ChannelSet(const ChannelMap& channels, const ChannelMap* patterns)
+      : channels_{channels}, patterns_{patterns} {
+  }
+
+  const ChannelMap& channels_;
+  const ChannelMap* patterns_;  // Null for shard channels, which get smessage frames.
 };
 
 extern ChannelStore* channel_store;
@@ -150,13 +182,14 @@ extern ChannelStore* channel_store;
 // to minimise lock acquisitions.
 class ChannelStoreUpdater {
  public:
-  ChannelStoreUpdater(bool pattern, bool to_add, ConnectionContext* cntx, uint32_t thread_id);
+  ChannelStoreUpdater(SubscriptionKind kind, bool to_add, ConnectionContext* cntx,
+                      uint32_t thread_id);
 
   void Record(std::string_view channel);
   void Apply();
 
  private:
-  bool pattern_;
+  SubscriptionKind kind_;
   bool to_add_;
   ConnectionContext* cntx_;
   uint32_t thread_id_;
