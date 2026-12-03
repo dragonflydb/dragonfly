@@ -364,7 +364,7 @@ TEST_F(MCParserTest, LineLimits) {
   EXPECT_EQ(MemcacheParser::INPUT_PENDING, parser.Parse("get a b", &consumed_, &cmd_));
   EXPECT_EQ(MemcacheParser::OK, parser.Parse(" c\r\n", &consumed_, &cmd_));
   EXPECT_THAT(ToArgs(), ElementsAre("a", "b", "c"));
-  EXPECT_EQ(MemcacheParser::PARSE_ERROR, parser.Parse("get a b c d\r\n", &consumed_, &cmd_));
+  EXPECT_EQ(MemcacheParser::LINE_TOO_LONG, parser.Parse("get a b c d\r\n", &consumed_, &cmd_));
 
   // Data pipelined after a line does not count.
   EXPECT_EQ(MemcacheParser::OK, parser.Parse("get a\r\n" + string(2000, 'x'), &consumed_, &cmd_));

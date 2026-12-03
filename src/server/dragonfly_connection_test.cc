@@ -575,22 +575,25 @@ class MemcacheConnectionTest : public DragonflyConnectionTest {
   }
 };
 
-// Too many keys get an error; a line over the length limit also closes the connection.
+// A line over either limit closes the connection, so a value can not run as a command.
 TEST_F(MemcacheConnectionTest, LineLimits) {
   absl::SetFlag(&FLAGS_max_multi_bulk_len, 4);
   for (bool v2 : {true, false}) {
     SCOPED_TRACE(v2);
     absl::SetFlag(&FLAGS_enable_memcache_io_loop_v2, v2);
-    RawRespClient client{port_};
-    ASSERT_TRUE(client.valid());
+    for (const std::string& line :
+         {std::string("ms k 9 F0 F0\r\nflush_all\r\n"), "get " + std::string(1000, 'a') + " b"}) {
+      RawRespClient client{port_};
+      ASSERT_TRUE(client.valid());
 
-    ASSERT_TRUE(client.SendAll("get a b c d\r\nget a b c\r\n"));
-    ASSERT_EQ(client.ReadLine(), "CLIENT_ERROR bad data chunk\r\n");
-    ASSERT_EQ(client.ReadLine(), "END\r\n");
+      // A full first line ends the HTTP probe, which otherwise waits for '\n'.
+      ASSERT_TRUE(client.SendAll("get a\r\n"));
+      ASSERT_EQ(client.ReadLine(), "END\r\n");
 
-    ASSERT_TRUE(client.SendAll("get " + std::string(1000, 'a') + " b"));
-    ASSERT_EQ(client.ReadLine(), "CLIENT_ERROR bad command line format\r\n");
-    EXPECT_TRUE(client.ReadEof());
+      ASSERT_TRUE(client.SendAll(line));
+      ASSERT_EQ(client.ReadLine(), "CLIENT_ERROR bad command line format\r\n");
+      EXPECT_TRUE(client.ReadEof());
+    }
   }
 }
 

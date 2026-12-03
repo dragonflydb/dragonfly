@@ -396,7 +396,7 @@ auto MP::Parse(string_view str, uint32_t* consumed, Command* cmd) -> Result {
   absl::InlinedVector<string_view, 32> tokens;
   for (string_view token : absl::StrSplit(main_cmd, ' ', absl::SkipWhitespace())) {
     if (tokens.size() == max_args_)
-      return PARSE_ERROR;
+      return LINE_TOO_LONG;
     tokens.push_back(token);
   }
 
