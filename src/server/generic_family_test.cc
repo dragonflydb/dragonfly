@@ -23,6 +23,7 @@ extern "C" {
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "facade/facade_test.h"
 #include "facade/reply_builder.h"
@@ -41,6 +42,7 @@ extern "C" {
 ABSL_DECLARE_FLAG(bool, multi_exec_squash);
 ABSL_DECLARE_FLAG(bool, enable_scope_based_mem_track);
 ABSL_DECLARE_FLAG(bool, use_oah_set);
+ABSL_DECLARE_FLAG(bool, use_oah_map);
 ABSL_DECLARE_FLAG(uint32_t, container_iteration_yield_interval_usec);
 ABSL_DECLARE_FLAG(std::string, notify_keyspace_events);
 
@@ -2216,9 +2218,9 @@ TEST_F(GenericFamilyTest, ShrinkDeletesEmptyContainer) {
   Run({"SHRINK", "hkey"});
   Run({"SHRINK", "skey"});
 
-  EXPECT_EQ(0, CheckedInt({"EXISTS", "hkey"}));
-  // The OAH set already auto-shrank on SREM, so SHRINK is a no-op; OAH's Shrink() also never
-  // expires members, so the key survives either way.
+  // OAH containers already auto-shrank on HDEL/SREM, so SHRINK is a no-op; OAH's Shrink() also
+  // never expires members, so the key survives either way.
+  EXPECT_EQ(g_use_oah_map ? 1 : 0, CheckedInt({"EXISTS", "hkey"}));
   EXPECT_EQ(g_use_oah_set ? 1 : 0, CheckedInt({"EXISTS", "skey"}));
 }
 
@@ -3429,35 +3431,6 @@ TEST_F(MemParityTest, ExpireString) {
   EXPECT_TRUE(d.IsClean()) << d;
 }
 
-TEST_F(MemParityTest, HashEncodingChange) {
-  Run({"HSET", key_, "f", "v"});
-  auto d = Delta([&] { Run({"HSET", key_, "f1", val_}); });
-  EXPECT_TRUE(d.Match(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.MatchObj()) << d;
-  EXPECT_TRUE(d.Positive(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.IsClean()) << d;
-}
-
-// Frees are run after the command, can only compare once the async deletion queue is drained
-TEST_F(MemParityTest, AsyncUnlinkLargeHash) {
-  for (int i = 0; i < 1024; ++i)
-    Run({"HSET", key_, StrCat("f", i), string(128, 'x')});
-  auto d = Delta([&] {
-    Run({"UNLINK", key_});
-    EXPECT_TRUE(WaitUntilCondition(
-        [&] {
-          return ranges::all_of(views::iota(ShardId{0}, shard_set->size()), [&](auto sid) {
-            return shard_set->Await(sid, [] { return DbSlice::TEST_IsAsyncDeletionQueueEmpty(); });
-          });
-        },
-        std::chrono::seconds{5}));
-  });
-  EXPECT_TRUE(d.Match(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.MatchObj()) << d;
-  EXPECT_TRUE(d.Negative(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.IsClean()) << d;
-}
-
 TEST_F(MemParityTest, SetOverwritesHash) {
   for (const string& value : {val_, string("inline"), string("42")}) {
     SCOPED_TRACE(StrCat("replacement length=", value.size()));
@@ -3493,13 +3466,6 @@ TEST_F(MemParityTest, RenameHashOverString) {
   Run({"HSET", key_, "field", val_});
   Run({"SET", key3_, val_});
   auto d = Delta([&] { EXPECT_EQ(Run({"RENAME", key_, key3_}), "OK"); });
-  EXPECT_TRUE(d.Match(OBJ_STRING) && d.Match(OBJ_HASH) && d.MatchObj() && d.IsClean()) << d;
-}
-
-TEST_F(MemParityTest, CopyReplace) {
-  Run({"HSET", key_, "f", val_});
-  Run({"SET", key2_, val_});
-  auto d = Delta([&] { Run({"COPY", key_, key2_, "REPLACE"}); });
   EXPECT_TRUE(d.Match(OBJ_STRING) && d.Match(OBJ_HASH) && d.MatchObj() && d.IsClean()) << d;
 }
 
@@ -3587,13 +3553,6 @@ TEST_F(MemParityTest, JsonSetInternedStrings) {
   }
 }
 
-TEST_F(MemParityTest, RestoreHash) {
-  Run({"HSET", key_, "f", string(1024, 'x')});
-  const string payload = Run({"DUMP", key_}).GetString();
-  auto d = Delta([&] { EXPECT_EQ(Run({"RESTORE", key3_, "0", payload}), "OK"); });
-  EXPECT_TRUE(d.Match(OBJ_HASH) && d.MatchObj() && d.IsClean()) << d;
-}
-
 TEST_F(MemParityTest, ZUnionStoreOverwritesHash) {
   Run({"HSET", key_, "f", val_});
   Run({"ZADD", key2_, "1", "a", "2", "b"});
@@ -3650,6 +3609,91 @@ TEST_P(SetMemParityTest, SetUnionStoreOverwritesHashAccounting) {
 INSTANTIATE_TEST_SUITE_P(SetImplementations, SetMemParityTest, Bool(),
                          [](const TestParamInfo<bool>& info) {
                            return info.param ? "OAHSet" : "StringSet";
+                         });
+
+namespace {
+class HashMemParityTest : public MemParityTest, public WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    // InitHSetFamilyFlags caches this flag during base fixture setup.
+    absl::SetFlag(&FLAGS_use_oah_map, GetParam());
+    MemParityTest::SetUp();
+  }
+
+  // Must be the last check of a test, OAHMap parity gaps skip it.
+  void ExpectHashParity(const MetricCmp& d) {
+    const bool full_parity = d.Match(OBJ_HASH) && d.MatchObj();
+    if (!GetParam()) {
+      EXPECT_TRUE(full_parity) << d;
+      return;
+    }
+
+    // OAHTable accounts its buckets and extension vectors by requested instead of usable size.
+    // A known parity gap must not bypass or obscure other accounting failures.
+    if (!HasFailure())
+      METRIC_CMP_TODO(d, full_parity);
+  }
+
+ private:
+  absl::FlagSaver flag_saver_;
+};
+}  // namespace
+
+TEST_P(HashMemParityTest, HashEncodingChange) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  Run({"HSET", key_, "f", "v"});
+  auto d = Delta([&] { Run({"HSET", key_, "f1", val_}); });
+  EXPECT_TRUE(d.Positive(OBJ_HASH) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  ExpectHashParity(d);
+}
+
+TEST_P(HashMemParityTest, CopyReplace) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  Run({"HSET", key_, "f", val_});
+  Run({"SET", key2_, val_});
+  auto d = Delta([&] { Run({"COPY", key_, key2_, "REPLACE"}); });
+  EXPECT_TRUE(d.Match(OBJ_STRING) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  EXPECT_TRUE(d.Positive(OBJ_HASH) && d.Negative(OBJ_STRING)) << d;
+  ExpectHashParity(d);
+}
+
+TEST_P(HashMemParityTest, RestoreHash) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  Run({"HSET", key_, "f", string(1024, 'x')});
+  const string payload = Run({"DUMP", key_}).GetString();
+  auto d = Delta([&] { EXPECT_EQ(Run({"RESTORE", key3_, "0", payload}), "OK"); });
+  EXPECT_TRUE(d.Positive(OBJ_HASH) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  ExpectHashParity(d);
+}
+
+// Frees are run after the command, can only compare once the async deletion queue is drained
+TEST_P(HashMemParityTest, AsyncUnlinkLargeHash) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  auto created = Delta([&] {
+    for (int i = 0; i < 1024; ++i)
+      Run({"HSET", key_, StrCat("f", i), string(128, 'x')});
+  });
+  auto d = Delta([&] {
+    Run({"UNLINK", key_});
+    EXPECT_TRUE(WaitUntilCondition(
+        [&] {
+          return ranges::all_of(views::iota(ShardId{0}, shard_set->size()), [&](auto sid) {
+            return shard_set->Await(sid, [] { return DbSlice::TEST_IsAsyncDeletionQueueEmpty(); });
+          });
+        },
+        std::chrono::seconds{5}));
+  });
+
+  // Each metric must release exactly what the hash acquired.
+  EXPECT_EQ(d.new_metric[OBJ_HASH], -created.new_metric[OBJ_HASH]) << d;
+  EXPECT_EQ(d.old_metric[OBJ_HASH], -created.old_metric[OBJ_HASH]) << d;
+  EXPECT_TRUE(d.Negative(OBJ_HASH) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  ExpectHashParity(d);
+}
+
+INSTANTIATE_TEST_SUITE_P(MapImplementations, HashMemParityTest, Bool(),
+                         [](const TestParamInfo<bool>& info) {
+                           return info.param ? "OAHMap" : "StringMap";
                          });
 
 // Table growth not added to the new metric. Slow (~20 seconds) so disabled by default, but passes
