@@ -362,9 +362,13 @@ auto MP::Parse(string_view str, uint32_t* consumed, Command* cmd) -> Result {
   cmd->cmd_flags.raw = 0;  // re-initialize
 
   size_t pos = str.find('\n');
+
+  // A valid line has at most max_args_ tokens, each at most a key long plus a separator.
+  if (tmp_buf_.size() + std::min(pos, str.size()) > size_t(max_args_) * (kMaxKeyLen + 1))
+    return LINE_TOO_LONG;
+
   if (pos == string_view::npos) {
     // We need more data to parse the command. For get/gets commands this line can be very long.
-    // we limit maximum buffer capacity in the higher levels using max_client_iobuf_len.
     tmp_buf_.append(str);
     *consumed = str.size();
     return INPUT_PENDING;
@@ -389,8 +393,12 @@ auto MP::Parse(string_view str, uint32_t* consumed, Command* cmd) -> Result {
   // cas <key> <flags> <exptime> <bytes> <cas unique> [noreply]\r\n
   // get <key>*\r\n
   // ms <key> <datalen> <flags>*\r\n
-  absl::InlinedVector<string_view, 32> tokens =
-      absl::StrSplit(main_cmd, ' ', absl::SkipWhitespace());
+  absl::InlinedVector<string_view, 32> tokens;
+  for (string_view token : absl::StrSplit(main_cmd, ' ', absl::SkipWhitespace())) {
+    if (tokens.size() == max_args_)
+      return PARSE_ERROR;
+    tokens.push_back(token);
+  }
 
   Result res = ParseInternal(absl::MakeSpan(tokens), cmd);
   tmp_buf_.clear();

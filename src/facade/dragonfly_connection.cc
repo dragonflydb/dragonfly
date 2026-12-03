@@ -101,7 +101,8 @@ ABSL_FLAG(uint32_t, pipeline_squash, 1,
 // When changing this constant, also update `test_large_cmd` test in connection_test.py.
 ABSL_FLAG(uint32_t, max_multi_bulk_len, 1u << 16,
           "Maximum multi-bulk (array) length that is "
-          "allowed to be accepted when parsing RESP protocol");
+          "allowed to be accepted when parsing RESP protocol, "
+          "and the maximum number of tokens in a memcache command line");
 
 ABSL_FLAG(uint64_t, max_bulk_len, 2u << 30,
           "Maximum bulk length that is "
@@ -966,7 +967,8 @@ Connection::Connection(Protocol protocol, util::HttpListenerBase* http_listener,
       break;
     case Protocol::MEMCACHE:
       memcache_parser_ =
-          make_unique<MemcacheParser>(std::min<uint64_t>(GetFlag(FLAGS_max_bulk_len), UINT32_MAX));
+          make_unique<MemcacheParser>(std::min<uint64_t>(GetFlag(FLAGS_max_bulk_len), UINT32_MAX),
+                                      GetFlag(FLAGS_max_multi_bulk_len));
       break;
   }
 
@@ -3142,6 +3144,10 @@ Connection::ParserStatus Connection::ParseMCBatch(base::IoBuf& io_buf) {
              << unsigned(parsed_cmd_->mc_command()->type);
     if (result == MemcacheParser::INPUT_PENDING) {
       return NEED_MORE;
+    }
+
+    if (result == MemcacheParser::LINE_TOO_LONG) {
+      return ERROR;
     }
 
     if (result == MemcacheParser::OK && tl_traffic_logger.log_file &&
