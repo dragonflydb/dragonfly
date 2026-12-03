@@ -1973,11 +1973,11 @@ void Service::Reset(CmdArgParser, CommandContext* cmd_cntx) {
 
   if (conn_state.subscribe_info) {
     if (!conn_state.subscribe_info->Channels().empty())
-      cntx->UnsubscribeAll(false, false, nullptr);
+      cntx->UnsubscribeAll(SubscriptionKind::kChannel, false, nullptr);
     if (conn_state.subscribe_info && !conn_state.subscribe_info->ShardChannels().empty())
-      cntx->UnsubscribeAll(false, true, nullptr);
+      cntx->UnsubscribeAll(SubscriptionKind::kShardChannel, false, nullptr);
     if (conn_state.subscribe_info)
-      cntx->PUnsubscribeAll(false, nullptr);
+      cntx->UnsubscribeAll(SubscriptionKind::kPattern, false, nullptr);
   }
 
   DeactivateMonitoring(cntx);
@@ -2720,7 +2720,8 @@ void Service::Publish(CmdArgParser parser, CommandContext* cmd_cntx) {
   string_view channel = parser.Next();
   string_view messages[] = {parser.Next()};
 
-  cmd_cntx->SendLong(channel_store->SendMessages(channel, messages, sharded));
+  auto channel_set = sharded ? channel_store->ShardChannels() : channel_store->Channels();
+  cmd_cntx->SendLong(channel_set.SendMessages(channel, messages));
 }
 
 void Service::Subscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -2730,7 +2731,8 @@ void Service::Subscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
   auto* conn_cntx = cmd_cntx->server_conn_cntx();
-  conn_cntx->ChangeSubscription(true /*add*/, true /* reply*/, sharded, parser.UnparsedArgs(), rb);
+  auto kind = sharded ? SubscriptionKind::kShardChannel : SubscriptionKind::kChannel;
+  conn_cntx->ChangeSubscription(kind, true /*add*/, true /* reply*/, parser.UnparsedArgs(), rb);
 }
 
 void Service::Unsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -2740,11 +2742,12 @@ void Service::Unsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!sharded && IsClusterEnabled())
     return rb->SendError("UNSUBSCRIBE is not supported in cluster mode yet");
 
+  auto kind = sharded ? SubscriptionKind::kShardChannel : SubscriptionKind::kChannel;
   ParsedArgs channels = parser.UnparsedArgs();
   if (channels.empty()) {
-    conn_cntx->UnsubscribeAll(true, sharded, rb);
+    conn_cntx->UnsubscribeAll(kind, true, rb);
   } else {
-    conn_cntx->ChangeSubscription(false, true, sharded, channels, rb);
+    conn_cntx->ChangeSubscription(kind, false, true, channels, rb);
   }
 }
 
@@ -2754,7 +2757,8 @@ void Service::PSubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (IsClusterEnabled()) {
     return rb->SendError("PSUBSCRIBE is not supported in cluster mode yet");
   }
-  cmd_cntx->server_conn_cntx()->ChangePSubscription(true, true, parser.UnparsedArgs(), rb);
+  cmd_cntx->server_conn_cntx()->ChangeSubscription(SubscriptionKind::kPattern, true, true,
+                                                   parser.UnparsedArgs(), rb);
 }
 
 void Service::PUnsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -2765,9 +2769,9 @@ void Service::PUnsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
   auto* conn_cntx = cmd_cntx->server_conn_cntx();
   ParsedArgs patterns = parser.UnparsedArgs();
   if (patterns.empty()) {
-    conn_cntx->PUnsubscribeAll(true, rb);
+    conn_cntx->UnsubscribeAll(SubscriptionKind::kPattern, true, rb);
   } else {
-    conn_cntx->ChangePSubscription(false, true, patterns, rb);
+    conn_cntx->ChangeSubscription(SubscriptionKind::kPattern, false, true, patterns, rb);
   }
 }
 
@@ -2784,9 +2788,10 @@ void Service::Function(CmdArgParser parser, CommandContext* cmd_cntx) {
   return cmd_cntx->SendError(err, kSyntaxErrType);
 }
 
-void Service::PubsubChannels(string_view pattern, bool sharded, SinkReplyBuilder* builder) {
+void Service::PubsubChannels(ChannelStore::ChannelSet channel_set, string_view pattern,
+                             SinkReplyBuilder* builder) {
   auto* rb = static_cast<RedisReplyBuilder*>(builder);
-  rb->SendBulkStrArr(channel_store->ListChannels(pattern, sharded));
+  rb->SendBulkStrArr(channel_set.ListChannels(pattern));
 }
 
 void Service::PubsubPatterns(SinkReplyBuilder* builder) {
@@ -2794,12 +2799,13 @@ void Service::PubsubPatterns(SinkReplyBuilder* builder) {
   builder->SendLong(pattern_count);
 }
 
-void Service::PubsubNumSub(ParsedArgs channels, bool sharded, SinkReplyBuilder* builder) {
+void Service::PubsubNumSub(ChannelStore::ChannelSet channel_set, ParsedArgs channels,
+                           SinkReplyBuilder* builder) {
   auto* rb = static_cast<RedisReplyBuilder*>(builder);
   rb->StartArray(channels.size() * 2);
   for (string_view channel : channels) {
     rb->SendBulkString(channel);
-    rb->SendLong(channel_store->NumSubscribers(channel, sharded));
+    rb->SendLong(channel_set.NumSubscribers(channel));
   }
 }
 
@@ -2845,13 +2851,16 @@ void Service::Pubsub(CmdArgParser parser, CommandContext* cmd_cntx) {
     return;
   }
 
-  if (subcmd == "CHANNELS" || subcmd == "SHARDCHANNELS") {
-    string_view pattern = parser.NextOrDefault();
-    PubsubChannels(pattern, subcmd == "SHARDCHANNELS", rb);
+  if (subcmd == "CHANNELS") {
+    PubsubChannels(channel_store->Channels(), parser.NextOrDefault(), rb);
+  } else if (subcmd == "SHARDCHANNELS") {
+    PubsubChannels(channel_store->ShardChannels(), parser.NextOrDefault(), rb);
   } else if (subcmd == "NUMPAT") {
     PubsubPatterns(rb);
-  } else if (subcmd == "NUMSUB" || subcmd == "SHARDNUMSUB") {
-    PubsubNumSub(parser.UnparsedArgs(), subcmd == "SHARDNUMSUB", rb);
+  } else if (subcmd == "NUMSUB") {
+    PubsubNumSub(channel_store->Channels(), parser.UnparsedArgs(), rb);
+  } else if (subcmd == "SHARDNUMSUB") {
+    PubsubNumSub(channel_store->ShardChannels(), parser.UnparsedArgs(), rb);
   } else {
     rb->SendError(UnknownSubCmd(subcmd, "PUBSUB"));
   }
@@ -3078,16 +3087,16 @@ void Service::OnConnectionClose(facade::ConnectionContext* cntx) {
 
   if (conn_state.subscribe_info) {  // Clean-ups related to PUBSUB
     if (!conn_state.subscribe_info->Channels().empty()) {
-      server_cntx->UnsubscribeAll(false, false, nullptr);
+      server_cntx->UnsubscribeAll(SubscriptionKind::kChannel, false, nullptr);
     }
 
     if (conn_state.subscribe_info && !conn_state.subscribe_info->ShardChannels().empty()) {
-      server_cntx->UnsubscribeAll(false, true, nullptr);
+      server_cntx->UnsubscribeAll(SubscriptionKind::kShardChannel, false, nullptr);
     }
 
     if (conn_state.subscribe_info) {
       DCHECK(!conn_state.subscribe_info->Patterns().empty());
-      server_cntx->PUnsubscribeAll(false, nullptr);
+      server_cntx->UnsubscribeAll(SubscriptionKind::kPattern, false, nullptr);
     }
 
     DCHECK(!conn_state.subscribe_info);

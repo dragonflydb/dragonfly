@@ -77,17 +77,13 @@ class ChannelStore {
   ChannelStore(const ChannelStore&) = delete;
   ChannelStore& operator=(const ChannelStore&) = delete;
 
-  // Send messages to channel, block on connection backpressure.
-  unsigned SendMessages(std::string_view channel, facade::ArgRange messages, bool sharded) const;
+  class ChannelSet;
 
-  // Fetch all subscribers for channel, including matching patterns unless it is a shard channel.
-  // Note: not a global snapshot — each shard is locked independently.
-  std::vector<Subscriber> FetchSubscribers(std::string_view channel, bool sharded) const;
+  // Channels of PUBLISH and SUBSCRIBE, which patterns match too.
+  ChannelSet Channels() const;
 
-  // Number of subscribers of the channel itself, without the patterns that match it.
-  size_t NumSubscribers(std::string_view channel, bool sharded) const;
-
-  std::vector<std::string> ListChannels(const std::string_view pattern, bool sharded) const;
+  // Shard channels of SPUBLISH and SSUBSCRIBE, which patterns never match.
+  ChannelSet ShardChannels() const;
 
   size_t PatternCount() const;
 
@@ -151,6 +147,32 @@ class ChannelStore {
   ChannelMap channels_;
   ChannelMap patterns_;
   ChannelMap shard_channels_;
+};
+
+// Publishing to and listing the channels of one namespace.
+class ChannelStore::ChannelSet {
+ public:
+  // Send messages to channel, block on connection backpressure.
+  unsigned SendMessages(std::string_view channel, facade::ArgRange messages) const;
+
+  // Fetch all subscribers for channel, including matching patterns.
+  // Note: not a global snapshot — each shard is locked independently.
+  std::vector<Subscriber> FetchSubscribers(std::string_view channel) const;
+
+  // Number of subscribers of the channel itself, without the patterns that match it.
+  size_t NumSubscribers(std::string_view channel) const;
+
+  std::vector<std::string> ListChannels(std::string_view pattern) const;
+
+ private:
+  friend class ChannelStore;
+
+  ChannelSet(const ChannelMap& channels, const ChannelMap* patterns)
+      : channels_{channels}, patterns_{patterns} {
+  }
+
+  const ChannelMap& channels_;
+  const ChannelMap* patterns_;  // Null for shard channels, which get smessage frames.
 };
 
 extern ChannelStore* channel_store;

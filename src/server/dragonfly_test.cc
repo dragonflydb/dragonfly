@@ -791,8 +791,9 @@ TEST_F(DflyEngineTest, ShardChannels) {
 
   // Shard channels are a namespace of their own, which patterns do not match.
   pp_->at(1)->Await([&] { return Run({"subscribe", "c"}); });
-  pp_->at(1)->Await([&] { return Run({"psubscribe", "p*"}); });
-  auto resp = pp_->at(1)->Await([&] { return Run({"ssubscribe", "p1"}); });
+  auto resp = pp_->at(1)->Await([&] { return Run({"psubscribe", "p*"}); });
+  EXPECT_THAT(resp, RespElementsAre("psubscribe", "p*", IntArg(2)));
+  resp = pp_->at(1)->Await([&] { return Run({"ssubscribe", "p1"}); });
   EXPECT_THAT(resp, RespElementsAre("ssubscribe", "p1", IntArg(1)));
 
   EXPECT_THAT(Run({"spublish", "p1", "shard"}), IntArg(1));
@@ -827,15 +828,22 @@ TEST_F(DflyEngineTest, ShardChannels) {
   EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(1)));
 
   // RESET drops shard channels too.
+  pp_->at(1)->Await([&] { return Run({"subscribe", "c"}); });
   pp_->at(1)->Await([&] { return Run({"reset"}); });
   EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c"}), RespElementsAre("c", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numpat"}), IntArg(0));
 
   // So does closing the connection.
   pp_->at(1)->Await([&] {
+    Run({"subscribe", "c"});
+    Run({"psubscribe", "p*"});
     Run({"ssubscribe", "s"});
     service_->OnConnectionClose(GetConnection(GetId())->cntx());
   });
   EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c"}), RespElementsAre("c", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numpat"}), IntArg(0));
 }
 
 TEST_F(DflyEngineTest, MonitorSubscriptionsAccounting) {

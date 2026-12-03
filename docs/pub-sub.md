@@ -44,6 +44,7 @@ Dragonfly supports three flavors of Pub/Sub:
 |------|----------|------|
 | `ChannelStore` | `src/server/channel_store.h` | Global registry mapping channels/patterns to subscribers. Backed by three `ShardedHashMap` instances (channels, patterns and shard channels). |
 | `ChannelStoreUpdater` | `src/server/channel_store.h` | Batches subscribe/unsubscribe operations per shard and applies them via `ShardedHashMap::Mutate`. |
+| `ChannelStore::ChannelSet` | `src/server/channel_store.h` | The channels of one namespace, from `Channels()` (matched by patterns too) or `ShardChannels()` (never matched by patterns). Publishes to (`SendMessages`), counts (`NumSubscribers`) and lists (`ListChannels`) its channels. |
 | `ChannelStore::Subscriber` | `src/server/channel_store.h` | Represents a subscribed client. Wraps `facade::ConnectionRef` plus a pattern string. |
 | `ShardedHashMap` | `src/core/sharded_hash_map.h` | Generic thread-safe sharded hash map template with independently locked shards (`write_mu_` and `read_mu_`); shard count depends on the template instantiation. |
 | `ChannelStore::ChannelMap` | `src/server/channel_store.h` | `ShardedHashMap<string, UpdatablePointer, 16, StringViewHash, std::equal_to<>>` — maps channel/pattern names to subscriber lists across 16 independently locked shards, supporting transparent `std::string_view` lookups. |
@@ -184,7 +185,7 @@ struct SubscribeInfo {
   absl::flat_hash_set<std::string> shard_channels;
 
   bool IsEmpty() const;
-  unsigned SubscriptionCount(bool sharded) const;  // shard channels are counted apart
+  unsigned SubscriptionCount(SubscriptionKind kind) const;  // shard channels are counted apart
 };
 ```
 
@@ -195,22 +196,23 @@ struct SubscribeInfo {
 - **Gates pub/sub mode**: `AsyncOperations::operator()(PubMessage)` checks
   `cntx()->subscriptions == 0` and discards stale messages that arrive after full
   unsubscription (possible due to inter-thread dispatch delays).
-- **Cleaned up on disconnect**: `Service::OnConnectionClose` calls `UnsubscribeAll()` (for channels
-  and for shard channels) and `PUnsubscribeAll()` if `subscribe_info` is non-null, ensuring the
-  `ChannelStore` is updated even if the client disconnects abruptly.
+- **Cleaned up on disconnect**: `Service::OnConnectionClose` calls `UnsubscribeAll()` for channels,
+  shard channels and patterns if `subscribe_info` is non-null, ensuring the `ChannelStore` is
+  updated even if the client disconnects abruptly.
 
 ## Message Publishing and Dispatch
 
-### `ChannelStore::SendMessages`
+### `ChannelSet::SendMessages`
 
-When a client issues `PUBLISH channel message` (or `SPUBLISH`):
+When a client issues `PUBLISH channel message` (or `SPUBLISH`), the command publishes to
+`channel_store->Channels()` (or `ShardChannels()`):
 
 ```
-SendMessages(channel, messages, sharded)
-  1. subscribers = FetchSubscribers(channel, sharded)
-     → exact match: (sharded ? shard_channels_ : channels_).FindIf(channel, ...)
+SendMessages(channel, messages)
+  1. subscribers = FetchSubscribers(channel)
+     → exact match: channels_.FindIf(channel, ...)  (the set's channels_ or shard_channels_ map)
        (shared read lock on shard)
-     → pattern match, skipped for SPUBLISH: patterns_.ForEachShared(...)
+     → pattern match, skipped for SPUBLISH: patterns_->ForEachShared(...)
          for each (pat, subs): if GlobMatcher{pat}.Matches(channel): Fill(subs, pat, &result)
      → sort result by thread_id  (enables efficient per-thread dispatch)
 
@@ -254,12 +256,12 @@ string allocations.
 ### `FetchSubscribers` — Routing and Pattern Matching
 
 ```
-FetchSubscribers(channel, sharded)
-  1. Exact match: (sharded ? shard_channels_ : channels_).FindIf(channel, ...)
+FetchSubscribers(channel)
+  1. Exact match: channels_.FindIf(channel, ...)  (the set's channels_ or shard_channels_ map)
      → acquires read_mu_ shared on the channel's shard
      → if found, Fill() creates Subscriber entries from the SubscribeMap
 
-  2. Pattern match, skipped for SPUBLISH: patterns_.ForEachShared(...)
+  2. Pattern match, skipped for SPUBLISH: patterns_->ForEachShared(...)
      → iterates ALL pattern shards (each read_mu_ shared independently)
      → for each (pat, subs): GlobMatcher{pat, case_sensitive=true}.Matches(channel)
      → matching subscribers are added with their pattern string
@@ -389,7 +391,7 @@ above the configured value.
 
 For `PUBLISH` and the non-cluster `SPUBLISH` path, the delivery sequence is:
 
-1. `ChannelStore::SendMessages` finds exact subscribers (plus pattern subscribers for `PUBLISH`)
+1. `ChannelSet::SendMessages` finds exact subscribers (plus pattern subscribers for `PUBLISH`)
    and sorts them by their owning I/O thread.
 2. Before dispatching, it calls
    `Connection::EnsureMemoryBudget(thread_id)` once per destination thread.
@@ -551,9 +553,9 @@ When enabled:
 3. At the end of `DeleteExpiredStep`, batched events are published:
 
 ```cpp
-channel_store->SendMessages(
+channel_store->Channels().SendMessages(
     absl::StrCat("__keyevent@", cntx.db_index, "__:expired"),
-    events, false);
+    events);
 events.clear();
 ```
 
@@ -589,7 +591,7 @@ Notable flags:
 | ChannelStore & ChannelStoreUpdater | `src/server/channel_store.h`, `src/server/channel_store.cc` |
 | ShardedHashMap (shard-locked backing store) | `src/core/sharded_hash_map.h` |
 | Pub/Sub command handlers | `src/server/main_service.cc` (`Publish`, `Subscribe`, `Unsubscribe`, `PSubscribe`, `PUnsubscribe`, `Pubsub`) |
-| Connection-level subscription state | `src/server/conn_context.h`, `src/server/conn_context.cc` (`ChangeSubscriptions`, `UnsubscribeAll`, `PUnsubscribeAll`) |
+| Connection-level subscription state | `src/server/conn_context.h`, `src/server/conn_context.cc` (`ChangeSubscription`, `ChangeSubscriptions`, `UnsubscribeAll`) |
 | PubMessage, AsyncFiber, backpressure | `src/facade/dragonfly_connection.h`, `src/facade/dragonfly_connection.cc` |
 | ConnectionRef (weak subscriber refs) | `src/facade/connection_ref.h` |
 | Global `channel_store` pointer | `src/server/channel_store.h` (extern), `src/server/main_service.cc` (lifecycle) |

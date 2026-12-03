@@ -189,9 +189,9 @@ struct ConnectionState {
     }
 
     // Replies count shard channels apart from channels and patterns.
-    unsigned SubscriptionCount(bool sharded) const {
-      return sharded ? shard_channels_.size() : channels_.size() + patterns_.size();
-    }
+    unsigned SubscriptionCount(SubscriptionKind kind) const;
+
+    const absl::flat_hash_set<std::string>& Subscriptions(SubscriptionKind kind) const;
 
     const auto& Channels() const {
       return channels_;
@@ -386,13 +386,9 @@ class ConnectionContext : public facade::ConnectionContext {
     return conn_state.db_index;
   }
 
-  void ChangeSubscription(bool to_add, bool to_reply, bool sharded, const facade::ParsedArgs& args,
-                          facade::RedisReplyBuilder* rb);
-
-  void ChangePSubscription(bool to_add, bool to_reply, const facade::ParsedArgs& args,
-                           facade::RedisReplyBuilder* rb);
-  void UnsubscribeAll(bool to_reply, bool sharded, facade::RedisReplyBuilder* rb);
-  void PUnsubscribeAll(bool to_reply, facade::RedisReplyBuilder* rb);
+  void ChangeSubscription(SubscriptionKind kind, bool to_add, bool to_reply,
+                          const facade::ParsedArgs& args, facade::RedisReplyBuilder* rb);
+  void UnsubscribeAll(SubscriptionKind kind, bool to_reply, facade::RedisReplyBuilder* rb);
   void ChangeMonitor(bool start);  // either start or stop monitor on a given connection
 
   size_t UsedMemory() const override;

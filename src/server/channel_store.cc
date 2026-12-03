@@ -93,11 +93,19 @@ ChannelStore::~ChannelStore() {
   shard_channels_.ForEachExclusive(del_cb);
 }
 
-unsigned ChannelStore::SendMessages(string_view channel, facade::ArgRange messages,
-                                    bool sharded) const {
+ChannelStore::ChannelSet ChannelStore::Channels() const {
+  return {channels_, &patterns_};
+}
+
+ChannelStore::ChannelSet ChannelStore::ShardChannels() const {
+  return {shard_channels_, nullptr};
+}
+
+unsigned ChannelStore::ChannelSet::SendMessages(string_view channel,
+                                                facade::ArgRange messages) const {
   // SendMessages may suspend via EnsureMemoryBudget; must never be called in an atomic section.
   DCHECK(!util::fb2::detail::IsFiberAtomicSection());
-  vector<Subscriber> subscribers = FetchSubscribers(channel, sharded);
+  vector<Subscriber> subscribers = FetchSubscribers(channel);
   if (subscribers.empty())
     return 0;
 
@@ -123,6 +131,7 @@ unsigned ChannelStore::SendMessages(string_view channel, facade::ArgRange messag
   }
 
   auto subscribers_ptr = make_shared<decltype(subscribers)>(std::move(subscribers));
+  bool sharded = patterns_ == nullptr;
   auto cb = [subscribers_ptr, send = BuildSender(channel, messages, sharded)](unsigned idx, auto*) {
     auto it = lower_bound(subscribers_ptr->begin(), subscribers_ptr->end(), idx,
                           ChannelStore::Subscriber::ByThreadId);
@@ -142,15 +151,14 @@ unsigned ChannelStore::SendMessages(string_view channel, facade::ArgRange messag
 // Note: This function is not atomic. The underlying channel and pattern stores
 // may be modified concurrently, so the result may not reflect a fully consistent state.
 // This trade-off for avoiding synchronization is acceptable for pub/sub use cases.
-vector<ChannelStore::Subscriber> ChannelStore::FetchSubscribers(string_view channel,
-                                                                bool sharded) const {
+vector<ChannelStore::Subscriber> ChannelStore::ChannelSet::FetchSubscribers(
+    string_view channel) const {
   vector<Subscriber> res;
 
-  const ChannelMap& map = sharded ? shard_channels_ : channels_;
-  map.FindIf(channel, [&](const UpdatablePointer& up) { Fill(*up, string{}, &res); });
+  channels_.FindIf(channel, [&](const UpdatablePointer& up) { Fill(*up, string{}, &res); });
 
-  if (!sharded) {
-    patterns_.ForEachShared([&](const string& pat, const UpdatablePointer& up) {
+  if (patterns_) {
+    patterns_->ForEachShared([&](const string& pat, const UpdatablePointer& up) {
       GlobMatcher matcher{pat, true};
       if (matcher.Matches(channel))
         Fill(*up, pat, &res);
@@ -161,10 +169,9 @@ vector<ChannelStore::Subscriber> ChannelStore::FetchSubscribers(string_view chan
   return res;
 }
 
-size_t ChannelStore::NumSubscribers(string_view channel, bool sharded) const {
+size_t ChannelStore::ChannelSet::NumSubscribers(string_view channel) const {
   size_t res = 0;
-  const ChannelMap& map = sharded ? shard_channels_ : channels_;
-  map.FindIf(channel, [&](const UpdatablePointer& up) { res = up->size(); });
+  channels_.FindIf(channel, [&](const UpdatablePointer& up) { res = up->size(); });
   return res;
 }
 
@@ -179,11 +186,10 @@ void ChannelStore::Fill(const SubscribeMap& src, const string& pattern, vector<S
   }
 }
 
-vector<string> ChannelStore::ListChannels(const string_view pattern, bool sharded) const {
+vector<string> ChannelStore::ChannelSet::ListChannels(const string_view pattern) const {
   vector<string> res;
   GlobMatcher matcher{pattern, true};
-  const ChannelMap& map = sharded ? shard_channels_ : channels_;
-  map.ForEachShared([&](const string& channel, const UpdatablePointer&) {
+  channels_.ForEachShared([&](const string& channel, const UpdatablePointer&) {
     if (pattern.empty() || matcher.Matches(channel))
       res.push_back(channel);
   });
@@ -240,9 +246,15 @@ void ChannelStore::RemoveAllSubscribers(SubscriptionKind kind, string_view chann
 }
 
 ChannelStore::ChannelMap& ChannelStore::Map(SubscriptionKind kind) {
-  if (kind == SubscriptionKind::kPattern)
-    return patterns_;
-  return kind == SubscriptionKind::kShardChannel ? shard_channels_ : channels_;
+  switch (kind) {
+    case SubscriptionKind::kChannel:
+      return channels_;
+    case SubscriptionKind::kPattern:
+      return patterns_;
+    case SubscriptionKind::kShardChannel:
+      return shard_channels_;
+  }
+  ABSL_UNREACHABLE();
 }
 
 void ChannelStore::UnsubscribeConnectionsFromDeletedSlots(const ChannelsSubMap& sub_map,

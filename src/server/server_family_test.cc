@@ -1051,9 +1051,7 @@ TEST_F(ServerFamilyTest, SubscriptionMemoryAccounting) {
     EXPECT_FALSE(info.Remove(string(128, 'z'), kind));
     check_memory();
 
-    const auto& subscriptions = kind == SubscriptionKind::kPattern        ? info.Patterns()
-                                : kind == SubscriptionKind::kShardChannel ? info.ShardChannels()
-                                                                          : info.Channels();
+    const auto& subscriptions = info.Subscriptions(kind);
     const size_t initial_capacity = subscriptions.capacity();
     for (size_t i = 2; i < names.size(); ++i) {
       EXPECT_TRUE(info.Add(names[i], kind));
@@ -1061,8 +1059,8 @@ TEST_F(ServerFamilyTest, SubscriptionMemoryAccounting) {
     }
     EXPECT_GT(subscriptions.capacity(), initial_capacity);
   }
-  EXPECT_EQ(info.SubscriptionCount(false), 2 * names.size());
-  EXPECT_EQ(info.SubscriptionCount(true), names.size());
+  EXPECT_EQ(info.SubscriptionCount(SubscriptionKind::kChannel), 2 * names.size());
+  EXPECT_EQ(info.SubscriptionCount(SubscriptionKind::kShardChannel), names.size());
 
   for (SubscriptionKind kind : kinds) {
     for (const auto& name : names) {

@@ -1447,8 +1447,8 @@ OpResult<int64_t> DbSlice::UpdateExpire(const Context& cntx, Iterator prime_it,
 void DbSlice::SendExpiredKeyEvent(const Context& cntx, std::string_view key) const {
   if (!expired_keys_events_recording_)
     return;
-  channel_store->SendMessages(absl::StrCat("__keyevent@", cntx.db_index, "__:expired"),
-                              absl::Span<const std::string_view>{&key, 1}, false);
+  channel_store->Channels().SendMessages(absl::StrCat("__keyevent@", cntx.db_index, "__:expired"),
+                                         absl::Span<const std::string_view>{&key, 1});
 }
 
 OpResult<DbSlice::ItAndUpdater> DbSlice::AddOrUpdateInternal(const Context& cntx,
@@ -1642,7 +1642,7 @@ auto DbSlice::TryExpire(const Context& cntx, PrimeIterator it) const -> ExpireRe
 }
 
 void DbSlice::SendExpiredKeyEvents(DbIndex db_index, const vector<string>& keys) const {
-  channel_store->SendMessages(absl::StrCat("__keyevent@", db_index, "__:expired"), keys, false);
+  channel_store->Channels().SendMessages(absl::StrCat("__keyevent@", db_index, "__:expired"), keys);
 }
 
 void DbSlice::QueueExpiredKeyEventSlow(DbIndex db_index, string_view key) const {
