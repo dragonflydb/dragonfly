@@ -44,7 +44,6 @@ TEST_F(MCParserTest, Basic) {
   EXPECT_EQ("a", cmd_.key());
   EXPECT_EQ(1, cmd_.flags);
   EXPECT_EQ(20, cmd_.expire_ts);
-  EXPECT_EQ(3, cmd_.value().size());
   EXPECT_EQ(MemcacheParser::SET, cmd_.type);
 
   st = Parse("quit\r\n");
@@ -96,7 +95,6 @@ TEST_F(MCParserTest, NoreplyBasic) {
   EXPECT_EQ("mykey", cmd_.key());
   EXPECT_EQ(1, cmd_.flags);
   EXPECT_EQ(2, cmd_.expire_ts);
-  EXPECT_EQ(3, cmd_.value().size());
   EXPECT_EQ(MemcacheParser::SET, cmd_.type);
   EXPECT_TRUE(cmd_.cmd_flags.no_reply);
 
@@ -106,7 +104,6 @@ TEST_F(MCParserTest, NoreplyBasic) {
   EXPECT_EQ("mykey2", cmd_.key());
   EXPECT_EQ(4, cmd_.flags);
   EXPECT_EQ(5, cmd_.expire_ts);
-  EXPECT_EQ(6, cmd_.value().size());
   EXPECT_EQ(MemcacheParser::SET, cmd_.type);
   EXPECT_FALSE(cmd_.cmd_flags.no_reply);
 }
@@ -331,6 +328,28 @@ TEST_F(MCParserTest, OversizedKeyRejected) {
   std::string max_key(250, 'k');
   EXPECT_EQ(MemcacheParser::OK, Parse(absl::StrCat("get ", max_key, "\r\n")));
   EXPECT_EQ(max_key, cmd_.key());
+}
+
+TEST_F(MCParserTest, PendingValueNoEagerAlloc) {
+  string value(1 << 20, 'x');
+  value.front() = 'F';
+  for (string_view header : {"set k 0 0 1048576\r\n", "ms k 1048576\r\n"}) {
+    MemcacheParser parser;
+    cmn::BackedArguments args;
+    MemcacheParser::Command cmd;
+    cmd.backed_args = &args;
+    uint32_t consumed = 0;
+
+    ASSERT_EQ(MemcacheParser::INPUT_PENDING, parser.Parse(header, &consumed, &cmd));
+    EXPECT_LT(args.HeapMemory(), 64u * 1024) << header;
+
+    for (size_t i = 0; i < value.size(); i += 100'000) {
+      ASSERT_EQ(MemcacheParser::INPUT_PENDING,
+                parser.Parse(string_view{value}.substr(i, 100'000), &consumed, &cmd));
+    }
+    ASSERT_EQ(MemcacheParser::OK, parser.Parse("\r\n", &consumed, &cmd));
+    EXPECT_EQ(value, cmd.value()) << header;
+  }
 }
 
 }  // namespace facade

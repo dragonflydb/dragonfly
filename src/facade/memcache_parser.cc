@@ -72,7 +72,8 @@ MP::CmdType From(string_view token) {
   return MP::INVALID;
 }
 
-MP::Result ParseStore(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len) {
+MP::Result ParseStore(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len,
+                      uint32_t* value_len) {
   DCHECK_EQ(res->size(), 0u);
 
   const size_t num_tokens = tokens.size();
@@ -117,7 +118,8 @@ MP::Result ParseStore(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t m
 
   string_view key = tokens[0];
   res->backed_args->PushArg(key);
-  res->backed_args->PushArg(bytes_len);
+  res->backed_args->PushArg(size_t(0));
+  *value_len = bytes_len;
 
   return MP::OK;
 }
@@ -225,7 +227,8 @@ bool ParseMetaMode(char m, MP::Command* res) {
 }
 
 // See https://raw.githubusercontent.com/memcached/memcached/refs/heads/master/doc/protocol.txt
-MP::Result ParseMeta(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len) {
+MP::Result ParseMeta(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len,
+                     uint32_t* value_len) {
   DCHECK(!tokens.empty());
 
   if (res->type == MP::META_DEBUG) {
@@ -339,7 +342,8 @@ MP::Result ParseMeta(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t ma
   }
   res->backed_args->PushArg(arg0);
   if (MP::IsStoreCmd(res->type)) {
-    res->backed_args->PushArg(bytes_len);
+    res->backed_args->PushArg(size_t(0));
+    *value_len = bytes_len;
   }
   return MP::OK;
 }
@@ -412,10 +416,11 @@ auto MP::ParseInternal(ArgSlice tokens_view, Command* cmd) -> Result {
       return MP::PARSE_ERROR;
     }
 
-    auto res = ParseStore(tokens_view, last_unix_time_, cmd, max_value_len_);
+    uint32_t value_len = 0;
+    auto res = ParseStore(tokens_view, last_unix_time_, cmd, max_value_len_, &value_len);
     if (res != MP::OK)
       return res;
-    val_len_to_read_ = cmd->value().size() + 2;
+    val_len_to_read_ = value_len + 2;
     return MP::OK;
   }
 
@@ -423,12 +428,13 @@ auto MP::ParseInternal(ArgSlice tokens_view, Command* cmd) -> Result {
     if (tokens_view.empty())
       return MP::PARSE_ERROR;
 
-    auto res = ParseMeta(tokens_view, last_unix_time_, cmd, max_value_len_);
+    uint32_t value_len = 0;
+    auto res = ParseMeta(tokens_view, last_unix_time_, cmd, max_value_len_, &value_len);
     if (res != MP::OK)
       return res;
 
     if (IsStoreCmd(cmd->type)) {
-      val_len_to_read_ = cmd->value().size() + 2;
+      val_len_to_read_ = value_len + 2;
       res = MP::OK;
     }
     return res;
@@ -449,14 +455,9 @@ auto MP::ConsumeValue(std::string_view str, uint32_t* consumed, Command* dest) -
   DCHECK_GT(val_len_to_read_, 0u);
 
   if (val_len_to_read_ > 2) {
-    uint32_t need_copy = val_len_to_read_ - 2;
-    uint32_t dest_len = dest->backed_args->elem_len(1);
-    DCHECK_GE(dest_len, need_copy);  // should be ensured during parsing
-
-    char* start = dest->value_ptr() + (dest_len - need_copy);
-    uint32_t to_fill = std::min<uint32_t>(need_copy, str.size());
+    uint32_t to_fill = std::min<uint32_t>(val_len_to_read_ - 2, str.size());
     if (to_fill) {
-      memcpy(start, str.data(), to_fill);
+      dest->backed_args->ExtendLastArg(str.data(), to_fill);
       val_len_to_read_ -= to_fill;
       *consumed += to_fill;
       str.remove_prefix(to_fill);

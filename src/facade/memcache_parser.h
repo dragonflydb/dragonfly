@@ -79,10 +79,6 @@ class MemcacheParser {
       return backed_args->size();
     }
 
-    char* value_ptr() {  // NOLINT
-      return backed_args->data(1);
-    }
-
     union {
       uint64_t cas_unique = 0;  // for CAS COMMAND
       uint64_t delta;           // for DECR/INCR commands.
