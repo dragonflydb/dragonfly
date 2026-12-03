@@ -125,12 +125,19 @@ class BackedArguments {
     dest[arg.size()] = '\0';
   }
 
-  // Extends the last argument with a chunk, keeping the trailing '\0'.
-  void ExtendLastArg(const void* data, size_t len) {
+  // Extends the last argument with a chunk, keeping the trailing '\0'. `pending` bytes follow.
+  void ExtendLastArg(const void* data, size_t len, size_t pending = 0, bool more_args = true) {
     assert(!offsets_.empty() && !storage_.empty());
     size_t old_size = storage_.size();
-    if (old_size + len > storage_.capacity())
-      storage_.reserve(std::max(old_size + len, storage_.capacity() * 2));
+    if (old_size + len > storage_.capacity()) {
+      size_t cap = std::max(old_size + len, storage_.capacity() * 2);
+      size_t total = old_size + len + pending;
+
+      // One doubling from the end: grow there now, while less is copied; exact if no args follow.
+      if (cap < total && cap * 2 >= total)
+        cap = more_args ? cap * 2 : total;
+      storage_.reserve(cap);
+    }
     storage_.resize(old_size + len);
     memcpy(storage_.data() + old_size - 1, data, len);
     storage_[old_size + len - 1] = '\0';

@@ -343,12 +343,17 @@ TEST_F(MCParserTest, PendingValueNoEagerAlloc) {
     ASSERT_EQ(MemcacheParser::INPUT_PENDING, parser.Parse(header, &consumed, &cmd));
     EXPECT_LT(args.HeapMemory(), 64u * 1024) << header;
 
+    const char* half_arrived = nullptr;
     for (size_t i = 0; i < value.size(); i += 100'000) {
       ASSERT_EQ(MemcacheParser::INPUT_PENDING,
                 parser.Parse(string_view{value}.substr(i, 100'000), &consumed, &cmd));
+      if (!half_arrived && 2 * (i + 100'000) >= value.size())
+        half_arrived = args.data(0);
     }
     ASSERT_EQ(MemcacheParser::OK, parser.Parse("\r\n", &consumed, &cmd));
     EXPECT_EQ(value, cmd.value()) << header;
+    EXPECT_TRUE(args.data(0) == half_arrived) << header;
+    EXPECT_EQ(value.size() + 3, args.HeapMemory()) << header;  // "k\0" + value + '\0'
   }
 }
 

@@ -457,7 +457,8 @@ auto MP::ConsumeValue(std::string_view str, uint32_t* consumed, Command* dest) -
   if (val_len_to_read_ > 2) {
     uint32_t to_fill = std::min<uint32_t>(val_len_to_read_ - 2, str.size());
     if (to_fill) {
-      dest->backed_args->ExtendLastArg(str.data(), to_fill);
+      dest->backed_args->ExtendLastArg(str.data(), to_fill, val_len_to_read_ - 2 - to_fill,
+                                       /*more_args=*/false);
       val_len_to_read_ -= to_fill;
       *consumed += to_fill;
       str.remove_prefix(to_fill);
