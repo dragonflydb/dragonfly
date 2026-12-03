@@ -43,11 +43,6 @@ enum Errors {
 };
 
 const char kNxXxErr[] = "XX and NX options at the same time are not compatible";
-constexpr char kFromMemberLonglatErr[] =
-    "FROMMEMBER and FROMLONLAT options at the same time are not compatible";
-constexpr char kByRadiusBoxErr[] = "BYRADIUS and BYBOX options at the same time are not compatible";
-constexpr char kAscDescErr[] = "ASC and DESC options at the same time are not compatible";
-constexpr char kStoreTypeErr[] = "STORE and STOREDIST options at the same time are not compatible";
 const char kStoreCompatRadErr[] =
     "STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORDS options";
 const char kStoreCompatByMemberErr[] =
@@ -249,17 +244,16 @@ void ParseGeoResultCount(CmdArgParser* parser, GeoSearchOpts* geo_ops) {
 }
 
 void ParseGeoResultOptions(CmdArgParser* parser, GeoSearchOpts* geo_ops) {
+  // The last of ASC and DESC, and of STORE and STOREDIST, wins.
   static constexpr auto kGrammar = Compile(Options(
-      OneOf(kAscDescErr,
-            Map(&GeoSearchOpts::sorting, "ASC", Sorting::kAsc, "DESC", Sorting::kDesc)),
+      Map(&GeoSearchOpts::sorting, "ASC", Sorting::kAsc, "DESC", Sorting::kDesc),
       Action("COUNT", ParseGeoResultCount), Exist("WITHCOORD", &GeoSearchOpts::withcoord),
       Exist("WITHDIST", &GeoSearchOpts::withdist), Exist("WITHHASH", &GeoSearchOpts::withhash),
       If(&GeoSearchOpts::allow_store,
-         OneOf(kStoreTypeErr,
-               TagValue("STORE", &GeoSearchOpts::store, GeoStoreType::kStoreHash,
-                        &GeoSearchOpts::store_key),
-               TagValue("STOREDIST", &GeoSearchOpts::store, GeoStoreType::kStoreDist,
-                        &GeoSearchOpts::store_key)))));
+         Options(TagValue("STORE", &GeoSearchOpts::store, GeoStoreType::kStoreHash,
+                          &GeoSearchOpts::store_key),
+                 TagValue("STOREDIST", &GeoSearchOpts::store, GeoStoreType::kStoreDist,
+                          &GeoSearchOpts::store_key)))));
   kGrammar.Apply(parser, geo_ops);
 }
 
@@ -299,25 +293,25 @@ void ParseGeoSearchCount(CmdArgParser* parser, GeoSearchParse* opts) {
   ParseCount(parser, &opts->geo_ops);
 }
 
+// A repeated option takes the last value, but FROMMEMBER and FROMLONLAT, or BYRADIUS and BYBOX,
+// can't be mixed.
 constexpr auto kGeoSearchGrammar = Compile(Options(
-    OneOf(kFromMemberLonglatErr, Action("FROMMEMBER", ParseGeoSearchFromMember),
-          Action<GeoSearchParse>("FROMLONLAT", ParseLongLat)),
-    OneOf(kByRadiusBoxErr, Action("BYRADIUS", ParseGeoSearchByRadius),
-          Action("BYBOX", ParseGeoSearchByBox)),
-    Into(&GeoSearchParse::geo_ops, OneOf(kAscDescErr, Map(&GeoSearchOpts::sorting, "ASC",
-                                                          Sorting::kAsc, "DESC", Sorting::kDesc))),
+    Exclusive("", Action("FROMMEMBER", ParseGeoSearchFromMember),
+              Action<GeoSearchParse>("FROMLONLAT", ParseLongLat)),
+    Exclusive("", Action("BYRADIUS", ParseGeoSearchByRadius), Action("BYBOX", ParseGeoSearchByBox)),
+    Into(&GeoSearchParse::geo_ops,
+         Map(&GeoSearchOpts::sorting, "ASC", Sorting::kAsc, "DESC", Sorting::kDesc)),
     Action("COUNT", ParseGeoSearchCount),
     Into(&GeoSearchParse::geo_ops, Exist("WITHCOORD", &GeoSearchOpts::withcoord)),
     Into(&GeoSearchParse::geo_ops, Exist("WITHDIST", &GeoSearchOpts::withdist)),
     Into(&GeoSearchParse::geo_ops, Exist("WITHHASH", &GeoSearchOpts::withhash))));
 
 constexpr auto kGeoSearchStoreGrammar = Compile(Options(
-    OneOf(kFromMemberLonglatErr, Action("FROMMEMBER", ParseGeoSearchFromMember),
-          Action<GeoSearchParse>("FROMLONLAT", ParseLongLat)),
-    OneOf(kByRadiusBoxErr, Action("BYRADIUS", ParseGeoSearchByRadius),
-          Action("BYBOX", ParseGeoSearchByBox)),
-    Into(&GeoSearchParse::geo_ops, OneOf(kAscDescErr, Map(&GeoSearchOpts::sorting, "ASC",
-                                                          Sorting::kAsc, "DESC", Sorting::kDesc))),
+    Exclusive("", Action("FROMMEMBER", ParseGeoSearchFromMember),
+              Action<GeoSearchParse>("FROMLONLAT", ParseLongLat)),
+    Exclusive("", Action("BYRADIUS", ParseGeoSearchByRadius), Action("BYBOX", ParseGeoSearchByBox)),
+    Into(&GeoSearchParse::geo_ops,
+         Map(&GeoSearchOpts::sorting, "ASC", Sorting::kAsc, "DESC", Sorting::kDesc)),
     Action("COUNT", ParseGeoSearchCount), Exist("STOREDIST", &GeoSearchParse::storedist)));
 
 void CmdGeoAdd(CmdArgParser parser, CommandContext* cmd_cntx) {

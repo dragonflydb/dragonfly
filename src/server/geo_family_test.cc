@@ -191,6 +191,25 @@ TEST_F(GeoFamilyTest, GeoSearch) {
 
   resp = Run({"GEOSEARCH", "Europe", "FROMMEMBER", "Madrid", "BYRADIUS", "700", "KM"});
   EXPECT_THAT(resp, RespArray(ElementsAre("Madrid", "Lisbon")));
+
+  // go-redis v9.22 GeoSearchLocation sends its arguments twice; a repeated option takes the last.
+  resp =
+      Run("GEOSEARCH Europe fromlonlat 13.4050 52.5200 byradius 500 km ASC count 2 any withdist "
+          "fromlonlat 13.4050 52.5200 byradius 500 km ASC count 2 any withdist");
+  EXPECT_THAT(resp, RespElementsAre(RespElementsAre("Berlin", "0.0002"),
+                                    RespElementsAre("Dublin", "487.5619")));
+
+  resp = Run({"GEOSEARCH", "Europe", "FROMMEMBER", "Berlin", "FROMMEMBER", "Madrid", "BYRADIUS",
+              "100", "KM", "BYRADIUS", "700", "KM", "ASC", "DESC"});
+  EXPECT_THAT(resp, RespElementsAre("Lisbon", "Madrid"));
+
+  // FROMMEMBER can't be mixed with FROMLONLAT, nor BYRADIUS with BYBOX.
+  resp = Run({"GEOSEARCH", "Europe", "FROMLONLAT", "13.4050", "52.5200", "FROMMEMBER", "Madrid",
+              "BYRADIUS", "500", "KM"});
+  EXPECT_THAT(resp, ErrArg("syntax error"));
+  resp = Run({"GEOSEARCH", "Europe", "FROMMEMBER", "Madrid", "BYRADIUS", "500", "KM", "BYBOX", "10",
+              "10", "KM"});
+  EXPECT_THAT(resp, ErrArg("syntax error"));
 }
 
 // Regression test: GEOSEARCH FROMLONLAT with NaN latitude passes ValidateLongLat
@@ -262,6 +281,13 @@ TEST_F(GeoFamilyTest, GeoSearchStore) {
   resp = Run({"GEOSEARCHSTORE", "points2", "points", "FROMLONLAT", "13.361389", "38.115556",
               "BYRADIUS", "1", "KM", "COUNT", "0"});
   EXPECT_THAT(resp, ErrArg("ERR COUNT must be > 0"));
+
+  // A repeated option takes the last, as in GEOSEARCH.
+  EXPECT_EQ(1, CheckedInt({"GEOSEARCHSTORE", "points_last", "points", "FROMLONLAT", "15", "37",
+                           "FROMLONLAT", "13.361389", "38.115556", "BYRADIUS", "10", "KM",
+                           "BYRADIUS", "500", "KM", "DESC", "ASC", "COUNT", "1"}));
+  resp = Run({"ZRANGE", "points_last", "0", "-1"});
+  EXPECT_THAT(resp, RespElementsAre("Palermo"));
 }
 
 TEST_F(GeoFamilyTest, GeoSearchStoreScoresMatchGeoRadiusStore) {
@@ -492,6 +518,13 @@ TEST_F(GeoFamilyTest, GeoRadius) {
       "ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORDS options"sv;
   resp = Run("GEORADIUS Sicily 15 37 200 km WITHDIST STORE result");
   EXPECT_THAT(resp, ErrArg(err));
+
+  // The last of STORE and STOREDIST, and of ASC and DESC, wins.
+  EXPECT_EQ(1, CheckedInt({"GEORADIUS", "Sicily", "15", "37", "200", "km", "STORE", "unused",
+                           "STOREDIST", "near", "DESC", "ASC", "COUNT", "1"}));
+  EXPECT_THAT(Run({"EXISTS", "unused"}), IntArg(0));
+  EXPECT_THAT(Run({"ZRANGE", "near", "0", "-1", "WITHSCORES"}),
+              RespElementsAre("Catania", DoubleArg(56.4413)));
 }
 
 TEST_F(GeoFamilyTest, GeoCountWithoutAnyReturnsNearest) {

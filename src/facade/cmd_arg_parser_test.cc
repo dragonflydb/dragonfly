@@ -1104,6 +1104,50 @@ TEST_F(CmdArgParserTest, CapGrammarTagValue) {
 }
 
 namespace {
+struct NestedExclusive {
+  bool a = false;
+  bool b = false;
+  bool c = false;
+};
+}  // namespace
+
+TEST_F(CmdArgParserTest, CapGrammarExclusive) {
+  static constexpr auto kGrammar =
+      Compile(Options(Exclusive("", TagValue("EX", &TvTarget::unit, Unit::kSec, &TvTarget::amount),
+                                TagValue("PX", &TvTarget::unit, Unit::kMs, &TvTarget::amount))));
+  auto run = [&](std::initializer_list<std::string_view> args, TvTarget* o) {
+    auto parser = Make(args);
+    kGrammar.Apply(&parser, o);
+    parser.Finalize();
+    return parser.TakeError();
+  };
+
+  {  // repeating the same option keeps the last value
+    TvTarget o;
+    EXPECT_FALSE(run({"PX", "1", "PX", "2"}, &o));
+    EXPECT_EQ(o.unit, Unit::kMs);
+    EXPECT_EQ(o.amount, 2);
+  }
+  {  // a different option still conflicts
+    TvTarget o;
+    EXPECT_EQ(run({"EX", "1", "PX", "2"}, &o).MakeReply().ToSv(), kSyntaxErr);
+  }
+  {  // a repeated alternative keeps its state, so a nested OneOf still sees the conflict
+    using T = NestedExclusive;
+    static constexpr auto kNested = Compile(Options(
+        Exclusive("", Options(OneOf("A and B conflict", Exist("A", &T::a), Exist("B", &T::b))),
+                  Exist("C", &T::c))));
+    auto parser = Make({"A", "B"});
+    T o;
+    kNested.Apply(&parser, &o);
+    parser.Finalize();
+    auto err = parser.TakeError();
+    ASSERT_TRUE(err);
+    EXPECT_EQ(err.MakeReply().ToSv(), "A and B conflict");
+  }
+}
+
+namespace {
 struct VarText {
   bool no_stem = false;
 };

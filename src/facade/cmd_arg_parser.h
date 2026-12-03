@@ -83,6 +83,8 @@ namespace facade {
 //   Options(rules...)                     repeatedly match rules until none accepts the next token
 //   Options(rules...) as a rule           match any one of the rules (a reusable group of rules)
 //   OneOf(error, alternatives...)         allow one match; report error on a second match
+//   Exclusive(error, alternatives...)     like OneOf, but the matched alternative may repeat (the
+//                                         last one wins)
 //
 // Tagged and token-mapping rules:
 //   Exist(tag, &T::flag)                  set a bool member when tag is present
@@ -1067,10 +1069,14 @@ template <class T, class... M> struct Args {
   std::tuple<M T::*...> fields_;
 };
 
-template <class T, class... Alts> struct OneOf {
+template <class T, bool kRepeatable, class... Alts> struct OneOf {
   using Target = T;
   struct State {
-    bool matched = false;
+    int matched = -1;  // index of the matched alternative
+
+    // Kept across repeated matches, as Options keeps the states of its rules. Takes no space when
+    // the alternatives have no state.
+    [[no_unique_address]] std::tuple<typename Alts::State...> alts;
   };
   consteval OneOf(std::string_view err, Alts... alts) : err_(err), alts_(alts...) {
   }
@@ -1083,11 +1089,11 @@ template <class T, class... Alts> struct OneOf {
     if constexpr (I >= sizeof...(Alts)) {
       return false;
     } else {
-      typename std::tuple_element_t<I, std::tuple<Alts...>>::State alt_st{};
-      if (std::get<I>(alts_).Consume(p, cur, o, alt_st)) {
-        if (st.matched)  // a second match (same or different alt) is a conflict, like Redis
+      if (std::get<I>(alts_).Consume(p, cur, o, std::get<I>(st.alts))) {
+        constexpr int kIndex = I;
+        if (st.matched >= 0 && !(kRepeatable && st.matched == kIndex))
           ReportConflict(p);
-        st.matched = true;
+        st.matched = kIndex;
         return true;
       }
       return TryAt<I + 1>(p, cur, o, st);
@@ -1259,7 +1265,13 @@ template <class... Alts>
 requires cap_detail::CompatibleRules<Alts...>
 consteval auto OneOf(std::string_view err, Alts... alts) {
   using T = cap_detail::FirstTargetT<Alts...>;
-  return cap_detail::OneOf<T, Alts...>{err, alts...};
+  return cap_detail::OneOf<T, false, Alts...>{err, alts...};
+}
+template <class... Alts>
+requires cap_detail::CompatibleRules<Alts...>
+consteval auto Exclusive(std::string_view err, Alts... alts) {
+  using T = cap_detail::FirstTargetT<Alts...>;
+  return cap_detail::OneOf<T, true, Alts...>{err, alts...};
 }
 template <class... Rules>
 requires cap_detail::CompatibleRules<Rules...>
