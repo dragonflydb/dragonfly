@@ -351,7 +351,8 @@ bool SlotMigrationStreamer::ShouldWrite(const journal::JournalChangeItem& item) 
     return false;
   }
 
-  if (!item.slot.has_value()) {
+  // Skip slotless entries and PING, which JSON.MSET journals when it stores nothing.
+  if (!item.slot.has_value() || item.cmd == "PING") {
     return false;
   }
 

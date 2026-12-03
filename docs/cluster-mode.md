@@ -506,9 +506,10 @@ node id, with one independent consumer per source thread-shard:
 - **On FLOW.** Validate the source id, route the socket to the matching shard
   consumer, and reply `+OK`. The consumer takes over the socket and decodes the
   stream into commands that it executes against the target's local data, just like
-  any other command. During SYNC the migrating slots are **not** yet in the target's
-  owned-slot set, so client traffic for those slots is still redirected back to the
-  source.
+  any other command but without ACL checks; a non-write command such as `ACL`,
+  `CONFIG` or `EVAL` fails the migration. During SYNC the migrating slots are **not**
+  yet in the target's owned-slot set, so client traffic for those slots is still
+  redirected back to the source.
 - **Throttling.** When `--slot_migration_throttle_us > 0`, the consumer sleeps that
   many microseconds for every 100 µs of accumulated processing time, capping the CPU
   share that migration takes from foreground traffic.
