@@ -315,7 +315,7 @@ auto RespSrvParser::ConsumeBulk(Buffer str, cmn::BackedArguments* args) -> Resul
   DCHECK(bulk_len_);
   size_t len = std::min<size_t>(str.size(), bulk_len_);
   if (bulk_append_) {
-    args->ExtendLastArg(str.data(), len);
+    args->ExtendLastArg(str.data(), len, bulk_len_ - len, arg_len_ > 1);
   } else {
     DCHECK_GE(args->elem_len(args->size() - 1), bulk_len_);
     char* last_arg = args->data(args->size() - 1);  // Get pointer to last argument.
