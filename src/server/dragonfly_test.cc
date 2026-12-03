@@ -574,6 +574,8 @@ TEST_F(DflyEngineTest, Bug207) {
     ASSERT_EQ(resp, "OK");
   }
 
+  // Eviction runs in the shard heartbeat, which may come only after the loop.
+  WaitUntilCondition([this] { return GetMetrics().db_stats[0].events.evicted_keys > 0; }, 1s);
   auto metrics = GetMetrics();
   size_t evicted = metrics.db_stats[0].events.evicted_keys;
   EXPECT_GT(evicted, 0) << FormatMetrics(metrics);
