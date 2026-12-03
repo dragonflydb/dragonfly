@@ -40,6 +40,9 @@ struct AstDumper {
   string operator()(const AstWildcardNode& n) const {
     return absl::StrCat("W(", n.affix, ")");
   }
+  string operator()(const AstFuzzyNode& n) const {
+    return absl::StrCat("F(", n.affix, ",", n.distance, ")");
+  }
   string operator()(const AstPhraseNode& n) const {
     return absl::StrCat("PH(", n.raw, "~", n.slop, ")");
   }
@@ -96,6 +99,8 @@ struct AstDumper {
         return absl::StrCat("I(", tag.affix, ")");
       case TagType::WILDCARD:
         return absl::StrCat("W(", tag.affix, ")");
+      case TagType::FUZZY:  // text only
+        break;
     }
     ABSL_UNREACHABLE();
   }
@@ -861,6 +866,35 @@ TEST_F(SearchParserTest, WildcardParse) {
   const auto& tn = *tags.As<AstTagsNode>();
   ASSERT_EQ(tn.tags.size(), 1u);
   EXPECT_EQ(tn.tags[0].type, TagType::WILDCARD);
+}
+
+TEST_F(SearchParserTest, FuzzyParse) {
+  // One to three `%` on each side give the number of edits; spaces inside are allowed.
+  for (auto [query, distance] :
+       {pair{"%jane%", 1u}, pair{"%%jane%%", 2u}, pair{"%%%jane%%%", 3u}, pair{"% jane %", 1u}}) {
+    ASSERT_EQ(0, Parse(query)) << query;
+    AstExpr root = query_driver_.Take();
+    ASSERT_TRUE(root->Is<AstFuzzyNode>()) << query;
+    EXPECT_EQ(root->As<AstFuzzyNode>()->affix, "jane");
+    EXPECT_EQ(root->As<AstFuzzyNode>()->distance, distance);
+  }
+
+  // A parameter after a field.
+  QueryParams params;
+  params["name"] = "jane";
+  SetParams(&params);
+  ASSERT_EQ(0, Parse("@email:%%$name%%"));
+  AstExpr field = query_driver_.Take();
+  ASSERT_TRUE(field->Is<AstFieldNode>());
+  const auto* fuzzy = field->As<AstFieldNode>()->node->As<AstFuzzyNode>();
+  ASSERT_TRUE(fuzzy);
+  EXPECT_EQ(fuzzy->affix, "jane");
+  EXPECT_EQ(fuzzy->distance, 2u);
+
+  // Unbalanced, more than three, around two words or in a tag list: syntax errors.
+  for (const char* query :
+       {"%%jane%", "%jane%%", "%%%%jane%%%%", "%jane", "jane%", "%%", "%ja ne%", "@tag:{%jane%}"})
+    EXPECT_NE(0, Parse(query)) << query;
 }
 
 // A parenthesized field condition must accept the same atoms as the bare `@field:...` form.
