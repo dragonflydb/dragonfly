@@ -1381,38 +1381,42 @@ TEST_F(HSetFamilyTest, HIncrByFloatNaNDoesNotCreateKey) {
 // obj_memory_usage.  The next FindMutable then hits
 //   DCHECK_GE(obj_memory_usage, MallocUsed())
 // because obj_memory_usage was never updated by SHRINK.
-TEST_F(HSetFamilyTest, ShrinkMemoryAccountingHash) {
+TEST_P(HSetFamilyMapImplTest, ShrinkMemoryAccountingHash) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
   TEST_current_time_ms = kMemberExpiryBase * 1000;
 
-  // Phase 1: Grow the DenseSet to a large bucket count by adding many fields.
-  // Growth at 87.5% load: 8→16 at 7, 16→32 at 14, 32→64 at 28, 64→128 at 56.
-  for (int i = 0; i < 60; i++) {
-    Run({"HSETEX", "h1", "1000", absl::StrCat("temp", i), absl::StrCat("v", i)});
+  // Phase 1: Grow the table to a large bucket count by adding many fields. OAH's 200% overload
+  // factor needs more inserts to grow beyond the target it will choose for the 10 surviving fields.
+  const int initial_fields = g_use_oah_map ? 200 : 60;
+  const int fields_to_remove = initial_fields - 10;
+  for (int i = 0; i < initial_fields; i++) {
+    Run({"HSETEX", "h1", i < fields_to_remove ? "1" : "1000", absl::StrCat("temp", i),
+         absl::StrCat("v", i)});
   }
-  // bucket_count = 128 (grown at 56th item).
 
-  // Phase 2: Remove most fields to keep a large bucket_count with few live items.
-  for (int i = 0; i < 50; i++) {
-    Run({"HDEL", "h1", absl::StrCat("temp", i)});
+  // Phase 2: Reap most fields through lookups, retaining capacity for explicit SHRINK. HDEL would
+  // auto-shrink an OAHMap.
+  AdvanceTime(2000);
+  for (int i = 0; i < fields_to_remove; i++) {
+    Run({"HEXISTS", "h1", absl::StrCat("temp", i)});
   }
-  // 10 live fields (temp50-temp59), bucket_count = 128.
 
   // Phase 3: Add fields with short TTL that will expire.
   for (int i = 0; i < 10; i++) {
     Run({"HSETEX", "h1", "1", absl::StrCat("exp", i), absl::StrCat("v", i)});
   }
-  // 20 total (10 long + 10 short), bucket_count = 128.
+  // 20 total (10 long + 10 short).
 
   // Phase 4: Expire the short-TTL fields.
   AdvanceTime(2000);
 
-  // UpperBoundSize = 20, optimal = max(8, 32) = 32 < 128 → Shrink.
-  // ShrinkBucket removes 10 expired, consolidates 10 live into 32 buckets.
+  // Compaction must reduce the much larger bucket array.
   int64_t shrink_result = CheckedInt({"SHRINK", "h1"});
   EXPECT_GT(shrink_result, 0) << "SHRINK must actually shrink the hash";
 
   // The write triggers FindMutable → DCHECK.  Must not crash.
-  Run({"HDEL", "h1", "temp50"});
+  Run({"HDEL", "h1", absl::StrCat("temp", fields_to_remove)});
+  Run({"HGETALL", "h1"});  // Expire OAH fields through regular access.
   EXPECT_EQ(9, CheckedInt({"HLEN", "h1"}));
 }
 
