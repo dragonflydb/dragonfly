@@ -263,8 +263,12 @@ inline void FreeObjZset(unsigned encoding, void* ptr) {
 template <typename Map> pair<void*, bool> DefragStrMap2(Map* sm, PageUsage* page_usage) {
   bool realloced = false;
 
+  // Defrag only moves entries: expiring here would delete fields without journaling them.
+  const uint32_t prev_time = sm->time_now();
+  sm->set_time(0);
   for (auto it = sm->begin(); it != sm->end(); ++it)
     realloced |= it.ReallocIfNeeded(page_usage);
+  sm->set_time(prev_time);
 
   return {sm, realloced};
 }
@@ -326,12 +330,7 @@ pair<void*, bool> DefragSet(unsigned encoding, void* ptr, PageUsage* page_usage)
     }
 
     case kEncodingStrMap2:
-      return VisitSet(ptr, [page_usage](auto* ss) -> pair<void*, bool> {
-        bool realloced = false;
-        for (auto it = ss->begin(); it != ss->end(); ++it)
-          realloced |= it.ReallocIfNeeded(page_usage);
-        return {ss, realloced};
-      });
+      return VisitSet(ptr, [page_usage](auto* ss) { return DefragStrMap2(ss, page_usage); });
 
     default:
       ABSL_UNREACHABLE();
