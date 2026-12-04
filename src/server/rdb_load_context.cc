@@ -366,8 +366,8 @@ void RdbLoadContext::PerformPostLoad(Service* service, bool is_error) {
   VLOG(2) << "PostLoad: rebuilding search indices across shards rss="
           << strings::HumanReadableNumBytes(rss_mem_current.load(std::memory_order_relaxed));
   shard_set->AwaitRunningOnShardQueue([](EngineShard* es) {
-    OpArgs op_args{es, nullptr,
-                   DbContext{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()}};
+    // A zero clock keeps expired hash fields: deleting them here would not be journaled.
+    OpArgs op_args{es, nullptr, DbContext{&namespaces->GetDefaultNamespace(), 0, 0}};
     es->search_indices()->RebuildAllIndices(op_args);
   });
 
@@ -388,8 +388,8 @@ void RdbLoadContext::PerformPostLoad(Service* service, bool is_error) {
   // For indices already in kBuilding the state assignment is idempotent and the empty
   // pending set returns early, so this is cheap when nothing was deferred.
   shard_set->AwaitRunningOnShardQueue([](EngineShard* es) {
-    OpArgs op_args{es, nullptr,
-                   DbContext{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()}};
+    // A zero clock keeps expired hash fields: deleting them here would not be journaled.
+    OpArgs op_args{es, nullptr, DbContext{&namespaces->GetDefaultNamespace(), 0, 0}};
     for (const auto& name : es->search_indices()->GetIndexNames()) {
       if (auto* idx = es->search_indices()->GetIndex(name)) {
         idx->DrainPendingVectorUpdates(op_args);

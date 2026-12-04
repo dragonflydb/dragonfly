@@ -139,8 +139,8 @@ void SearchSerializer::SerializeGlobalHnswIndices() const {
   // state, so it cannot interfere with concurrent restoration.
   // Search indices are restricted to db 0 in the default namespace (enforced by FT.CREATE).
   shard_set->AwaitRunningOnShardQueue([](EngineShard* es) {
-    OpArgs op_args{es, nullptr,
-                   DbContext{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()}};
+    // A zero clock keeps expired hash fields: deleting them here would not be journaled.
+    OpArgs op_args{es, nullptr, DbContext{&namespaces->GetDefaultNamespace(), 0, 0}};
     for (const auto& index_name : es->search_indices()->GetIndexNames()) {
       if (auto* shard_index = es->search_indices()->GetIndex(index_name)) {
         shard_index->DrainSerializationUpdates(op_args);
