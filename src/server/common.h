@@ -176,6 +176,18 @@ inline int64_t MemberExpirySeconds(int64_t expiry_ms) {
       std::clamp(rounded_ms, kMemberExpiryBase * 1000, (kMemberExpiryBase + UINT32_MAX) * 1000));
 }
 
+// The Unix deadline in ms of a member TTL set at now_ms, as the journal records it.
+inline uint64_t MemberDeadlineMs(uint32_t ttl_sec, uint64_t now_ms) {
+  return (uint64_t(MemberTimeSeconds(now_ms)) + ttl_sec + kMemberExpiryBase) * 1000;
+}
+
+// The member TTL that reaches a Unix deadline in ms, rounded up; 0 if the deadline has passed.
+inline uint32_t MemberTtlUntil(uint64_t deadline_ms, uint64_t now_ms) {
+  int64_t deadline_sec = int64_t(deadline_ms / 1000 + (deadline_ms % 1000 != 0));
+  int64_t ttl = deadline_sec - int64_t(kMemberExpiryBase) - MemberTimeSeconds(now_ms);
+  return uint32_t(std::clamp<int64_t>(ttl, 0, kMaxExpireDeadlineSec));
+}
+
 // Ensures availability of an interpreter for EVAL-like commands and it's automatic release.
 // If it's part of MULTI, the preborrowed interpreter is returned, otherwise a new is acquired.
 struct BorrowedInterpreter {
