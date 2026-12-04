@@ -36,7 +36,8 @@ class StringSet : public DenseSet {
   }
 
   bool Contains(std::string_view s1) const {
-    return FindInternal(&s1, Hash(&s1, 1), 1) != nullptr;
+    auto* self = const_cast<StringSet*>(this);
+    return self->Find(s1) != self->end();
   }
 
   class iterator : private IteratorBase {

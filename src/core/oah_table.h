@@ -149,6 +149,8 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
             entry.ExpireIfNeeded(now, &owner_->size_, &owner_->obj_alloc_used_);
             continue;
           }
+          if (owner_->IsHidden(entry))
+            continue;
           return;
         }
         pos_ = 0;
@@ -529,7 +531,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     if (!bucket.IsVector()) {
       Entry entry = bucket[0];
       ExpireIfNeeded(entry);
-      return entry.Empty() ? end() : iterator{this, b, 0};
+      return entry.Empty() || IsHidden(entry) ? end() : iterator{this, b, 0};
     }
 
     auto vec = bucket.AsVector();
@@ -545,7 +547,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
         continue;
 
       ExpireIfNeeded(entry);
-      if (entry)
+      if (entry && !IsHidden(entry))
         return iterator{this, b, pos};
     }
     return end();
@@ -666,7 +668,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
       Entry e = At(bucket_id + i)[0];
       if constexpr (Expire) {
         ExpireIfNeeded(e);
-        if (e.Empty())
+        if (e.Empty() || IsHidden(e))
           continue;
       }
       if constexpr (kKeyCb) {
@@ -692,7 +694,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
           Entry el(raw[b + j]);
           if constexpr (Expire) {
             ExpireIfNeeded(el);
-            if (el.Empty())
+            if (el.Empty() || IsHidden(el))
               continue;
           }
           if constexpr (kKeyCb) {
@@ -757,7 +759,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
       if (e.KeyMatches(content, len)) {
         if constexpr (Expire) {
           ExpireIfNeeded(e);
-          if (e.Empty())
+          if (e.Empty() || IsHidden(e))
             return end();
         }
         return iterator{this, bucket_id, 0};
@@ -769,7 +771,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
         if constexpr (Expire) {
           Entry e(*hit);
           ExpireIfNeeded(e);
-          if (e.Empty())
+          if (e.Empty() || IsHidden(e))
             return end();
         }
         return iterator{this, ext_bid, static_cast<uint32_t>(hit - At(ext_bid).AsVector().Raw())};
@@ -847,6 +849,12 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   // Runtime dispatch on expiration_used_: no-TTL sets run no expiry code at all.
   void ExpireIfNeeded(Entry entry) {
     expiration_used_ ? ExpireIfNeeded<true>(entry) : ExpireIfNeeded<false>(entry);
+  }
+
+  // An expired entry that a replica keeps but hides from reads. Add/Erase probe on their own and
+  // never check it, so they can't add a duplicate of a kept entry.
+  bool IsHidden(Entry entry) const {
+    return MemberExpiryHides() && entry.HasExpiry() && entry.GetExpiry() <= time_now_;
   }
 
   // True when `entry`'s TTL has elapsed (HasExpiry() already covers the no-TTL case).

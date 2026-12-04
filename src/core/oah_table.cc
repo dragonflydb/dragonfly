@@ -69,8 +69,17 @@ template <typename Entry> uint32_t OAHTable<Entry>::ClearStep(uint32_t start, ui
 }
 
 template <typename Entry> size_t OAHTable<Entry>::SizeSlow() {
-  if (expiration_used_)
-    CollectExpired();
+  if (!expiration_used_)
+    return size_;
+
+  // A replica keeps expired entries, so count only the visible ones.
+  if (MemberExpiryHides()) {
+    size_t visible = 0;
+    for (auto it = begin(), it_end = end(); it != it_end; ++it)
+      ++visible;
+    return visible;
+  }
+  CollectExpired();
   return size_;
 }
 
