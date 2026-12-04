@@ -36,7 +36,8 @@ class StringSet : public DenseSet {
   }
 
   bool Contains(std::string_view s1) const {
-    return FindInternal(&s1, Hash(&s1, 1), 1) != nullptr;
+    auto* self = const_cast<StringSet*>(this);
+    return self->Find(s1) != self->end();
   }
 
   class iterator : private IteratorBase {
@@ -100,8 +101,6 @@ class StringSet : public DenseSet {
   // See DenseSet::GetRandomIterator
   iterator GetRandomMember();
 
-  std::optional<std::string> Pop();
-
   uint32_t Scan(uint32_t, const std::function<void(sds)>&) const;
 
   iterator Find(std::string_view member) {
@@ -119,6 +118,7 @@ class StringSet : public DenseSet {
   uint32_t ObjExpireTime(const void* obj) const final;
   void ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) final;
   void ObjDelete(void* obj) const final;
+  std::string_view ObjKey(const void* obj) const final;
   void* ObjectClone(const void* obj, bool has_ttl, bool add_ttl) const final;
   sds MakeSetSds(std::string_view src, uint32_t ttl_sec) const;
 

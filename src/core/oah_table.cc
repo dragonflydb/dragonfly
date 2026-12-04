@@ -69,9 +69,13 @@ template <typename Entry> uint32_t OAHTable<Entry>::ClearStep(uint32_t start, ui
 }
 
 template <typename Entry> size_t OAHTable<Entry>::SizeSlow() {
-  if (expiration_used_)
-    CollectExpired();
-  return size_;
+  if (!expiration_used_ || time_now_ == 0)
+    return size_;
+
+  size_t visible = 0;
+  for (auto it = begin(), it_end = end(); it != it_end; ++it)
+    ++visible;
+  return visible;
 }
 
 template <typename Entry> void OAHTable<Entry>::GrowCapacity(size_t bucket_capacity) {
@@ -93,22 +97,6 @@ template <typename Entry> void OAHTable<Entry>::FreeAllSlots() {
   }
 }
 
-template <typename Entry> void OAHTable<Entry>::CollectExpired() {
-  if (time_now_ == 0)
-    return;
-  const uint32_t now = time_now_;
-  for (size_t b = 0, n = entries_.size(); b < n; ++b) {
-    if (!entries_[b])
-      continue;
-    auto bucket = At(b);
-    for (uint32_t i = 0, m = bucket.ElementsNum(); i < m; ++i) {
-      auto entry = bucket[i];
-      if (entry && entry.HasExpiry() && entry.GetExpiry() <= now)
-        entry.ExpireIfNeeded(now, &size_, &obj_alloc_used_);
-    }
-  }
-}
-
 // Keep these explicit instantiations in sync with the OAH table entry types.
 template OAHTable<OAHEntry>::~OAHTable();
 template void OAHTable<OAHEntry>::Shrink(size_t);
@@ -117,7 +105,6 @@ template uint32_t OAHTable<OAHEntry>::ClearStep(uint32_t, uint32_t);
 template size_t OAHTable<OAHEntry>::SizeSlow();
 template void OAHTable<OAHEntry>::GrowCapacity(size_t);
 template void OAHTable<OAHEntry>::FreeAllSlots();
-template void OAHTable<OAHEntry>::CollectExpired();
 
 template OAHTable<OAHPair>::~OAHTable();
 template void OAHTable<OAHPair>::Shrink(size_t);
@@ -126,6 +113,5 @@ template uint32_t OAHTable<OAHPair>::ClearStep(uint32_t, uint32_t);
 template size_t OAHTable<OAHPair>::SizeSlow();
 template void OAHTable<OAHPair>::GrowCapacity(size_t);
 template void OAHTable<OAHPair>::FreeAllSlots();
-template void OAHTable<OAHPair>::CollectExpired();
 
 }  // namespace dfly

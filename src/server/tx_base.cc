@@ -37,6 +37,19 @@ bool KeyIndex::operator!=(const KeyIndex& ki) const {
   return std::tie(start, end, step, bonus) != std::tie(ki.start, ki.end, ki.step, ki.bonus);
 }
 
+uint32_t DbContext::MemberTime() const {
+  return MemberTimeSeconds(time_now_ms);
+}
+
+// TODO: AOF replay should see all members too, like a replica.
+bool DbContext::HideMembers() const {
+  return hide_expired || !EngineShard::tlocal()->IsReplica();
+}
+
+void DbContext::SetMemberClock(const CompactObj& obj) const {
+  obj.SetMemberTime(MemberTime(), HideMembers());
+}
+
 DbSlice& DbContext::GetDbSlice(ShardId shard_id) const {
   return ns->GetDbSlice(shard_id);
 }
@@ -68,6 +81,13 @@ void RecordDelete(DbIndex dbid, string_view key) {
   if (!EngineShard::tlocal()->journal())
     return;
   journal::RecordEntry(0, journal::Op::COMMAND, dbid, KeySlot(key), Payload("DEL", ArgSlice{key}));
+}
+
+void RecordMemberDelete(DbIndex dbid, string_view cmd, ArgSlice key_and_members) {
+  if (!EngineShard::tlocal()->journal())
+    return;
+  journal::RecordEntry(0, journal::Op::COMMAND, dbid, KeySlot(key_and_members.front()),
+                       Payload(cmd, key_and_members));
 }
 
 LockTag::LockTag(std::string_view key) {

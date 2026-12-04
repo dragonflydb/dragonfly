@@ -549,7 +549,8 @@ TEST_F(SetFamilyTest, CheckSetLinkExpiryTransfer) {
   }
   EXPECT_THAT(Run("SCARD key"), IntArg(1));
   AdvanceTime(6000);
-  Run("SMEMBERS key");
+  EXPECT_THAT(Run("SMEMBERS key"), ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run("SCARD key"), IntArg(0));
 }
 
@@ -652,7 +653,8 @@ TEST_F(SetFamilyTest, SDiffAllMembersExpired) {
   auto resp = Run({"sdiff", "src", "other"});
   EXPECT_THAT(resp, ArrLen(0));
 
-  // The key must be deleted after lazy expiry emptied the set.
+  // The heartbeat deletes the emptied set.
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "src"}), IntArg(0));
 
   // SDIFFSTORE should store nothing and return 0.
@@ -660,19 +662,21 @@ TEST_F(SetFamilyTest, SDiffAllMembersExpired) {
   AdvanceTime(2000);
   resp = Run({"sdiffstore", "dest", "src", "other"});
   EXPECT_THAT(resp, IntArg(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "src"}), IntArg(0));
 }
 
-// Verify key deletion after lazy member expiry for SUNION and SINTER.
+// The heartbeat deletes sets emptied by member expiry, after SUNION and SINTER skip them.
 TEST_F(SetFamilyTest, SetOpsDeleteEmptyAfterExpiry) {
   TEST_current_time_ms = kMemberExpiryBase * 1000;
 
   Run({"saddex", "s1", "1", "a", "b"});
   AdvanceTime(2000);
 
-  // SUNION triggers iteration which expires all members — key should be deleted.
+  // SUNION skips the expired members.
   auto resp = Run({"sunion", "s1"});
   EXPECT_THAT(resp, ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "s1"}), IntArg(0));
 
   Run({"saddex", "s2", "1", "a", "b"});
@@ -681,6 +685,7 @@ TEST_F(SetFamilyTest, SetOpsDeleteEmptyAfterExpiry) {
   // SINTER single-key path — same behavior.
   resp = Run({"sinter", "s2"});
   EXPECT_THAT(resp, ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "s2"}), IntArg(0));
 }
 
@@ -699,7 +704,8 @@ TEST_F(SetFamilyTest, SPopWithExpiredMembers) {
   // All members are expired, so nothing is actually popped.
   ASSERT_THAT(resp, ArrLen(0));
 
-  // The key should be deleted after lazy expiry emptied the set.
+  // The heartbeat deletes the emptied set.
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key"}), IntArg(0));
 
   // Single-arg form: SPOP key (no count). Must return NULL, not crash on
@@ -709,6 +715,7 @@ TEST_F(SetFamilyTest, SPopWithExpiredMembers) {
 
   resp = Run({"spop", "key2"});
   EXPECT_THAT(resp, ArgType(RespExpr::NIL));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key2"}), IntArg(0));
 }
 
@@ -750,6 +757,7 @@ TEST_F(SetFamilyTest, SRandMemberWithExpiredMembers) {
   // Without count — should return NIL, not crash.
   auto resp = Run({"srandmember", "key"});
   EXPECT_THAT(resp, ArgType(RespExpr::NIL));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key"}), IntArg(0));
 
   // With positive count — unique picks path.
@@ -758,6 +766,7 @@ TEST_F(SetFamilyTest, SRandMemberWithExpiredMembers) {
 
   resp = Run({"srandmember", "key2", "1"});
   EXPECT_THAT(resp, ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key2"}), IntArg(0));
 
   // With negative count — non-unique picks, picky path (count*5 < UpperBoundSize).
@@ -766,6 +775,7 @@ TEST_F(SetFamilyTest, SRandMemberWithExpiredMembers) {
 
   resp = Run({"srandmember", "key3", "-1"});
   EXPECT_THAT(resp, ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key3"}), IntArg(0));
 
   // Large negative count — exercises the iteration path (picks_count*5 >= UpperBoundSize).
@@ -774,6 +784,7 @@ TEST_F(SetFamilyTest, SRandMemberWithExpiredMembers) {
 
   resp = Run({"srandmember", "key4", "-25"});
   EXPECT_THAT(resp, ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key4"}), IntArg(0));
 }
 
@@ -786,6 +797,7 @@ TEST_F(SetFamilyTest, SIsMemberDeletesEmptySet) {
 
   auto resp = Run({"sismember", "key", "a"});
   EXPECT_THAT(resp, IntArg(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key"}), IntArg(0));
 }
 
@@ -797,6 +809,7 @@ TEST_F(SetFamilyTest, SMIsMemberDeletesEmptySet) {
 
   auto resp = Run({"smismember", "key", "a", "b"});
   ASSERT_THAT(resp, ArrLen(2));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key"}), IntArg(0));
 }
 
@@ -811,6 +824,7 @@ TEST_F(SetFamilyTest, SScanDeletesEmptySet) {
   ASSERT_THAT(resp, ArrLen(2));
   EXPECT_THAT(resp.GetVec()[0], "0");
   EXPECT_THAT(resp.GetVec()[1], ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key"}), IntArg(0));
 }
 
@@ -823,6 +837,7 @@ TEST_F(SetFamilyTest, SInterMultiKeyDeletesEmptySet) {
 
   auto resp = Run({"sinter", "key1", "key2"});
   EXPECT_THAT(resp, ArrLen(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key1"}), IntArg(0));
   // key2 has no TTL, should still exist.
   EXPECT_THAT(Run({"exists", "key2"}), IntArg(1));
@@ -831,13 +846,14 @@ TEST_F(SetFamilyTest, SInterMultiKeyDeletesEmptySet) {
 TEST_F(SetFamilyTest, SMoveDeletesEmptySourceSet) {
   TEST_current_time_ms = kMemberExpiryBase * 1000;
 
-  // Single member so the SMOVE lookup touches its bucket and empties the set.
+  // SMOVE does not move an expired member; the heartbeat deletes the emptied source.
   Run({"saddex", "src", "1", "a"});
-  Run({"set", "dst", "x"});
+  Run({"sadd", "dst", "x"});
   AdvanceTime(2000);
 
   auto resp = Run({"smove", "src", "dst", "a"});
   EXPECT_THAT(resp, IntArg(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "src"}), IntArg(0));
 }
 
@@ -848,10 +864,11 @@ TEST_F(SetFamilyTest, FieldExpireDeletesEmptySet) {
   Run({"saddex", "key", "1", "a"});
   AdvanceTime(2000);
 
-  // FIELDEXPIRE on an already-expired member should clean up the empty set.
+  // FIELDEXPIRE must not revive an expired member.
   auto resp = Run({"fieldexpire", "key", "100", "a"});
   // -2 means the field was not found (expired).
   EXPECT_THAT(resp, RespElementsAre(IntArg(-2)));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key"}), IntArg(0));
 }
 
@@ -862,10 +879,11 @@ TEST_F(SetFamilyTest, FieldTtlDeletesEmptySet) {
   Run({"saddex", "key", "1", "a"});
   AdvanceTime(2000);
 
-  // FIELDTTL on an already-expired member should clean up the empty set.
+  // FIELDTTL reports an expired member as missing: -3, or -2 if the heartbeat already deleted the
+  // emptied set.
   auto resp = Run({"fieldttl", "key", "a"});
-  // -3 means the field was not found (expired); -2 would mean key not found.
-  EXPECT_THAT(resp, IntArg(-3));
+  EXPECT_THAT(resp, AnyOf(IntArg(-3), IntArg(-2)));
+  RunExpirySweep();
   EXPECT_THAT(Run({"exists", "key"}), IntArg(0));
 }
 
@@ -882,11 +900,9 @@ TEST_F(SetFamilyTest, ShrinkMemoryAccountingSet) {
     Run({"SADDEX", "s1", i < members_to_remove ? "1" : "1000", absl::StrCat("temp", i)});
   }
 
-  // Phase 2: Reap most members through lookups, retaining capacity for explicit SHRINK.
+  // Phase 2: Sweep most members, retaining capacity for explicit SHRINK.
   AdvanceTime(2000);
-  for (int i = 0; i < members_to_remove; i++) {
-    Run({"SISMEMBER", "s1", absl::StrCat("temp", i)});
-  }
+  RunExpirySweep();
 
   // Phase 3: Add 10 members with short TTL.
   for (int i = 0; i < 10; i++) {
@@ -903,7 +919,7 @@ TEST_F(SetFamilyTest, ShrinkMemoryAccountingSet) {
 
   // Must not crash in FindMutable → DCHECK.
   Run({"SREM", "s1", absl::StrCat("temp", members_to_remove)});
-  Run({"SMEMBERS", "s1"});  // Expire OAH members through regular access.
+  RunExpirySweep();
   EXPECT_THAT(Run({"SCARD", "s1"}), IntArg(9));
 }
 

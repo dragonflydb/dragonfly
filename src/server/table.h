@@ -136,6 +136,14 @@ struct DbTable : boost::intrusive_ref_counter<DbTable, boost::thread_unsafe_coun
   mutable DbTableStats stats;
   std::unique_ptr<SlotStats[]> slots_stats;
   PrimeTable::Cursor expire_cursor;
+
+  // A hash or set whose expired-member sweep spans heartbeat steps, and where it resumes.
+  struct PendingMemberSweep {
+    std::string key;
+    const void* obj = nullptr;  // restarts the pass if another container replaced it under `key`
+    uint32_t cursor = 0;        // 0 when no sweep is pending
+  };
+  PendingMemberSweep member_sweep;
   PrimeTable::Cursor segment_defrag_cursor;
 
   struct SampleTopKeys {

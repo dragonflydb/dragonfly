@@ -66,7 +66,7 @@ class OAHSet : public OAHTable<OAHEntry> {
     TaggedPtr entry_tagged_ptr = OAHEntry::Create(content, len, EntryTTL(ttl_sec));
     OAHEntry(entry_tagged_ptr).SetShiftedExtHash(shifted_ext_hash);  // reuse the shifted value
     if (ttl_sec != UINT32_MAX)
-      expiration_used_ = true;
+      NoteExpiry(EntryTTL(ttl_sec));
     const size_t entry_alloc_size = zmalloc_used_memory_tl - mem_before;
 
     const uint32_t ext_bid = GetExtensionPoint(bucket_id);
@@ -90,7 +90,7 @@ class OAHSet : public OAHTable<OAHEntry> {
 
     if (matched) {
       OAHEntry dup(*matched);
-      ExpireIfNeeded(dup);  // reap an already-expired duplicate so its cell can be reused
+      ReapIfHidden(dup);  // so its cell can be reused
       if (!dup.Empty()) {
         OAHEntry::Destroy(entry_tagged_ptr);  // live duplicate
         return false;

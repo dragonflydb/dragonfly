@@ -936,10 +936,11 @@ TEST_F(OAHSetTest, Ttl) {
   EXPECT_FALSE(ss_->Contains("foo0"));
   EXPECT_EQ(ss_->BucketCount(), 256u);
 
-  // Cleanup all `foo` entries without changing capacity.
+  // Sweep all `foo` entries without changing capacity.
+  std::vector<std::string> deleted;
   uint32_t cursor = 0;
   do {
-    cursor = ss_->Scan(cursor, [&](std::string_view) {});
+    cursor = ss_->SweepExpired(2, cursor, 1, &deleted);
   } while (cursor != 0);
   EXPECT_EQ(ss_->BucketCount(), 256u);
 

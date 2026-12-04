@@ -84,7 +84,7 @@ int32_t FieldExpireTime(const DbContext& db_cntx, const PrimeValue& pv, string_v
     return lw.Find(field) == lw.end() ? -3 : -1;
   }
 
-  pv.SetMemberTime(MemberTimeSeconds(db_cntx.time_now_ms));
+  db_cntx.SetMemberClock(pv);
   auto get_expiry = [field](auto* owner) -> int32_t {
     auto it = owner->Find(field);
     if (it == owner->end())

@@ -378,34 +378,6 @@ TEST_F(StringSetTest, XtremeScanGrow) {
   EXPECT_EQ(seen.size(), to_see.size());
 }
 
-TEST_F(StringSetTest, Pop) {
-  constexpr size_t num_items = 8;
-  unordered_set<string> to_insert;
-
-  while (to_insert.size() != num_items) {
-    auto str = random_string(generator_, 10);
-    if (to_insert.count(str)) {
-      continue;
-    }
-
-    to_insert.insert(str);
-    EXPECT_TRUE(ss_->Add(str));
-  }
-
-  while (!ss_->Empty()) {
-    size_t size = ss_->UpperBoundSize();
-    auto str = ss_->Pop();
-    DCHECK(ss_->UpperBoundSize() == to_insert.size() - 1);
-    DCHECK(str.has_value());
-    DCHECK(to_insert.count(str.value()));
-    DCHECK_EQ(ss_->UpperBoundSize(), size - 1);
-    to_insert.erase(str.value());
-  }
-
-  DCHECK(ss_->Empty());
-  DCHECK(to_insert.empty());
-}
-
 TEST_F(StringSetTest, Iteration) {
   ss_->Add("foo");
   for (const sds ptr : *ss_) {
