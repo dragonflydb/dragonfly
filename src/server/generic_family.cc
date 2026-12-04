@@ -844,7 +844,7 @@ uint64_t ScanGeneric(uint64_t cursor, const ScanOpts& scan_opts, ScanResult* key
   }
 
   cursor >>= 10;
-  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs()};
+  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs(), false, true};
 
   do {
     auto cb = [&] {
@@ -2943,7 +2943,7 @@ void GenericFamily::RandomKey(CmdArgParser parser, CommandContext* cmd_cntx) {
   absl::BitGen bitgen;
   atomic_size_t candidates_counter{0};
   auto* cntx = cmd_cntx->server_conn_cntx();
-  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs()};
+  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs(), false, true};
   ScanOpts scan_opts;
   scan_opts.limit = 3;  // number of entries per shard
   std::vector<ScanResult> candidates_collection(shard_set->size());

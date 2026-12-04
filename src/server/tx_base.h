@@ -67,6 +67,10 @@ struct DbContext {
   // Optimizes unnecessary serialization reordering
   bool is_omittable_operation = false;
 
+  // Set for client reads: they must not see expired keys that a replica keeps until the master's
+  // DEL arrives. Everything else, including replicated writes and loading, still sees them.
+  bool hide_expired = false;
+
   // Convenience method.
   DbSlice& GetDbSlice(ShardId shard_id) const;
 };
