@@ -173,9 +173,7 @@ class EngineShard {
     journal_ = enable;
   }
 
-  void SetReplica(bool replica) {
-    is_replica_ = replica;
-  }
+  void SetReplica(bool replica);
 
   bool IsReplica() const {
     return is_replica_;

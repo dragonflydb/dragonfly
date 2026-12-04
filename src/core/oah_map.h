@@ -191,7 +191,7 @@ class OAHMap : public OAHTable<OAHPair> {
           if constexpr (kMode == AddMode::kKeepTtl) {
             uint32_t ttl = params.ttl_sec;
             if (dup.HasExpiry())
-              ttl = dup.GetExpiry() - time_now_;
+              ttl = RemainingTtl(dup.GetExpiry(), time_now_);
             new_pair = MakePair(params, ttl, shifted_ext_hash);
             new_pair_alloc_size = OAHPair(new_pair).AllocSize();
           }
