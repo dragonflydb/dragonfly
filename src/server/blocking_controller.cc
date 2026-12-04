@@ -183,6 +183,9 @@ void BlockingController::NotifyPendingAtomic() {
   context.ns = ns_;
   context.time_now_ms = GetCurrentTimeMs();
 
+  // Waiters are blocked client commands, so readiness must agree with their own lookups.
+  context.hide_expired = true;
+
   for (DbIndex index : awakened_indices_) {
     auto dbit = watched_dbs_.find(index);
     if (dbit == watched_dbs_.end())

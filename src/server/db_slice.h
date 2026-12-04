@@ -485,7 +485,7 @@ class DbSlice {
   }
 
   enum class ExpireResult : uint8_t {
-    Valid,         // Not expired, or expired on a replica that does not delete expired keys.
+    Valid,         // Not expired, or expired on a replica and looked up by a replicated write.
     ExpiryPaused,  // Expired, but expiry is paused. The caller decides whether to hide it.
     Deleted,       // Expired, journaled and deleted. 'it' is invalidated.
     Deferred,      // Expired, but its bucket is mid-serialization. Left as is; hide it from reads.

@@ -693,6 +693,11 @@ bool Transaction::RunInShard(EngineShard* shard, bool allow_q_removal) {
   return is_concluding;
 }
 
+DbContext Transaction::GetDbContext() const {
+  // A single-shard EVAL stub has no command until the script's first key command.
+  return DbContext{namespace_, db_index_, time_now_ms_, false, !(cid_ && cid_->IsJournaled())};
+}
+
 void Transaction::RunCallback(EngineShard* shard) {
   DCHECK_EQ(shard, EngineShard::tlocal());
   DCHECK(shard->running_tx() == nullptr);

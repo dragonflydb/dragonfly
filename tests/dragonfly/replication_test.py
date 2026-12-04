@@ -22,7 +22,7 @@ from .replication_utils import (
     start_replication,
     ReplicationSetup,
 )
-from .seeder import DebugPopulateSeeder
+from .seeder import DebugPopulateSeeder, SeederBase
 from .seeder import Seeder as SeederV2
 from .utility import (
     assert_eventually,
@@ -1025,14 +1025,26 @@ async def test_expiry(replication, n_keys=1000):
     assert all(v is None for v in res)
 
 
-@dfly_args({"proactor_threads": 4, "replica_delete_expired": "true"})
-@pytest.mark.replication(master_args={"hz": 0}, replica_args={"hz": 0})
-async def test_expiry_on_replica(replication):
+@dfly_args({"proactor_threads": 4})
+@pytest.mark.parametrize(
+    "delete_expired",
+    [
+        pytest.param(
+            True,
+            marks=pytest.mark.replication(
+                master_args={"hz": 0}, replica_args={"hz": 0, "replica_delete_expired": "true"}
+            ),
+        ),
+        pytest.param(
+            False, marks=pytest.mark.replication(master_args={"hz": 0}, replica_args={"hz": 0})
+        ),
+    ],
+)
+async def test_expiry_on_replica(replication, delete_expired):
     """
-    Test that expired keys on a replica are proactively deleted (not just hidden) on the read
-    path when replica_delete_expired=true. Without the fix, replicas kept stale data in memory
-    and ExpireIfNeeded returned valid iterators, causing GET to return stale values and TTL to
-    return huge unsigned values (~UINT64_MAX).
+    Test that a replica hides expired keys from reads: with replica_delete_expired=true it deletes
+    them on the read path, otherwise it keeps them until the master's DEL arrives. Before #6985,
+    GET returned stale values and TTL returned huge unsigned values (~UINT64_MAX).
     """
     _, _, c_master, [c_replica] = replication
 
@@ -1069,6 +1081,14 @@ async def test_expiry_on_replica(replication):
         assert val == f"pvalue-{i}", f"persist-{i} should still have its value"
         ttl = await c_replica.execute_command("TTL", f"persist-{i}")
         assert ttl == -1
+
+    # A replica that keeps expired keys deletes them only when the master's DEL arrives.
+    if not delete_expired:
+        assert await c_replica.dbsize() == 2 * n_keys
+        for i in range(n_keys):
+            await c_master.get(f"exptest-{i}")
+        await check_all_replicas_finished([c_replica], c_master)
+    assert await c_replica.dbsize() == n_keys
 
     # Verify replication still works after reading expired keys
     await c_master.execute_command("SET", "after-expiry", "works")
@@ -1699,3 +1719,112 @@ async def test_blocked_client_unblocked_on_role_change(df_factory: DflyInstanceF
     await c_replica.connection_pool.disconnect()
     for c in c_blocked:
         await c.connection_pool.disconnect()
+
+
+@pytest.mark.xfail(
+    strict=True, reason="replicas still expire hash fields and set members by their own clock"
+)
+async def test_replica_expires_hash_field_on_own_clock(df_factory: DflyInstanceFactory):
+    """
+    Reproduces a divergence: a lagging replica expires a hash field by its own clock, then applies
+    an HINCRBY the master ran while the field was still live, and recreates it with no TTL.
+    """
+    master = df_factory.create(proactor_threads=2)
+    replica = df_factory.create(proactor_threads=2)
+    df_factory.start_all([master, replica])
+    c_master, c_replica = master.client(), replica.client()
+    await c_replica.execute_command(f"REPLICAOF localhost {master.port}")
+    await wait_available_async(c_replica)
+
+    keys = [f"h:{i}" for i in range(3000)]
+
+    async def write(part, stop_at):
+        pipe = c_master.pipeline(transaction=False)
+        for k in part:
+            pipe.execute_command(f"HSETEX {k} 1 f 5")
+        await pipe.execute()
+
+        # HINCRBYs stream in across the 1s deadline, keeping the replica behind.
+        while time.monotonic() < stop_at:
+            pipe = c_master.pipeline(transaction=False)
+            for k in part:
+                pipe.hincrby(k, "f", 1)
+            await pipe.execute()
+
+    async def read(stop_at):
+        i = 0
+        while time.monotonic() < stop_at:
+            pipe = c_replica.pipeline(transaction=False)
+            for k in keys[i % 7 :: 7]:
+                pipe.hget(k, "f")
+            await pipe.execute()
+            i += 1
+
+    stop_at = time.monotonic() + 2.0
+    half = len(keys) // 2
+    await asyncio.gather(
+        write(keys[:half], stop_at), write(keys[half:], stop_at), read(stop_at), read(stop_at)
+    )
+    await check_all_replicas_finished([c_replica], c_master)
+
+    # Every deadline has passed. Capture the replica first: reads on the master can expire fields.
+    await asyncio.sleep(1.5)
+    replica_capture = await SeederBase.capture(c_replica, types=["HASH"])
+    master_capture = await SeederBase.capture(c_master, types=["HASH"])
+    assert master_capture == replica_capture
+
+
+async def test_replica_expires_key_on_own_clock(df_factory: DflyInstanceFactory):
+    """
+    Reproduces data loss: a lagging replica deletes a key at its old deadline, then applies the
+    master's TTL extension to a missing key, so the key survives only on the master.
+    """
+    master = df_factory.create(proactor_threads=2)
+    replica = df_factory.create(proactor_threads=2)
+    df_factory.start_all([master, replica])
+    c_master, c_replica = master.client(), replica.client()
+    await c_replica.execute_command(f"REPLICAOF localhost {master.port}")
+    await wait_available_async(c_replica)
+
+    keys = [f"k:{i}" for i in range(3000)]
+    start = time.monotonic()
+    pipe = c_master.pipeline(transaction=False)
+    for k in keys:
+        pipe.execute_command(f"SET {k} v PX 1000")
+    await pipe.execute()
+    stop_at = start + 2.0
+
+    # Large writes keep the replica behind the master.
+    async def fill(prefix):
+        value = "x" * 1000
+        i = 0
+        while time.monotonic() < stop_at:
+            pipe = c_master.pipeline(transaction=False)
+            for _ in range(500):
+                pipe.set(f"{prefix}:{i % 5000}", value)
+                i += 1
+            await pipe.execute()
+
+    # Extends every key shortly before its 1s deadline.
+    async def extend():
+        await asyncio.sleep(start + 0.85 - time.monotonic())
+        pipe = c_master.pipeline(transaction=False)
+        for k in keys:
+            pipe.execute_command(f"PEXPIRE {k} 60000")
+        await pipe.execute()
+
+    async def read():
+        while time.monotonic() < stop_at:
+            pipe = c_replica.pipeline(transaction=False)
+            for k in keys[::7]:
+                pipe.get(k)
+            await pipe.execute()
+
+    await asyncio.gather(fill("fa"), fill("fb"), extend(), read(), read())
+    await check_all_replicas_finished([c_replica], c_master)
+
+    # The master may extend a few keys too late under the load; those expire on both sides.
+    assert await c_master.execute_command(f"EXISTS {' '.join(keys)}") > len(keys) // 2
+    replica_capture = await SeederBase.capture(c_replica, types=["STRING"])
+    master_capture = await SeederBase.capture(c_master, types=["STRING"])
+    assert master_capture == replica_capture
