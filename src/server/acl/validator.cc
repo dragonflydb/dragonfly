@@ -172,12 +172,19 @@ bool CanReadAllKeys(const AclKeys& keys) {
   });
 }
 
-// Whether SORT has a BY pattern with '*' or a GET; a key or pattern spelled "GET" also counts.
+// Whether SORT has a GET or a BY pattern with '*'. Skips operands, which may be spelled "GET".
 bool SortHasPatterns(const ParsedArgs& tail_args) {
-  for (size_t i = 1; i < tail_args.size(); ++i) {
-    if (absl::EqualsIgnoreCase(tail_args[i], "GET") ||
-        (absl::EqualsIgnoreCase(tail_args[i - 1], "BY") && absl::StrContains(tail_args[i], '*')))
+  for (size_t i = 1; i + 1 < tail_args.size();) {
+    string_view opt = tail_args[i];
+    if (absl::EqualsIgnoreCase(opt, "GET") ||
+        (absl::EqualsIgnoreCase(opt, "BY") && absl::StrContains(tail_args[i + 1], '*')))
       return true;
+    if (absl::EqualsIgnoreCase(opt, "LIMIT"))
+      i += 3;
+    else if (absl::EqualsIgnoreCase(opt, "BY") || absl::EqualsIgnoreCase(opt, "STORE"))
+      i += 2;
+    else
+      i += 1;
   }
   return false;
 }

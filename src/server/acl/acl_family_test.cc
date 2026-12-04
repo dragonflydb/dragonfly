@@ -940,6 +940,8 @@ TEST_F(AclFamilyTest, CommandsReturningDataRequireReadPermission) {
       {"~k %W~*", "SORT_RO k GET *", false},
       {"~k %R~*", "SORT_RO k GET *", true},
       {"~*", "SORT k BY w* GET *", true},
+      {"~k ~GET", "SORT k STORE GET ALPHA", true},
+      {"~k", "SORT_RO k BY GET ALPHA", true},
   };
 
   for (const auto& [keys, command, allowed] : cases) {
