@@ -815,7 +815,8 @@ void EngineShard::Heartbeat() {
 
 void EngineShard::RetireExpiredAndEvict() {
   // TODO: iterate over all namespaces
-  DbSlice& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(shard_id());
+  Namespace& ns = namespaces->GetDefaultNamespace();
+  DbSlice& db_slice = ns.GetDbSlice(shard_id());
   constexpr double kTtlDeleteLimit = 200;
 
   uint32_t traversed = GetMovingSum6(TTL_TRAVERSE);
@@ -831,6 +832,7 @@ void EngineShard::RetireExpiredAndEvict() {
   }
 
   DbContext db_cntx;
+  db_cntx.ns = &ns;  // the member sweep updates search indices through it
   db_cntx.time_now_ms = GetCurrentTimeMs();
 
   size_t deleted_bytes = 0;
@@ -848,31 +850,30 @@ void EngineShard::RetireExpiredAndEvict() {
       db_cntx.db_index = i;
       auto* pt = db_slice.GetTables(i);
       uint64_t expire_count = db_slice.GetDBTable(i)->stats.expire_count;
-      if (expire_count > 0) {
-        // Scale traversal count to compensate for TTL key dilution in the prime table.
-        // Since we now scan the prime table (not a dedicated expire table), most entries
-        // may not have TTLs. We need more bucket traversals to check the same number of
-        // TTL keys, but cap to avoid excessive work when TTL keys are extremely sparse.
-        unsigned db_ttl_delete_target = ttl_delete_target;
 
-        if (pt->size() >= expire_count * 2) {
-          unsigned ratio = std::min<uint64_t>(pt->size() / expire_count, 7);
-          db_ttl_delete_target = ttl_delete_target * ratio;
-        }
-        DbSlice::DeleteExpiredStats stats =
-            db_slice.DeleteExpiredStep(db_cntx, db_ttl_delete_target);
+      // Scale traversal count to compensate for TTL key dilution in the prime table.
+      // Since we now scan the prime table (not a dedicated expire table), most entries
+      // may not have TTLs. We need more bucket traversals to check the same number of
+      // TTL keys, but cap to avoid excessive work when TTL keys are extremely sparse.
+      // Runs without key TTLs too, to sweep expired hash fields and set members.
+      unsigned db_ttl_delete_target = ttl_delete_target;
 
-        deleted_bytes += stats.deleted_bytes;
-        eviction_goal -= std::min(eviction_goal, size_t(stats.deleted_bytes));
-        counter_[TTL_TRAVERSE].IncBy(stats.traversed);
-        counter_[TTL_DELETE].IncBy(stats.deleted);
-        stats_.total_heartbeat_expired_keys += stats.deleted;
-        stats_.total_heartbeat_expired_bytes += stats.deleted_bytes;
-        ++stats_.total_heartbeat_expired_calls;
-        VLOG(2) << "Heartbeat expired " << stats.deleted << " keys with total bytes "
-                << stats.deleted_bytes << " with total expire flow calls "
-                << stats_.total_heartbeat_expired_calls;
+      if (pt->size() >= expire_count * 2) {
+        unsigned ratio = expire_count ? std::min<uint64_t>(pt->size() / expire_count, 7) : 7;
+        db_ttl_delete_target = ttl_delete_target * ratio;
       }
+      DbSlice::DeleteExpiredStats stats = db_slice.DeleteExpiredStep(db_cntx, db_ttl_delete_target);
+
+      deleted_bytes += stats.deleted_bytes;
+      eviction_goal -= std::min(eviction_goal, size_t(stats.deleted_bytes));
+      counter_[TTL_TRAVERSE].IncBy(stats.traversed);
+      counter_[TTL_DELETE].IncBy(stats.deleted);
+      stats_.total_heartbeat_expired_keys += stats.deleted;
+      stats_.total_heartbeat_expired_bytes += stats.deleted_bytes;
+      ++stats_.total_heartbeat_expired_calls;
+      VLOG(2) << "Heartbeat expired " << stats.deleted << " keys with total bytes "
+              << stats.deleted_bytes << " with total expire flow calls "
+              << stats_.total_heartbeat_expired_calls;
 
       if (eviction_goal) {
         uint32_t starting_segment_id = rand() % pt->GetSegmentCount();

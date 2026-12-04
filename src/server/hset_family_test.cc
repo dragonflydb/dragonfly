@@ -812,11 +812,11 @@ TEST_F(HSetFamilyTest, HSetExRedisFormat) {
   EXPECT_THAT(Run({"HSETEX", "k", "EX", "10", "100", "f", "v"}), ErrArg("syntax error"));
   EXPECT_THAT(Run({"HSETEX", "k", "PX", "10", "100", "f", "v"}), ErrArg("syntax error"));
 
-  // A field expiring during the FNX/FXX check must not leave an empty hash behind.
+  // An expired field fails FXX; the heartbeat then deletes the emptied hash.
   EXPECT_THAT(Run({"HSETEX", "exp", "1", "only", "v"}), IntArg(1));  // dfly: field with 1s TTL
   AdvanceTime(2000);                                                 // the field expires
-  // FXX needs `only` to exist; it's expired, so the condition fails and the now-empty hash is gone.
   EXPECT_THAT(Run({"HSETEX", "exp", "FXX", "FIELDS", "1", "only", "v2"}), IntArg(0));
+  RunExpirySweep();
   EXPECT_THAT(Run({"EXISTS", "exp"}), IntArg(0));
 }
 
@@ -1266,6 +1266,7 @@ TEST_F(HSetFamilyTest, EmptyHashBug) {
   AdvanceTime(4000);
 
   EXPECT_THAT(Run({"HGETALL", "foo"}), RespArray(ElementsAre()));
+  RunExpirySweep();
   EXPECT_THAT(Run({"EXISTS", "foo"}), IntArg(0));
 }
 
@@ -1289,9 +1290,8 @@ TEST_F(HSetFamilyTest, KeyRemovedWhenEmpty) {
     EXPECT_THAT(Run({"HSET", "a", "afield", "avalue"}), IntArg(1));
     EXPECT_THAT(Run({"HEXPIRE", "a", "1", "FIELDS", "1", "afield"}), RespElementsAre(IntArg(1)));
     AdvanceTime(1000);
-
-    EXPECT_THAT(Run({"EXISTS", "a"}), IntArg(1));
     f();
+    RunExpirySweep();
     EXPECT_THAT(Run({"EXISTS", "a"}), IntArg(0)) << "failed when testing " << tag;
   };
 
@@ -1335,19 +1335,15 @@ TEST_F(HSetFamilyTest, HRandFieldRespFormat) {
   }
 }
 
-// Regression: OpHTtl calls FieldExpireTime (which triggers lazy field expiry via
-// StringMap::Find) but did not call DeleteIfEmpty afterward.  When all fields
-// have expired, the hash stays in the DB with Size()==0.
+// HTTL on an expired field reports it missing; the heartbeat deletes the emptied hash.
 TEST_F(HSetFamilyTest, HTtlDeletesEmptyHash) {
   Run({"HSETEX", "key", "1", "f1", "v1"});
   EXPECT_EQ(1, CheckedInt({"EXISTS", "key"}));
 
   AdvanceTime(2000);
 
-  // HTTL triggers lazy expiry of f1; without the fix the hash remains as a zombie key.
-  Run({"HTTL", "key", "FIELDS", "1", "f1"});
-
-  // The key must have been removed.
+  EXPECT_THAT(Run({"HTTL", "key", "FIELDS", "1", "f1"}), RespElementsAre(IntArg(-2)));
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "key"}));
 }
 
@@ -1394,12 +1390,10 @@ TEST_P(HSetFamilyMapImplTest, ShrinkMemoryAccountingHash) {
          absl::StrCat("v", i)});
   }
 
-  // Phase 2: Reap most fields through lookups, retaining capacity for explicit SHRINK. HDEL would
-  // auto-shrink an OAHMap.
+  // Phase 2: Sweep most fields, retaining capacity for explicit SHRINK. HDEL would auto-shrink an
+  // OAHMap.
   AdvanceTime(2000);
-  for (int i = 0; i < fields_to_remove; i++) {
-    Run({"HEXISTS", "h1", absl::StrCat("temp", i)});
-  }
+  RunExpirySweep();
 
   // Phase 3: Add fields with short TTL that will expire.
   for (int i = 0; i < 10; i++) {
@@ -1416,7 +1410,7 @@ TEST_P(HSetFamilyMapImplTest, ShrinkMemoryAccountingHash) {
 
   // The write triggers FindMutable → DCHECK.  Must not crash.
   Run({"HDEL", "h1", absl::StrCat("temp", fields_to_remove)});
-  Run({"HGETALL", "h1"});  // Expire OAH fields through regular access.
+  RunExpirySweep();
   EXPECT_EQ(9, CheckedInt({"HLEN", "h1"}));
 }
 
@@ -1495,11 +1489,13 @@ TEST_P(HSetFamilyMapImplTest, DenseMapFieldExpiry) {
 
   AdvanceTime(101'000);
   EXPECT_THAT(Run({"HGETALL", "h"}), RespElementsAre("keep", "v"));
+  RunExpirySweep();
   EXPECT_EQ(1, CheckedInt({"HLEN", "h"}));
 
   EXPECT_THAT(Run({"HEXPIRE", "h", "1", "FIELDS", "1", "keep"}), RespElementsAre(IntArg(1)));
   AdvanceTime(2000);
   EXPECT_THAT(Run({"HRANDFIELD", "h"}), ArgType(RespExpr::NIL));
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "h"}));
 }
 

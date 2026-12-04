@@ -613,12 +613,14 @@ void RdbLoaderBase::OpaqueObjLoader::CreateSet(const LoadTrace* ltrace) {
           }
 
           if (ttl_time != -1) {
-            if (ttl_time <= set->time_now()) {
+            if (ttl_time > set->time_now()) {
+              ttl_sec = ttl_time - set->time_now();
+            } else if (config_.keep_expired) {
+              ttl_sec = 0;
+            } else {
               values_expired = true;
               continue;
             }
-
-            ttl_sec = ttl_time - set->time_now();
           }
         }
         if (!set->Add(element, ttl_sec)) {
@@ -744,12 +746,14 @@ void RdbLoaderBase::OpaqueObjLoader::CreateHMap(const LoadTrace* ltrace) {
           }
 
           if (ttl_time != -1) {
-            if (ttl_time <= string_map->time_now()) {
+            if (ttl_time > string_map->time_now()) {
+              ttl_sec = ttl_time - string_map->time_now();
+            } else if (config_.keep_expired) {
+              ttl_sec = 0;
+            } else {
               values_expired = true;
               continue;
             }
-
-            ttl_sec = ttl_time - string_map->time_now();
           }
         }
 
@@ -3758,6 +3762,7 @@ auto RdbLoader::ReadAndDispatchObject(int object_type, std::string& key,
       // finalize is the post-read state and tells the caller whether this call finished reading
       // the object or has remaining data to read.
       .finalize = finalized,
+      .keep_expired = keep_expired_members_,
   };
   pending_read_.reserve = 0;
 

@@ -134,7 +134,7 @@ class OAHMap : public OAHTable<OAHPair> {
 
   TaggedPtr MakePair(const AddParams& params, uint32_t ttl_sec, uint64_t shifted_ext_hash) {
     if (ttl_sec != UINT32_MAX)
-      expiration_used_ = true;
+      NoteExpiry(EntryTTL(ttl_sec));
     TaggedPtr ptr =
         OAHPair::Create(params.key.content(), params.key.len(), params.value, EntryTTL(ttl_sec));
     OAHPair pair(ptr);
@@ -183,15 +183,15 @@ class OAHMap : public OAHTable<OAHPair> {
 
     if (matched) {
       OAHPair dup(*matched);
-      ExpireIfNeeded(dup);
+      ReapIfHidden(dup);
       if (!dup.Empty()) {
         if constexpr (kMode == AddMode::kSkip) {
           return false;
         } else {
           if constexpr (kMode == AddMode::kKeepTtl) {
             uint32_t ttl = params.ttl_sec;
-            if (dup.HasExpiry())
-              ttl = dup.GetExpiry() - time_now_;
+            if (dup.HasExpiry())  // keep an expired entry expired, see StringMap::ComputeTtl
+              ttl = dup.GetExpiry() > time_now_ ? dup.GetExpiry() - time_now_ : 0;
             new_pair = MakePair(params, ttl, shifted_ext_hash);
             new_pair_alloc_size = OAHPair(new_pair).AllocSize();
           }

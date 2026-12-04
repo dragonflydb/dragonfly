@@ -35,6 +35,10 @@ class SetFamily {
 
   static std::vector<long> SetFieldsExpireTime(const OpArgs& op_args, uint32_t ttl_sec,
                                                facade::CmdArgList values, PrimeValue* pv);
+
+  // Deletes and journals `members` of the set at `key` that expired, which replicas still have.
+  static void DeleteExpiredMembers(const OpArgs& op_args, std::string_view key,
+                                   facade::CmdArgList members);
 };
 
 }  // namespace dfly

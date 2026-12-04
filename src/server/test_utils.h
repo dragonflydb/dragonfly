@@ -190,6 +190,9 @@ class BaseFamilyTest : public ::testing::Test {
 
   std::string FormatMetrics(const Metrics& metrics) const;
 
+  // Runs the heartbeat's expiry step on every DB until it swept all expired fields and members.
+  void RunExpirySweep();
+
   void AdvanceTime(int64_t ms) {
     TEST_current_time_ms += ms;
   }

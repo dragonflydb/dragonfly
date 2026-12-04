@@ -1728,7 +1728,6 @@ async def test_blocked_client_unblocked_on_role_change(df_factory: DflyInstanceF
         await c.connection_pool.disconnect()
 
 
-@pytest.mark.skip(reason="replicas still expire hash fields and set members by their own clock")
 async def test_replica_expires_hash_field_on_own_clock(df_factory: DflyInstanceFactory):
     """
     Reproduces a divergence: a lagging replica expires a hash field by its own clock, then applies

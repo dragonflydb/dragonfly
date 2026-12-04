@@ -4782,8 +4782,8 @@ TEST_F(SearchFamilyTest, AbsentTermKeepsScoreOrder) {
   }
 }
 
-// A hash field with a TTL expires lazily without re-indexing the document. Removing the document
-// must still drop what the field was indexed with, so a reused DocId inherits nothing.
+// A hash field with a TTL expires without re-indexing the document. Removing the document must
+// still drop what the field was indexed with, so a reused DocId inherits nothing.
 TEST_F(SearchFamilyTest, FieldExpiryStalePostingIsSkipped) {
   EXPECT_EQ(Run({"FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "title", "TEXT",
                  "NOSTEM"}),
@@ -4792,6 +4792,7 @@ TEST_F(SearchFamilyTest, FieldExpiryStalePostingIsSkipped) {
   EXPECT_THAT(Run({"FIELDEXPIRE", "d:1", "1", "title"}), RespElementsAre(IntArg(1)));
   AdvanceTime(2000);
   EXPECT_THAT(Run({"HGET", "d:1", "title"}), ArgType(RespExpr::NIL));
+  RunExpirySweep();
   EXPECT_THAT(Run({"EXISTS", "d:1"}), IntArg(0));
 
   EXPECT_THAT(Run({"FT.SEARCH", "idx", "hello", "NOCONTENT"}), kNoResults);
@@ -4829,7 +4830,9 @@ TEST_F(SearchFamilyTest, FieldExpiryLastFieldDeleteRemovesKey) {
   EXPECT_THAT(Run({"HSET", "d:1", "keep", "x"}), IntArg(1));
   AdvanceTime(2000);
 
+  // The expired title keeps the key until the heartbeat sweeps it.
   EXPECT_THAT(Run({"HDEL", "d:1", "keep"}), IntArg(1));
+  RunExpirySweep();
   EXPECT_THAT(Run({"EXISTS", "d:1"}), IntArg(0));
   EXPECT_THAT(Run({"FT.SEARCH", "idx", "*", "LIMIT", "0", "0"}), kNoResults);
 }
@@ -8452,7 +8455,7 @@ TEST_F(SearchFamilyTest, SortBySortableFieldMissingLast) {
               IsArray(IntArg(4), "j:2", "j:1"));
 }
 
-// Postings may still hold DocIds freed by lazy field expiry; SORTBY must rank them without touching
+// Postings may still hold DocIds freed by the member sweep; SORTBY must rank them without touching
 // their keys and the reply must skip them.
 TEST_F(SearchFamilyTest, SortByOverStalePostingsAfterFieldExpiry) {
   Run({"FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "d:", "SCHEMA", "title", "TEXT", "NOSTEM",
@@ -8464,6 +8467,7 @@ TEST_F(SearchFamilyTest, SortByOverStalePostingsAfterFieldExpiry) {
   AdvanceTime(2000);
   EXPECT_THAT(Run({"HGET", "d:1", "title"}), ArgType(RespExpr::NIL));
   EXPECT_THAT(Run({"HGET", "d:2", "title"}), ArgType(RespExpr::NIL));
+  RunExpirySweep();
   EXPECT_THAT(Run({"FT.SEARCH", "idx", "hello", "SORTBY", "n", "NOCONTENT"}), kNoResults);
 }
 
@@ -10812,9 +10816,7 @@ TEST_F(DocKeyIndexTest, RestoreRoundTripsEmptyKey) {
   EXPECT_EQ(restored.Add("doc3"), id0);  // freed slot is reused
 }
 
-// FT.SEARCH loads documents via GetAccessor → GetStringMap (set_time) → Serialize
-// which iterates the StringMap triggering lazy field expiry.  If all fields expired,
-// the hash must be cleaned up — not left as a zombie that crashes SAVE.
+// The heartbeat deletes hashes whose fields all expired, and their documents.
 TEST_F(SearchFamilyTest, SearchDeletesEmptyHash) {
   Run({"ft.create", "idx", "PREFIX", "1", "d:", "SCHEMA", "foo", "TEXT"});
 
@@ -10825,9 +10827,8 @@ TEST_F(SearchFamilyTest, SearchDeletesEmptyHash) {
 
   AdvanceTime(2000);
 
-  // FT.SEARCH triggers GetStringMap(set_time) + Serialize which iterates all fields.
-  // Lazy expiry deletes them.  Without fix, empty hashes remain as zombies.
   Run({"ft.search", "idx", "*"});
+  RunExpirySweep();
 
   for (int i = 0; i < 10; ++i) {
     EXPECT_EQ(0, CheckedInt({"EXISTS", absl::StrCat("d:", i)}));
