@@ -165,9 +165,37 @@ bool CanWriteAllKeys(const AclKeys& keys) {
   });
 }
 
+// SORT BY and GET patterns form keys from the elements, so they need read access to every key.
+bool CanReadAllKeys(const AclKeys& keys) {
+  return absl::c_any_of(keys.key_globs, [](const GlobType& glob) {
+    return glob.first == "*" && glob.second != KeyOp::WRITE;
+  });
+}
+
+// Whether SORT has a GET or a BY pattern with '*'. Skips operands, which may be spelled "GET".
+bool SortHasPatterns(const ParsedArgs& tail_args) {
+  for (size_t i = 1; i + 1 < tail_args.size();) {
+    string_view opt = tail_args[i];
+    if (absl::EqualsIgnoreCase(opt, "GET") ||
+        (absl::EqualsIgnoreCase(opt, "BY") && absl::StrContains(tail_args[i + 1], '*')))
+      return true;
+    if (absl::EqualsIgnoreCase(opt, "LIMIT"))
+      i += 3;
+    else if (absl::EqualsIgnoreCase(opt, "BY") || absl::EqualsIgnoreCase(opt, "STORE"))
+      i += 2;
+    else
+      i += 1;
+  }
+  return false;
+}
+
 bool AreKeysAllowed(const AclKeys& keys, const CommandId& id, const ParsedArgs& tail_args) {
   if (keys.all_keys)
     return true;
+
+  if ((id.name() == "SORT" || id.name() == "SORT_RO") && SortHasPatterns(tail_args) &&
+      !CanReadAllKeys(keys))
+    return false;
 
   if (id.first_key_pos() != 0 && (id.IsReadOnly() || id.IsJournaled())) {
     // Also covers MOVE, the only keyed global transaction: DetermineKeys returns its key.

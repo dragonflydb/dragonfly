@@ -931,6 +931,17 @@ TEST_F(AclFamilyTest, CommandsReturningDataRequireReadPermission) {
       {"%RW~k", "MOVE k 1", true},
       {"%W~k", "MOVE k 1", false},
       {"~other", "MOVE k 1", false},
+
+      // SORT patterns form keys from the elements, so they need read access to all keys.
+      {"~k", "SORT k BY nosort GET *", false},
+      {"~k", "SORT_RO k by nosort get #", false},
+      {"~k", "SORT k by w*", false},
+      {"~k", "SORT k BY nosort", true},
+      {"~k %W~*", "SORT_RO k GET *", false},
+      {"~k %R~*", "SORT_RO k GET *", true},
+      {"~*", "SORT k BY w* GET *", true},
+      {"~k ~GET", "SORT k STORE GET ALPHA", true},
+      {"~k", "SORT_RO k BY GET ALPHA", true},
   };
 
   for (const auto& [keys, command, allowed] : cases) {
