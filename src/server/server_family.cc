@@ -825,7 +825,7 @@ void ClientMigrate(facade::ParsedArgs args, absl::Span<facade::Listener*> listen
       facade::Connection* dconn = static_cast<facade::Connection*>(conn);
       if (dconn->GetClientId() == id) {
         migrated.fetch_add(1, std::memory_order_relaxed);
-        dconn->RequestAsyncMigration(shard_set->pool()->at(tid), true /* force */);
+        dconn->RequestAsyncMigration(shard_set->pool()->at(tid));
       }
     };
 
