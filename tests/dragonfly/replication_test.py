@@ -1788,9 +1788,9 @@ async def test_replica_expires_key_on_own_clock(df_factory: DflyInstanceFactory)
     start = time.monotonic()
     pipe = c_master.pipeline(transaction=False)
     for k in keys:
-        pipe.execute_command(f"SET {k} v PX 1000")
+        pipe.execute_command(f"SET {k} v PX 2000")
     await pipe.execute()
-    stop_at = start + 2.0
+    stop_at = start + 3.0
 
     # Large writes keep the replica behind the master.
     async def fill(prefix):
@@ -1803,13 +1803,15 @@ async def test_replica_expires_key_on_own_clock(df_factory: DflyInstanceFactory)
                 i += 1
             await pipe.execute()
 
-    # Extends every key shortly before its 1s deadline.
+    # Extends every key 0.5s before its 2s deadline. The pipeline is built up front: building it
+    # while the load runs can take longer than the margin.
+    extend_pipe = c_master.pipeline(transaction=False)
+    for k in keys:
+        extend_pipe.execute_command(f"PEXPIRE {k} 60000")
+
     async def extend():
-        await asyncio.sleep(start + 0.85 - time.monotonic())
-        pipe = c_master.pipeline(transaction=False)
-        for k in keys:
-            pipe.execute_command(f"PEXPIRE {k} 60000")
-        await pipe.execute()
+        await asyncio.sleep(start + 1.5 - time.monotonic())
+        await extend_pipe.execute()
 
     async def read():
         while time.monotonic() < stop_at:
