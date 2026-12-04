@@ -2573,6 +2573,36 @@ TEST_F(GenericFamilyTest, SortGet) {
   ASSERT_THAT(resp, RespElementsAre("1", "first", "2", "second", "3", "third"));
 }
 
+// BY and GET patterns may form any key, so they need read access to every key.
+TEST_F(GenericFamilyTest, SortPatternsNeedReadAccessToAllKeys) {
+  Run({"rpush", "mine:keys", "secret:token"});
+  Run({"set", "secret:token", "MKSECRET1"});
+  auto login = [&](string_view rules) {
+    EXPECT_EQ(Run(StrCat("ACL SETUSER u on >MKPASS1 resetkeys +@all ", rules)), "OK");
+    EXPECT_EQ(Run(rules, {"AUTH", "u", "MKPASS1"}), "OK");
+    pp_->at(0)->Await([&] {
+      static_cast<ConnectionContext*>(GetConnection(rules)->cntx())->skip_acl_validation = false;
+    });
+    return rules;
+  };
+
+  const auto kGetDenied = ErrArg("GET option of SORT denied due to insufficient ACL permissions.");
+  const string_view user = login("~mine:* ~secret:*");  // the formed keys alone are not enough
+  EXPECT_THAT(Run(user, {"SORT", "mine:keys", "BY", "nosort", "GET", "*"}), kGetDenied);
+  EXPECT_THAT(Run(user, {"SORT_RO", "mine:keys", "BY", "nosort", "GET", "#"}), kGetDenied);
+  EXPECT_THAT(Run(user, {"EVAL", "return redis.call('SORT', KEYS[1], 'BY', 'nosort', 'GET', '*')",
+                         "1", "mine:keys"}),
+              kGetDenied);
+  EXPECT_THAT(Run(user, {"SORT", "mine:keys", "BY", "secret:*"}),
+              ErrArg("BY option of SORT denied due to insufficient ACL permissions."));
+  EXPECT_THAT(Run(user, {"SORT", "mine:keys", "BY", "nosort"}), RespElementsAre("secret:token"));
+
+  const vector<string_view> get_all = {"SORT_RO", "mine:keys", "BY", "nosort", "GET", "*"};
+  EXPECT_THAT(Run(login("~mine:* %W~*"), get_all), kGetDenied);
+  EXPECT_THAT(Run(login("%R~*"), get_all), RespElementsAre("MKSECRET1"));
+  EXPECT_THAT(Run(login("~*"), get_all), RespElementsAre("MKSECRET1"));
+}
+
 TEST_F(GenericFamilyTest, Delex) {
   // DELEX without condition behaves like DEL
   Run({"set", "key1", "value1"});

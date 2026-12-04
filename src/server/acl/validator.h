@@ -51,5 +51,11 @@ std::optional<AclLog::Reason> CheckCommand(const AclRulesView& rules, size_t db_
 [[nodiscard]] bool ArePrefixesAllowed(const ConnectionContext& cntx,
                                       absl::Span<const std::string> prefixes, KeyOp op);
 
+// Whether the key rules allow reading every key.
+[[nodiscard]] bool CanReadAllKeys(const AclKeys& keys);
+
+// The same for the rules the connection's command runs with; safe to call from shard threads.
+[[nodiscard]] bool CanReadAllKeys(const ConnectionContext& cntx);
+
 }  // namespace acl
 }  // namespace dfly

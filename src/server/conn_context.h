@@ -453,6 +453,9 @@ class ConnectionContext : public facade::ConnectionContext {
   // Skip ACL validation, used by internal commands and commands run on admin port
   bool skip_acl_validation = false;
 
+  // Cached CanReadAllKeys(keys); atomic since squashed commands read it on shard threads.
+  std::atomic_bool read_all_keys = false;
+
  private:
   void EnableMonitoring() {
     subscriptions++;  // required to support the monitoring

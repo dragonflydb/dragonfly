@@ -273,4 +273,20 @@ bool ArePrefixesAllowed(const ConnectionContext& cntx, absl::Span<const std::str
   });
 }
 
+bool CanReadAllKeys(const AclKeys& keys) {
+  return keys.all_keys || absl::c_any_of(keys.key_globs, [](const GlobType& glob) {
+           return glob.first == "*" && glob.second != KeyOp::WRITE;
+         });
+}
+
+bool CanReadAllKeys(const ConnectionContext& cntx) {
+  if (cntx.skip_acl_validation)
+    return true;
+
+  // ACL updates replace the live rules on the connection thread, but never a script's snapshot.
+  const auto* sinfo = cntx.conn_state.script_info.get();
+  return sinfo ? CanReadAllKeys(sinfo->acl_keys)
+               : cntx.read_all_keys.load(std::memory_order_relaxed);
+}
+
 }  // namespace dfly::acl
