@@ -23,7 +23,6 @@ extern "C" {
 #include "facade/reply_builder.h"
 #include "redis/rdb.h"
 #include "server/acl/acl_commands_def.h"
-#include "server/acl/validator.h"
 #include "server/blocking_controller.h"
 #include "server/cmd_support.h"
 #include "server/command_registry.h"
@@ -2018,10 +2017,6 @@ constexpr string_view kSortByCrossSlotErr =
 constexpr string_view kSortGetCrossSlotErr =
     "GET option of SORT denied in Cluster mode when keys formed by the pattern may be in different "
     "slots.";
-constexpr string_view kSortByAclErr =
-    "BY option of SORT denied due to insufficient ACL permissions.";
-constexpr string_view kSortGetAclErr =
-    "GET option of SORT denied due to insufficient ACL permissions.";
 
 // A BY or GET pattern forms a key by replacing its first '*' with an element. A non-empty
 // "->field" after the '*' selects a hash field of that key instead of a string value.
@@ -2350,11 +2345,6 @@ void SortGeneric(CmdArgParser parser, CommandContext* cmd_cntx, bool is_read_onl
         return cmd_cntx->SendError(kSortGetCrossSlotErr);
     }
   }
-
-  // Likewise the ACL key check covers only the command's keys, while patterns may form any key.
-  if ((params.by_pattern || !params.get_patterns.empty()) &&
-      !acl::CanReadAllKeys(*cmd_cntx->server_conn_cntx()))
-    return cmd_cntx->SendError(params.by_pattern ? kSortByAclErr : kSortGetAclErr);
 
   // Asserting that if is_read_only as true, then store_key should not exist.
   DVLOG(1) << "is_read_only parameter: " << is_read_only

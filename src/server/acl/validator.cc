@@ -165,9 +165,30 @@ bool CanWriteAllKeys(const AclKeys& keys) {
   });
 }
 
+// SORT BY and GET patterns form keys from the elements, so they need read access to every key.
+bool CanReadAllKeys(const AclKeys& keys) {
+  return absl::c_any_of(keys.key_globs, [](const GlobType& glob) {
+    return glob.first == "*" && glob.second != KeyOp::WRITE;
+  });
+}
+
+// Whether SORT has a BY pattern with '*' or a GET; a key or pattern spelled "GET" also counts.
+bool SortHasPatterns(const ParsedArgs& tail_args) {
+  for (size_t i = 1; i < tail_args.size(); ++i) {
+    if (absl::EqualsIgnoreCase(tail_args[i], "GET") ||
+        (absl::EqualsIgnoreCase(tail_args[i - 1], "BY") && absl::StrContains(tail_args[i], '*')))
+      return true;
+  }
+  return false;
+}
+
 bool AreKeysAllowed(const AclKeys& keys, const CommandId& id, const ParsedArgs& tail_args) {
   if (keys.all_keys)
     return true;
+
+  if ((id.name() == "SORT" || id.name() == "SORT_RO") && SortHasPatterns(tail_args) &&
+      !CanReadAllKeys(keys))
+    return false;
 
   if (id.first_key_pos() != 0 && (id.IsReadOnly() || id.IsJournaled())) {
     // Also covers MOVE, the only keyed global transaction: DetermineKeys returns its key.
@@ -271,22 +292,6 @@ bool ArePrefixesAllowed(const ConnectionContext& cntx, absl::Span<const std::str
   return !prefixes.empty() && absl::c_all_of(prefixes, [&](const std::string& prefix) {
     return IsKeyAllowed(rules.keys, prefix, {op != KeyOp::WRITE, op != KeyOp::READ}, true);
   });
-}
-
-bool CanReadAllKeys(const AclKeys& keys) {
-  return keys.all_keys || absl::c_any_of(keys.key_globs, [](const GlobType& glob) {
-           return glob.first == "*" && glob.second != KeyOp::WRITE;
-         });
-}
-
-bool CanReadAllKeys(const ConnectionContext& cntx) {
-  if (cntx.skip_acl_validation)
-    return true;
-
-  // ACL updates replace the live rules on the connection thread, but never a script's snapshot.
-  const auto* sinfo = cntx.conn_state.script_info.get();
-  return sinfo ? CanReadAllKeys(sinfo->acl_keys)
-               : cntx.read_all_keys.load(std::memory_order_relaxed);
 }
 
 }  // namespace dfly::acl

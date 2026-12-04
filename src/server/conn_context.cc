@@ -10,7 +10,6 @@
 #include "common/heap_size.h"
 #include "facade/reply_builder.h"
 #include "server/acl/acl_commands_def.h"
-#include "server/acl/validator.h"
 #include "server/channel_store.h"
 #include "server/command_registry.h"
 #include "server/engine_shard_set.h"
@@ -114,7 +113,6 @@ ConnectionContext::ConnectionContext(facade::Connection* owner, acl::UserCredent
 
 void ConnectionContext::SetAclCredentials(acl::UserCredentials cred) {
   keys = std::move(cred.keys);
-  read_all_keys.store(acl::CanReadAllKeys(keys), memory_order_relaxed);
   pub_sub = std::move(cred.pub_sub);
   if (cred.acl_commands.empty()) {
     acl_commands = std::vector<uint64_t>(acl::NumberOfFamilies(), acl::NONE_COMMANDS);
