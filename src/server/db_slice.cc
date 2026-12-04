@@ -55,8 +55,9 @@ ABSL_FLAG(std::string, notify_keyspace_events, "",
 
 ABSL_FLAG(bool, cluster_flush_decommit_memory, false, "Decommit memory after flushing slots");
 
-ABSL_FLAG(bool, replica_delete_expired, true,
-          "If true, replicas proactively delete expired keys on the read path.");
+ABSL_FLAG(bool, replica_delete_expired, false,
+          "If true, replicas proactively delete expired keys on the read path. A lagging replica "
+          "can then delete a key whose TTL the master already extended.");
 
 ABSL_FLAG(bool, journal_omit_redundant_writes, true,
           "If true, omit journal writes for keys during full sync that are yet to be reached by "
@@ -790,8 +791,10 @@ auto DbSlice::FindInternal(const Context& cntx, string_view key, optional<unsign
 
     // Hide expired keys that were not deleted from read lookups. Mutable lookups must still see
     // paused ones: the entry is physically present, and reporting it missing would make AddOrFind
-    // insert a duplicate.
-    const bool hide_expired = mode == LookupMode::kReadOnly;
+    // insert a duplicate. On a replica only replicated writes mutate, so client commands that
+    // look up keys mutably (e.g. XPENDING) must not see them either.
+    const bool hide_expired =
+        mode == LookupMode::kReadOnly || (owner_->IsReplica() && cntx.hide_expired);
     if (res == ExpireResult::Deleted || (res != ExpireResult::Valid && hide_expired)) {
       record_miss();
       return OpStatus::KEY_NOTFOUND;
@@ -1617,8 +1620,12 @@ auto DbSlice::TryExpire(const Context& cntx, PrimeIterator it) const -> ExpireRe
   if (!it->first.IsExpired(cntx.time_now_ms))
     return ExpireResult::Valid;
 
+  // A replica keeps expired keys until the master's DEL arrives. Client reads must not see them,
+  // and a replica only runs writes that the master replicated.
+  // TODO: replicas still expire hash fields and set members by their own clock; see
+  // test_replica_expires_hash_field_on_own_clock.
   if (!AllowExpiredDeletions())
-    return expire_allowed_ ? ExpireResult::Valid : ExpireResult::ExpiryPaused;
+    return expire_allowed_ && !cntx.hide_expired ? ExpireResult::Valid : ExpireResult::ExpiryPaused;
 
   // A serializer may still reference the entry, and the journal append may block.
   if (!CanDeleteWithoutBlocking(it.bucket_address()))

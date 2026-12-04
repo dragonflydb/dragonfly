@@ -367,9 +367,7 @@ class Transaction {
     return global_;
   }
 
-  DbContext GetDbContext() const {
-    return DbContext{namespace_, db_index_, time_now_ms_};
-  }
+  DbContext GetDbContext() const;
 
   Namespace& GetNamespace() const {
     return *namespace_;
