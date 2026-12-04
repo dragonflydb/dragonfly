@@ -52,6 +52,11 @@ void UnregisterConsumer(uint32_t id);
 void RecordEntry(TxId txid, Op opcode, DbIndex dbid, std::optional<SlotId> slot,
                  Entry::Payload payload);
 
+// Records a command entry without suspending, for code inside a container operation. Throttling
+// is left to ThrottleIfOwed(), which may suspend.
+void RecordAtomic(DbIndex dbid, SlotId slot, std::string_view cmd, ArgSlice args);
+void ThrottleIfOwed();
+
 size_t LsnBufferSize();
 size_t LsnBufferBytes();
 

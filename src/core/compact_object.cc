@@ -891,6 +891,11 @@ uint32_t CompactObj::MemberTime() const {
   return DispatchSetOrMap(*this, [](auto* s) { return s->time_now(); });
 }
 
+void CompactObj::SetMemberOwner(std::string_view key, uint32_t db, bool paused) const {
+  const bool is_hash = ObjType() == OBJ_HASH;
+  DispatchSetOrMap(*this, [&](auto* s) { s->SetOwner(key, db, is_hash, paused); });
+}
+
 bool CompactObj::HasMemberExpiration() const {
   return DispatchSetOrMap(*this, [](auto* s) { return s->ExpirationUsed(); });
 }

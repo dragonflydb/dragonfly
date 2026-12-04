@@ -440,6 +440,11 @@ class DbSlice {
 
   void OnCbFinishBlocking();
 
+  // Call after a command's records. A replica deletes a key when member expiry empties it, so a
+  // command that refills it there recreates it without its TTL and STICK: journals them again.
+  // Then throttles for the expiry records, which could not.
+  void FinishMemberExpiry();
+
   bool Acquire(IntentLock::Mode m, const KeyLockArgs& lock_args);
   void Release(IntentLock::Mode m, const KeyLockArgs& lock_args);
 

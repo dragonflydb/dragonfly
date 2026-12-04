@@ -409,7 +409,7 @@ void DenseSet::ShrinkBucket(size_t bucket_idx) {
       FreeLink(dptr.AsLink());
     }
 
-    if (has_ttl && ObjExpireTime(obj) <= time_now_) {
+    if (has_ttl && ObjExpireTime(obj) <= time_now_ && ReportExpiry(obj)) {
       size_t obj_size = ObjectAllocSize(obj);
       DCHECK_GE(obj_malloc_used_, obj_size);
       obj_malloc_used_ -= obj_size;
@@ -938,6 +938,9 @@ bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const {
     // Delete on a tail Object with non-null prev frees prev's LinkKey,
     // which dangles `node` (= &prev->AsLink()->next).
     const bool node_in_prev_link = prev != nullptr && node->IsObject();
+
+    if (!ReportExpiry(node->GetObject()))
+      break;
 
     // updates the *node to next item if relevant or resets it to empty.
     const_cast<DenseSet*>(this)->Delete(prev, node);

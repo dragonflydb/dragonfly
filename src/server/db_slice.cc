@@ -75,6 +75,31 @@ namespace {
 
 constexpr auto kPrimeSegmentSize = PrimeTable::kSegBytes;
 
+// Keys whose last member lazy expiry deleted, see FinishMemberExpiry().
+thread_local vector<pair<DbIndex, string>> tl_emptied_by_expiry;
+
+// Journals a member lazy expiry deletes as HDEL or SREM, so replay and replicas see the same
+// deletion. Runs inside a container operation, so it records without suspending.
+bool JournalMemberExpiry(const MemberOwner& owner, string_view member, bool last) {
+  if (!EngineShard::tlocal()->journal())
+    return true;
+
+  // Like TryExpire: a serializer may hold the entry or the journal, and recording must not block.
+  if (owner.paused)
+    return false;
+
+  // The command's own record removes or overwrites this member.
+  if (tl_member_expiry_skip && *tl_member_expiry_skip == member)
+    return true;
+
+  string_view args[] = {owner.key, member};
+  journal::RecordAtomic(owner.db, KeySlot(owner.key), owner.is_hash ? "HDEL" : "SREM",
+                        ArgSlice{args});
+  if (last)
+    tl_emptied_by_expiry.emplace_back(owner.db, owner.key);
+  return true;
+}
+
 // mi_malloc good size is 32768. i.e. we have malloc waste of 1.5%.
 static_assert(kPrimeSegmentSize <= 32304);
 
@@ -496,6 +521,7 @@ DbSlice::DbSlice(uint32_t index, bool cache_mode, EngineShard* owner, Namespace*
       ns_(ns),
       client_tracking_map_(owner->memory_resource()) {
   CHECK(ns_ != nullptr);
+  tl_member_expiry_hook = &JournalMemberExpiry;
   db_arr_.emplace_back();
   CreateDb(0);
   journal_omit_redundant_writes_ = absl::GetFlag(FLAGS_journal_omit_redundant_writes);
@@ -852,6 +878,10 @@ auto DbSlice::FindInternal(const Context& cntx, string_view key, optional<unsign
   if (pv.IsExternal() && pv.IsCool()) {
     pv = owner_->tiered_storage()->Warmup(cntx.db_index, key, pv.GetCool());
   }
+
+  // After the warmup, which replaces a cool value's container.
+  if (owner_->journal() && pv.HasMemberExpiration())
+    pv.SetMemberOwner(key, cntx.db_index, !CanDeleteWithoutBlocking(it.bucket_address()));
 
   // Mark this entry as being looked up. We use key (first) deliberately to preserve the hotness
   // attribute of the entry in case of value overrides.
@@ -2300,6 +2330,30 @@ void DbSlice::PerformDeletionAtomic(PrimeIterator del_it, string_view key, DbTab
 
   --entries_count_;
   memory_budget_ += (value_heap_size + key_size_used);
+}
+
+void DbSlice::FinishMemberExpiry() {
+  vector<pair<DbIndex, string>> keys = std::move(tl_emptied_by_expiry);
+  tl_emptied_by_expiry.clear();
+  for (const auto& [db, key] : keys) {
+    if (!IsDbValid(db))
+      continue;
+    auto it = db_arr_[db]->prime.Find(key);
+    if (!IsValid(it))
+      continue;
+
+    // Read both before recording, which may suspend.
+    const bool sticky = it->first.IsSticky();
+    const string at = it->first.HasExpire() ? absl::StrCat(it->first.GetExpireTime()) : "";
+    const SlotId slot = KeySlot(key);
+    if (!at.empty()) {
+      string_view args[] = {key, at};
+      journal::RecordEntry(0, journal::Op::COMMAND, db, slot, Payload("PEXPIREAT", ArgSlice{args}));
+    }
+    if (sticky)
+      journal::RecordEntry(0, journal::Op::COMMAND, db, slot, Payload("STICK", ArgSlice{key}));
+  }
+  journal::ThrottleIfOwed();
 }
 
 void DbSlice::OnCbFinishBlocking() {
