@@ -226,12 +226,21 @@ async def test_http_api_json_response(df_server: DflyInstance):
             assert json_object != None
             assert json_object["result"] == ["k1", "k2"]
 
-        # Quotes in replies and errors nested in an EXEC reply must keep the JSON valid.
+        # Quotes in replies and errors nested in an EXEC reply must keep the JSON valid. The script
+        # selects the non-squashed EXEC path, where an argument error used to crash the server.
+        exec_reply = [
+            1,
+            {"error": "syntax error"},
+            {"error": "value is not an integer or out of range"},
+            "bar",
+        ]
         for cmd, expected in (
             (["multi"], {"result": "OK"}),
+            (["eval", "return 1", "0"], {"result": "QUEUED"}),
+            (["zunionstore", "dest", "5", "a"], {"result": "QUEUED"}),
             (["incr", "foo"], {"result": "QUEUED"}),
             (["get", "foo"], {"result": "QUEUED"}),
-            (["exec"], {"result": [{"error": "value is not an integer or out of range"}, "bar"]}),
+            (["exec"], {"result": exec_reply}),
             (['foo"'], {"error": 'unknown command `FOO"`'}),
             (["eval", "return {ok='a\"b'}", "0"], {"result": 'a"b'}),
         ):

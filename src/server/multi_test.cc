@@ -649,6 +649,13 @@ TEST_F(MultiTest, MultiCommandsWithBonusKeys) {
   Run({"zinterstore", kShard0Key3, "2", kShard0Key1, kShard0Key2, "z one extra"});
   resp = Run({"exec"});
   EXPECT_THAT(resp, RespElementsAre(ErrArg("syntax error")));
+
+  // A script forces the non-squashed path, where a key extraction error must not stop the replies
+  Run({"multi"});
+  Run({"eval", "return 1", "0"});
+  Run({"zinterstore", kShard0Key3, "5", kShard0Key1});
+  Run({"ping"});
+  EXPECT_THAT(Run({"exec"}), RespElementsAre(IntArg(1), ErrArg("syntax error"), "PONG"));
 }
 
 TEST_F(MultiTest, MultiHop) {
@@ -2027,6 +2034,20 @@ TEST_F(MultiTest, SquashedCallbackBadAlloc) {
   // The connection must stay in sync after the failed sub-command.
   EXPECT_EQ(Run({"ping"}), "PONG");
   EXPECT_EQ(Run({"get", kKey2}), "b");
+}
+
+// On the non-squashed path a handler throwing before its reply must not leave EXEC's array short.
+TEST_F(MultiTest, ExecHandlerThrows) {
+  absl::FlagSaver fs;
+  absl::SetFlag(&FLAGS_multi_exec_squash, false);
+
+  auto handler = [](CmdArgParser, CommandContext*) { throw std::runtime_error{"boom"}; };
+  std::move(*service_->mutable_registry()->Find("LPUSH")).SetHandler(handler);
+
+  Run({"multi"});
+  Run({"lpush", kKey1, "a"});
+  Run({"set", kKey2, "b"});
+  EXPECT_THAT(Run({"exec"}), RespElementsAre(ErrArg("Internal Error"), "OK"));
 }
 
 // A shard queue waiting on itself never recovers, so abort instead of hanging in TearDown.

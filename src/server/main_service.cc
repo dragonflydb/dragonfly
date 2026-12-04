@@ -1663,7 +1663,8 @@ class ReplyGuard {
   }
 
   ~ReplyGuard() {
-    if (cmd_cntx_ && !cmd_cntx_->IsDeferredReply()) {
+    // A throwing handler is handled by the caller of InvokeCmd.
+    if (cmd_cntx_ && !cmd_cntx_->IsDeferredReply() && !std::uncaught_exceptions()) {
       auto* rb = cmd_cntx_->rb();
       DCHECK_GT(rb->RepliesRecorded(), replies_recorded_) << cid_name_ << " " << typeid(*rb).name();
     }
@@ -1703,13 +1704,13 @@ DispatchResult Service::InvokeCmd(const facade::ParsedArgs& tail_args, CommandCo
   TrackIfNeeded(cmd_cntx);
   auto* tx = cmd_cntx->tx();
 
-#ifndef NDEBUG
-  // Verifies that we reply to the client when needed.
-  ReplyGuard reply_guard(*cmd_cntx);
-#endif
   builder->ConsumeLastError();  // throw away last error
   DispatchResult res = DispatchResult::OK;
   try {
+#ifndef NDEBUG
+    // Verifies that we reply to the client when needed.
+    ReplyGuard reply_guard(*cmd_cntx);
+#endif
     cid->Invoke(tail_args, cmd_cntx);
   } catch (std::exception& e) {
     LOG(ERROR) << "Internal error, system probably unstable " << e.what();
@@ -2689,24 +2690,30 @@ void Service::Exec(CmdArgParser, CommandContext* cmd_cntx) {
     } else {
       DCHECK_EQ(cmd_cntx->cid(), exec_cid_);
 
+      // Like MultiCommandSquasher, reply to every queued command to fill the array.
       for (const auto& scmd : exec_info.body) {
+        OpStatus st = OpStatus::OK;
         if (scmd.Cid()->IsTransactional()) {
           cmd_cntx->tx()->MultiSwitchCmd(scmd.Cid());
-          OpStatus st =
-              cmd_cntx->tx()->InitByArgs(cntx->ns, cntx->conn_state.db_index, scmd.Args());
-          if (st != OpStatus::OK) {
-            cmd_cntx->SendError(st);
-            break;
-          }
+          st = cmd_cntx->tx()->InitByArgs(cntx->ns, cntx->conn_state.db_index, scmd.Args());
         }
 
-        // TODO: we will have to create a CommandContext per command if we want to support async
-        // execution inside exec.
-        cmd_cntx->UpdateCid(scmd.Cid());
-        cmd_cntx->SetTailArgs(scmd.Args());
-        auto invoke_res = InvokeCmd(scmd.Args(), cmd_cntx);
-        if ((invoke_res != DispatchResult::OK) ||
-            rb->GetError())  // checks for i/o error, not logical error.
+        if (st != OpStatus::OK) {
+          cmd_cntx->SendError(st);
+        } else {
+          // TODO: we will have to create a CommandContext per command if we want to support async
+          // execution inside exec.
+          cmd_cntx->UpdateCid(scmd.Cid());
+          cmd_cntx->SetTailArgs(scmd.Args());
+
+          // A handler that threw before replying would leave the array short.
+          size_t replies_before = rb->RepliesRecorded();
+          if (InvokeCmd(scmd.Args(), cmd_cntx) == DispatchResult::ERROR &&
+              rb->RepliesRecorded() == replies_before)
+            cmd_cntx->SendError("Internal Error");
+        }
+
+        if (rb->GetError())  // checks for i/o error, not logical error.
           break;
       }
       cmd_cntx->UpdateCid(exec_cid_);
