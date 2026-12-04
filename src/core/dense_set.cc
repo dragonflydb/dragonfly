@@ -29,6 +29,7 @@ constexpr size_t kMinSize = 1 << kMinSizeShift;
 constexpr bool kAllowDisplacements = true;
 
 thread_local absl::InsecureBitGen tl_bit_gen;
+thread_local MemberExpiryMode tl_member_expiry_mode = MemberExpiryMode::kDelete;
 
 #define PREFETCH_READ(x) __builtin_prefetch(x, 0, 1)
 
@@ -409,7 +410,7 @@ void DenseSet::ShrinkBucket(size_t bucket_idx) {
       FreeLink(dptr.AsLink());
     }
 
-    if (has_ttl && ObjExpireTime(obj) <= time_now_) {
+    if (has_ttl && MemberExpiryDeletes() && ObjExpireTime(obj) <= time_now_) {
       size_t obj_size = ObjectAllocSize(obj);
       DCHECK_GE(obj_malloc_used_, obj_size);
       obj_malloc_used_ -= obj_size;

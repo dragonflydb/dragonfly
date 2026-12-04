@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/detail/stateless_allocator.h"
+#include "core/member_expiry_mode.h"
 
 namespace dfly {
 
@@ -400,7 +401,7 @@ class DenseSet {
 
   // Returns true if *node was deleted.
   bool ExpireIfNeeded(DensePtr* prev, DensePtr* node) const {
-    if (node->HasTtl()) {
+    if (node->HasTtl() && MemberExpiryDeletes()) {
       return ExpireIfNeededInternal(prev, node);
     }
     return false;

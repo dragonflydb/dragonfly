@@ -94,9 +94,9 @@ template <typename Entry> void OAHTable<Entry>::FreeAllSlots() {
 }
 
 template <typename Entry> void OAHTable<Entry>::CollectExpired() {
-  if (time_now_ == 0)
+  const uint32_t now = ExpiryNow();
+  if (now == 0)
     return;
-  const uint32_t now = time_now_;
   for (size_t b = 0, n = entries_.size(); b < n; ++b) {
     if (!entries_[b])
       continue;

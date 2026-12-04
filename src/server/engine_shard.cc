@@ -11,6 +11,7 @@
 #include <memory>
 
 #include "base/flags.h"
+#include "core/member_expiry_mode.h"
 #include "core/memory_accounting.h"
 #include "core/page_usage/page_usage_stats.h"
 #include "core/qlist.h"
@@ -82,6 +83,7 @@ ABSL_FLAG(double, eviction_memory_budget_threshold, 0.1,
           "eviction_memory_budget_threshold * max_memory_limit.");
 ABSL_FLAG(bool, background_heartbeat, false, "Whether to run heartbeat as a background fiber");
 ABSL_DECLARE_FLAG(uint32_t, max_eviction_per_heartbeat);
+ABSL_DECLARE_FLAG(bool, replica_delete_expired);
 
 namespace dfly {
 
@@ -1056,6 +1058,14 @@ size_t EngineShard::UsedMemoryWithoutSearch() const {
 
 size_t EngineShard::UsedMemory() const {
   return UsedMemoryWithoutSearch() + search_indices()->GetUsedMemory();
+}
+
+void EngineShard::SetReplica(bool replica) {
+  is_replica_ = replica;
+
+  // Like expired keys, a replica keeps expired members until the master deletes them.
+  const bool keep = replica && !absl::GetFlag(FLAGS_replica_delete_expired);
+  tl_member_expiry_mode = keep ? MemberExpiryMode::kKeep : MemberExpiryMode::kDelete;
 }
 
 bool EngineShard::ShouldThrottleForTiering() const {

@@ -19,6 +19,7 @@
 
 #include "common/rapidhash.h"
 #include "core/detail/stateless_allocator.h"
+#include "core/member_expiry_mode.h"
 #include "core/oah_base.h"
 #include "core/oah_ptr.h"
 #include "core/simd_op.h"
@@ -137,7 +138,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
       if (!owner_)
         return;
       // time_now_ == 0 disables expiry (callers set it to 0 around serialization).
-      const uint32_t now = owner_->time_now_;
+      const uint32_t now = owner_->ExpiryNow();
       for (auto num_entries = owner_->entries_.size(); bucket_ < num_entries; ++bucket_) {
         auto bucket = owner_->At(bucket_);
         for (uint32_t bucket_size = bucket.ElementsNum(); pos_ < bucket_size; ++pos_) {
@@ -832,8 +833,15 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   // Lazily expires `entry` when it carries a live TTL. Templated on Expire so no-TTL callers
   // select the <false> instantiation, whose body compiles to nothing.
   template <bool Expire> void ExpireIfNeeded(Entry entry) {
-    if constexpr (Expire)
-      entry.ExpireIfNeeded(time_now_, &size_, &obj_alloc_used_);
+    if constexpr (Expire) {
+      if (const uint32_t now = ExpiryNow(); now != 0)
+        entry.ExpireIfNeeded(now, &size_, &obj_alloc_used_);
+    }
+  }
+
+  // The clock that expiry compares against; 0 when members must not be deleted.
+  uint32_t ExpiryNow() const {
+    return MemberExpiryDeletes() ? time_now_ : 0;
   }
 
   // Runtime dispatch on expiration_used_: no-TTL sets run no expiry code at all.
@@ -843,7 +851,8 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
 
   // True when `entry`'s TTL has elapsed (HasExpiry() already covers the no-TTL case).
   bool IsExpired(Entry entry) const {
-    return entry.HasExpiry() && entry.GetExpiry() <= time_now_;
+    const uint32_t now = ExpiryNow();
+    return now != 0 && entry.HasExpiry() && entry.GetExpiry() <= now;
   }
 
   mutable size_t obj_alloc_used_ = 0;

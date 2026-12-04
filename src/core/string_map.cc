@@ -92,7 +92,7 @@ uint32_t StringMap::ComputeTtl(string_view field, uint32_t ttl_sec, bool keepttl
   if (!HasTtl(prev))
     return ttl_sec;
 
-  return ObjExpireTime(prev) - time_now();
+  return RemainingTtl(ObjExpireTime(prev), time_now());
 }
 
 bool StringMap::AddOrSkip(std::string_view field, std::string_view value, uint32_t ttl_sec) {
