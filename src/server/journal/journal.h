@@ -52,6 +52,11 @@ void UnregisterConsumer(uint32_t id);
 void RecordEntry(TxId txid, Op opcode, DbIndex dbid, std::optional<SlotId> slot,
                  Entry::Payload payload);
 
+// Queues a command entry for code that must not block, e.g. inside a container mutation. The next
+// RecordEntry() or FlushDeferred() on this thread records it first.
+void DeferEntry(DbIndex dbid, SlotId slot, std::string_view cmd, ArgSlice args);
+void FlushDeferred();
+
 size_t LsnBufferSize();
 size_t LsnBufferBytes();
 

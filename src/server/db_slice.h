@@ -96,6 +96,19 @@ struct SliceEvents {
   SliceEvents& operator+=(const SliceEvents& o);
 };
 
+// Scopes member-expiry journaling to one transaction callback, see JournalMemberExpiry().
+class MemberExpiryScope {
+ public:
+  MemberExpiryScope();
+  ~MemberExpiryScope();
+
+  MemberExpiryScope(const MemberExpiryScope&) = delete;
+  MemberExpiryScope& operator=(const MemberExpiryScope&) = delete;
+
+ private:
+  bool prev_active_;
+};
+
 class DbSlice {
   DbSlice(const DbSlice&) = delete;
   void operator=(const DbSlice&) = delete;

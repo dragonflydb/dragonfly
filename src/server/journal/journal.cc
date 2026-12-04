@@ -30,6 +30,27 @@ void MaybeStop() {
   }
 }
 
+struct DeferredEntry {
+  TxId txid;
+  Op opcode;
+  DbIndex dbid;
+  std::optional<SlotId> slot;
+  string cmd;
+  vector<string> args;
+};
+thread_local vector<DeferredEntry> tl_deferred;
+
+void Record(TxId txid, Op opcode, DbIndex dbid, std::optional<SlotId> slot,
+            Entry::Payload payload) {
+  // Some commands write multiple records after checking journal() only once, and MaybeStop might
+  // stop the journal.
+  if (!EngineShard::tlocal()->journal())
+    return;
+
+  journal_slice.AddLogRecord(Entry{txid, opcode, dbid, slot, std::move(payload)});
+  MaybeStop();
+}
+
 }  // namespace
 
 void StartInThread() {
@@ -104,13 +125,31 @@ LSN GetLsn() {
 
 void RecordEntry(TxId txid, Op opcode, DbIndex dbid, std::optional<SlotId> slot,
                  Entry::Payload payload) {
-  // Some commands write multiple records after checking journal() only once, and MaybeStop might
-  // stop the journal.
-  if (!EngineShard::tlocal()->journal())
-    return;
+  if (tl_deferred.empty())
+    return Record(txid, opcode, dbid, slot, std::move(payload));
 
-  journal_slice.AddLogRecord(Entry{txid, opcode, dbid, slot, std::move(payload)});
-  MaybeStop();
+  // Flushing may suspend while the payload borrows the caller's data, so queue an owned copy last.
+  DeferredEntry entry{txid, opcode, dbid, slot, string(payload.cmd), {}};
+  for (string_view arg : base::it::Wrap(cmn::kToSV, payload.args))
+    entry.args.emplace_back(arg);
+  tl_deferred.push_back(std::move(entry));
+  FlushDeferred();
+}
+
+void DeferEntry(DbIndex dbid, SlotId slot, string_view cmd, ArgSlice args) {
+  tl_deferred.push_back({0, Op::COMMAND, dbid, slot, string(cmd), {args.begin(), args.end()}});
+}
+
+void FlushDeferred() {
+  // Recording may suspend, and other fibers may defer more meanwhile.
+  while (!tl_deferred.empty()) {
+    vector<DeferredEntry> entries = std::move(tl_deferred);
+    tl_deferred.clear();
+    for (const DeferredEntry& e : entries) {
+      vector<string_view> args(e.args.begin(), e.args.end());
+      Record(e.txid, e.opcode, e.dbid, e.slot, Entry::Payload(e.cmd, ArgSlice{args}));
+    }
+  }
 }
 
 bool SetFlushMode(bool allow_flush) {
