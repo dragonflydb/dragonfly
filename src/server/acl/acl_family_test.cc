@@ -1293,7 +1293,7 @@ TEST_F(AclFamilyTest, AclLoadErrorNamesLine) {
   };
   for (const auto& [contents, error] : cases) {
     WriteAclFile(contents);
-    ASSERT_THAT(Run("ACL LOAD"), ErrArg(error)) << contents;
+    EXPECT_THAT(Run("ACL LOAD"), ErrArg(error)) << contents;
     EXPECT_THAT(Run("ACL LIST").GetVec(), ElementsAre("user default on nopass ~* &* +@all $all"));
   }
 }
