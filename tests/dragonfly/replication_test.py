@@ -22,7 +22,7 @@ from .replication_utils import (
     start_replication,
     ReplicationSetup,
 )
-from .seeder import DebugPopulateSeeder
+from .seeder import DebugPopulateSeeder, SeederBase
 from .seeder import Seeder as SeederV2
 from .utility import (
     assert_eventually,
@@ -1699,3 +1699,53 @@ async def test_blocked_client_unblocked_on_role_change(df_factory: DflyInstanceF
     await c_replica.connection_pool.disconnect()
     for c in c_blocked:
         await c.connection_pool.disconnect()
+
+
+async def test_replica_expires_hash_field_on_own_clock(df_factory: DflyInstanceFactory):
+    """
+    Reproduces a divergence: a lagging replica expires a hash field by its own clock, then applies
+    an HINCRBY the master ran while the field was still live, and recreates it with no TTL.
+    """
+    master = df_factory.create(proactor_threads=2)
+    replica = df_factory.create(proactor_threads=2)
+    df_factory.start_all([master, replica])
+    c_master, c_replica = master.client(), replica.client()
+    await c_replica.execute_command(f"REPLICAOF localhost {master.port}")
+    await wait_available_async(c_replica)
+
+    keys = [f"h:{i}" for i in range(3000)]
+
+    async def write(part, stop_at):
+        pipe = c_master.pipeline(transaction=False)
+        for k in part:
+            pipe.execute_command(f"HSETEX {k} 1 f 5")
+        await pipe.execute()
+
+        # HINCRBYs stream in across the 1s deadline, keeping the replica behind.
+        while time.monotonic() < stop_at:
+            pipe = c_master.pipeline(transaction=False)
+            for k in part:
+                pipe.hincrby(k, "f", 1)
+            await pipe.execute()
+
+    async def read(stop_at):
+        i = 0
+        while time.monotonic() < stop_at:
+            pipe = c_replica.pipeline(transaction=False)
+            for k in keys[i % 7 :: 7]:
+                pipe.hget(k, "f")
+            await pipe.execute()
+            i += 1
+
+    stop_at = time.monotonic() + 2.0
+    half = len(keys) // 2
+    await asyncio.gather(
+        write(keys[:half], stop_at), write(keys[half:], stop_at), read(stop_at), read(stop_at)
+    )
+    await check_all_replicas_finished([c_replica], c_master)
+
+    # Every deadline has passed. Capture the replica first: reads on the master can expire fields.
+    await asyncio.sleep(1.5)
+    replica_capture = await SeederBase.capture(c_replica, types=["HASH"])
+    master_capture = await SeederBase.capture(c_master, types=["HASH"])
+    assert master_capture == replica_capture
