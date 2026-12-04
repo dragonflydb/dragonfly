@@ -10,6 +10,7 @@
 
 #include "base/flags.h"
 #include "base/logging.h"
+#include "core/member_expiry_mode.h"
 #include "core/memory_accounting.h"
 #include "facade/conn_context.h"
 #include "facade/facade_stats.h"
@@ -705,6 +706,9 @@ void Transaction::RunCallback(EngineShard* shard) {
 
   auto& db_slice = GetDbSlice(shard->shard_id());
   db_slice.SetTrackingNoLoopClient(tracking_noloop_client_);
+
+  // A replica keeps expired members for the master's deletes; client reads must not see them.
+  MemberHideScope hide_members{GetDbContext().hide_expired};
 
   RunnableResult result;
   try {
@@ -1546,6 +1550,9 @@ OpStatus Transaction::RunSquashedMultiCb(RunnableType cb) {
   // The caller holds running_tx_ while stubs run: the parent transaction's RunCallback, or
   // DEBUG POPULATE, which runs its stub without a parent hop.
   DCHECK(shard->running_tx() != nullptr);
+
+  // The stub's own command decides, not the parent's EXEC or EVAL.
+  MemberHideScope hide_members{GetDbContext().hide_expired};
 
   // An escaping exception would skip the cleanup below and leave the EXEC reply incomplete.
   RunnableResult result;

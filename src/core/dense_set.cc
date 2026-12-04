@@ -49,7 +49,13 @@ DenseSet::IteratorBase::IteratorBase(const DenseSet* owner, bool is_end)
     if (curr_entry_->IsEmpty()) {
       Advance();
     }
+    SkipHidden();
   }
+}
+
+void DenseSet::IteratorBase::SkipHidden() {
+  while (owner_ && owner_->IsHidden(*curr_entry_))
+    AdvanceRaw();
 }
 
 void DenseSet::IteratorBase::SetExpiryTime(uint32_t ttl_sec) {
@@ -86,6 +92,11 @@ void DenseSet::IteratorBase::SetExpiryTime(uint32_t ttl_sec) {
 }
 
 void DenseSet::IteratorBase::Advance() {
+  AdvanceRaw();
+  SkipHidden();
+}
+
+void DenseSet::IteratorBase::AdvanceRaw() {
   bool step_link = false;
   DCHECK(curr_entry_);
 
@@ -777,7 +788,12 @@ DenseSet::IteratorBase DenseSet::GetRandomIterator() {
     ptr = next;
   }
 
-  return IteratorBase{(DenseSet*)this, chain_it, ptr};
+  // Past hidden members, wrapping to the start; end() only if all are hidden.
+  IteratorBase it{(DenseSet*)this, chain_it, ptr};
+  it.SkipHidden();
+  if (!it.owner_)
+    it = IteratorBase{this, false};
+  return it;
 }
 
 void* DenseSet::PopInternal() {
@@ -870,7 +886,8 @@ uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
   if (!curr->IsEmpty() && !curr->IsDisplaced()) {
     // scanning add all entries in a given chain
     while (true) {
-      cb(curr->GetObject());
+      if (!IsHidden(*curr))
+        cb(curr->GetObject());
       if (!curr->IsLink())
         break;
 
@@ -888,8 +905,8 @@ uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
     DensePtr* left_bucket = &entries[entries_idx - 1];
     ExpireIfNeeded(nullptr, left_bucket);
 
-    if (left_bucket->IsDisplaced() &&
-        left_bucket->GetDisplacedDirection() == -1) {  // left of the home bucket
+    if (left_bucket->IsDisplaced() && left_bucket->GetDisplacedDirection() == -1 &&
+        !IsHidden(*left_bucket)) {  // left of the home bucket
       cb(left_bucket->GetObject());
     }
   }
@@ -904,8 +921,8 @@ uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
   DensePtr* right_bucket = &entries[entries_idx];
   ExpireIfNeeded(nullptr, right_bucket);
 
-  if (right_bucket->IsDisplaced() &&
-      right_bucket->GetDisplacedDirection() == 1) {  // right of the home bucket
+  if (right_bucket->IsDisplaced() && right_bucket->GetDisplacedDirection() == 1 &&
+      !IsHidden(*right_bucket)) {  // right of the home bucket
     cb(right_bucket->GetObject());
   }
 
@@ -960,8 +977,17 @@ void DenseSet::CollectExpired() {
 }
 
 size_t DenseSet::SizeSlow() {
-  if (expiration_used_)
-    CollectExpired();
+  if (!expiration_used_)
+    return size_;
+
+  // A replica keeps expired members, so count only the visible ones.
+  if (MemberExpiryHides()) {
+    size_t visible = 0;
+    for (IteratorBase it{this, false}; it.owner_; it.Advance())
+      ++visible;
+    return visible;
+  }
+  CollectExpired();
   return size_;
 }
 

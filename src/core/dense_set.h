@@ -202,6 +202,12 @@ class DenseSet {
 
     void Advance();
 
+    // Moves past members a replica keeps expired but hides from reads.
+    void SkipHidden();
+
+    // One step of Advance, which may land on a hidden member.
+    void AdvanceRaw();
+
     DenseSet* owner_;
     ChainVectorIterator curr_list_;
     DensePtr* curr_entry_;
@@ -309,7 +315,7 @@ class DenseSet {
       return IteratorBase{};
 
     auto [bid, _, curr] = Find2(ptr, BucketId(ptr, cookie), cookie);
-    if (curr) {
+    if (curr && !IsHidden(*curr)) {
       return IteratorBase(this, entries_.begin() + bid, curr);
     }
     return IteratorBase{};
@@ -397,6 +403,12 @@ class DenseSet {
     // deallocate the link if it is no longer a link as it is now in an empty list
     DensePtrAllocator::resource()->deallocate(plink, sizeof(DenseLinkKey), alignof(DenseLinkKey));
     --num_links_;
+  }
+
+  // An expired member that a replica keeps but hides from reads. Write paths never check it, so
+  // they can't add a duplicate of a kept member.
+  bool IsHidden(const DensePtr& node) const {
+    return MemberExpiryHides() && node.HasTtl() && ObjExpireTime(node.GetObject()) <= time_now_;
   }
 
   // Returns true if *node was deleted.
