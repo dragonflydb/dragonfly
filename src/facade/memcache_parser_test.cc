@@ -357,4 +357,22 @@ TEST_F(MCParserTest, PendingValueNoEagerAlloc) {
   }
 }
 
+// A line holds at most max_args tokens and is never longer than such a line can be.
+TEST_F(MCParserTest, LineLimits) {
+  MemcacheParser parser(UINT32_MAX, /*max_args=*/4);
+
+  EXPECT_EQ(MemcacheParser::INPUT_PENDING, parser.Parse("get a b", &consumed_, &cmd_));
+  EXPECT_EQ(MemcacheParser::OK, parser.Parse(" c\r\n", &consumed_, &cmd_));
+  EXPECT_THAT(ToArgs(), ElementsAre("a", "b", "c"));
+  EXPECT_EQ(MemcacheParser::LINE_TOO_LONG, parser.Parse("get a b c d\r\n", &consumed_, &cmd_));
+
+  // Data pipelined after a line does not count.
+  EXPECT_EQ(MemcacheParser::OK, parser.Parse("get a\r\n" + string(2000, 'x'), &consumed_, &cmd_));
+
+  // A line without '\n' may grow up to 4 * (250 + 1) bytes.
+  EXPECT_EQ(MemcacheParser::INPUT_PENDING,
+            parser.Parse("get " + string(1000, 'a'), &consumed_, &cmd_));
+  EXPECT_EQ(MemcacheParser::LINE_TOO_LONG, parser.Parse("a", &consumed_, &cmd_));
+}
+
 }  // namespace facade

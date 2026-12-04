@@ -19,7 +19,8 @@ namespace facade {
 // then will follow up with reading the blob data directly from source.
 class MemcacheParser {
  public:
-  explicit MemcacheParser(uint32_t max_value_len = UINT32_MAX) : max_value_len_(max_value_len) {
+  explicit MemcacheParser(uint32_t max_value_len = UINT32_MAX, uint32_t max_args = UINT32_MAX)
+      : max_value_len_(max_value_len), max_args_(max_args) {
   }
 
   enum CmdType : uint8_t {
@@ -110,6 +111,7 @@ class MemcacheParser {
     BAD_INT,
     PARSE_ERROR,  // request parse error, but can continue parsing within the same connection.
     BAD_DELTA,
+    LINE_TOO_LONG,  // the command line is over the limit, the connection can not continue.
   };
 
   static bool IsStoreCmd(CmdType type) {
@@ -142,6 +144,7 @@ class MemcacheParser {
 
   uint32_t val_len_to_read_ = 0;
   uint32_t max_value_len_ = UINT32_MAX;
+  uint32_t max_args_ = UINT32_MAX;
   std::string tmp_buf_;
   int64_t last_unix_time_ = 0;
 };
