@@ -1985,9 +1985,8 @@ TEST_F(TieredStorageTest, CoolQueueDoesNotBlockUpload) {
   // UploadBudget() is slightly negative while the cool pile is large and fully reclaimable.
   const int64_t kMargin = 128 * 1024;
   pp_->at(0)->AwaitBrief([&] {
-    EngineShard* shard = EngineShard::tlocal();
-    auto& db = namespaces->GetDefaultNamespace().GetDbSlice(shard->shard_id());
-    int64_t used = max_memory_limit.load() - db.memory_budget();  // single shard
+    // memory_budget() lags until the next heartbeat, so read the current usage.
+    int64_t used = EngineShard::tlocal()->UsedMemory();  // single shard
     // UploadBudget = (max - used) - 0.5 * max = 0.5 * max - used; solve for == -kMargin.
     max_memory_limit = 2 * (used - kMargin);
   });
