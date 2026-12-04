@@ -812,7 +812,7 @@ test = [
     { name = "py", specifier = ">=1.11.0" },
     { name = "pymemcache", specifier = ">=4.0.0" },
     { name = "pyparsing", specifier = ">=3.0.9" },
-    { name = "pytest", specifier = ">=7.1.2" },
+    { name = "pytest", specifier = ">=7.1.2,<9.2.0" },
     { name = "pytest-asyncio", specifier = "==0.20.1" },
     { name = "pytest-emoji", specifier = ">=0.2.0" },
     { name = "pytest-icdiff", specifier = ">=0.9" },
