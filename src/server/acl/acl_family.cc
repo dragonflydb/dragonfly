@@ -84,6 +84,14 @@ bool HasInvalidOperandBytes(string_view operand) {
   return operand.find_first_of(string_view{" \n\r\0", 4}) != string_view::npos;
 }
 
+optional<ErrorReply> ValidateUsername(string_view username) {
+  if (username.empty())
+    return ErrorReply("Usernames can't be empty");
+  if (HasInvalidOperandBytes(username))
+    return ErrorReply("Usernames can't contain spaces, line breaks or null characters");
+  return nullopt;
+}
+
 string_view SignPrefix(Sign sign) {
   return sign == Sign::PLUS ? "+" : "-";
 }
@@ -409,11 +417,13 @@ User& AclFamily::UpsertUser(string_view username, User::UpdateRequest req,
 
 void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   string_view username = parser.Next();
+  if (auto error = ValidateUsername(username); error)
+    return cmd_cntx->SendError(*error);
+
   auto reg = registry_->GetRegistryWithWriteLock();
   auto it = reg.registry.find(username);
   const bool exists = it != reg.registry.end();
-  auto req =
-      ParseAclSetUser(username, parser.RemainingRange(), exists && it->second.Keys().all_keys);
+  auto req = ParseAclSetUser(parser.RemainingRange(), exists && it->second.Keys().all_keys);
   if (const auto* error = get_if<ErrorReply>(&req))
     return cmd_cntx->SendError(*error);
 
@@ -521,7 +531,13 @@ GenericError AclFamily::ParseAclFile(string_view path, UserRequests* requests) c
       return GenericError{std::move(error)};
     }
 
-    auto req = ParseAclSetUser(tokens[1], facade::ArgSlice{tokens}.subspan(2), false);
+    if (auto reply = ValidateUsername(tokens[1]); reply) {
+      string error = absl::StrCat("line ", i + 1, ": ", reply->ToSv());
+      LOG(WARNING) << "Error while parsing aclfile: " << error;
+      return GenericError{std::move(error)};
+    }
+
+    auto req = ParseAclSetUser(facade::ArgSlice{tokens}.subspan(2), false);
     if (const auto* reply = get_if<ErrorReply>(&req)) {
       string error = absl::StrCat("line ", i + 1, ": ", reply->ToSv());
       LOG(WARNING) << "Error while parsing aclfile: " << error;
@@ -777,14 +793,8 @@ void AclFamily::Init(facade::Listener* main_listener) {
   AddUsers(std::move(requests), &reg.registry);
 }
 
-variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(string_view username,
-                                                                    facade::ParsedArgs args,
+variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(facade::ParsedArgs args,
                                                                     bool has_all_keys) const {
-  if (username.empty())
-    return ErrorReply("Usernames can't be empty");
-  if (HasInvalidOperandBytes(username))
-    return ErrorReply("Usernames can't contain spaces or null characters");
-
   User::UpdateRequest req;
 
   for (string_view arg : args) {
@@ -811,7 +821,9 @@ variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(string_view 
       }
 
       if (HasInvalidOperandBytes(key->key))
-        return ErrorReply("Error in ACL SETUSER modifier: Syntax error");
+        return ErrorReply(
+            "Error in ACL SETUSER modifier: key patterns can't contain spaces, line breaks or null "
+            "characters");
 
       req.allow_all_keys = key->all_keys;
       req.reset_all_keys = key->reset_keys;
@@ -832,7 +844,9 @@ variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(string_view 
       }
 
       if (HasInvalidOperandBytes(channel->pattern))
-        return ErrorReply("Error in ACL SETUSER modifier: Syntax error");
+        return ErrorReply(
+            "Error in ACL SETUSER modifier: channel patterns can't contain spaces, line breaks or "
+            "null characters");
 
       req.all_channels = channel->all_channels;
       req.reset_channels = channel->reset_channels;
