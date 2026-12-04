@@ -15,12 +15,11 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "common/rapidhash.h"
-#include "core/detail/stateless_allocator.h"
 #include "core/oah_base.h"
 #include "core/oah_ptr.h"
+#include "core/ptr_vector.h"
 #include "core/simd_op.h"
 
 namespace dfly {
@@ -40,12 +39,11 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
  protected:
   using TaggedPtr = oah::TaggedPtr;
 
- private:
-  using Buckets = std::vector<TaggedPtr, StatelessAllocator<TaggedPtr>>;
-
  public:
   static constexpr std::uint32_t kShiftLog = 4;                         // TODO make template
   static constexpr std::uint32_t kDisplacementSize = (1 << kShiftLog);  // TODO check
+  // Spare slots keep a probe window starting at any home bucket in bounds.
+  using Buckets = PtrVector<TaggedPtr, kDisplacementSize - 1>;
 
   // Table grows once live entries reach capacity * kOverloadFactor (200% load, by default).
   static constexpr std::uint32_t kOverloadFactor = 2;
@@ -138,7 +136,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
         return;
       // time_now_ == 0 disables expiry (callers set it to 0 around serialization).
       const uint32_t now = owner_->time_now_;
-      for (auto num_entries = owner_->entries_.size(); bucket_ < num_entries; ++bucket_) {
+      for (auto num_entries = owner_->SlotCount(); bucket_ < num_entries; ++bucket_) {
         auto bucket = owner_->At(bucket_);
         for (uint32_t bucket_size = bucket.ElementsNum(); pos_ < bucket_size; ++pos_) {
           auto entry = bucket[pos_];
@@ -241,7 +239,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   // Like Scan, but reports each live entry as cb(Entry), so derived containers can report more
   // than the key.
   template <typename EntryCb> uint32_t ScanEntries(uint32_t cursor, const EntryCb& cb) {
-    if (entries_.empty())
+    if (!buckets_)
       return 0;
 
     uint32_t bucket_id = cursor >> (32 - capacity_log_);
@@ -260,17 +258,17 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   }
 
   bool Erase(std::string_view str) {
-    if (entries_.empty())
+    if (!buckets_)
       return false;
     const ASCIIStr key(str);
     const uint64_t hash = Hash(key.content());
     const uint32_t bid = BucketId(hash, capacity_log_);
     const uint64_t ext_hash = CalcExtHash(hash, capacity_log_);
-    const LaneMasks masks = ProbeWindowShifted(&entries_[bid], ext_hash << oah::kExtHashShift);
+    const LaneMasks masks = ProbeWindowShifted(Slots() + bid, ext_hash << oah::kExtHashShift);
 
     // Erase keeps the matched cell (to free it) and whether the hit lives in an extension vector.
     TaggedPtr* matched = nullptr;
-    TaggedPtr* base = entries_.data();
+    TaggedPtr* base = Slots();
     for (uint32_t cand_bits = masks.candidates; cand_bits; cand_bits &= cand_bits - 1) {
       TaggedPtr* cell = &base[bid + std::countr_zero(cand_bits)];
       if (Entry(*cell).KeyMatches(key.content(), key.len())) {
@@ -307,7 +305,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   }
 
   iterator Find(std::string_view member) {
-    if (entries_.empty())
+    if (!buckets_)
       return end();
     const ASCIIStr key(member);
     return Find(key.content(), key.len());
@@ -326,17 +324,17 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   // Iterator to a random live entry, or end() if empty (SPOP/SRANDMEMBER). Every live entry can be
   // returned, though not with equal probability.
   iterator GetRandomMember() {
-    if (entries_.empty() || size_ == 0)
+    if (!buckets_ || size_ == 0)
       return end();
 
     static thread_local absl::InsecureBitGen rng;
     const uint64_t random = rng();
 
     // Consume one random word from high to low: slot, main/extension selector, then position.
-    // The slot spans all of entries_, not just the home buckets: a table holds up to
+    // The slot spans all of Slots(), not just the home buckets: a table holds up to
     // kOverloadFactor entries per bucket, so displaced entries would otherwise always be shadowed
     // by an earlier live slot.
-    const uint32_t n = entries_.size();
+    const uint32_t n = SlotCount();
     const uint32_t start = static_cast<uint32_t>(((random >> 32) * n) >> 32);
     const bool pick_main = (random & (uint64_t{1} << 31)) != 0;
     const uint32_t position = static_cast<uint32_t>(random) & ((1u << 31) - 1);
@@ -366,7 +364,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   }
 
   std::uint32_t BucketCount() const {
-    return entries_.empty() ? 0 : (1 << capacity_log_);
+    return buckets_ ? 1u << capacity_log_ : 0;
   }
 
   std::uint32_t Capacity() const {
@@ -387,7 +385,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   }
 
   size_t SetMallocUsed() const {
-    return entries_.capacity() * sizeof(TaggedPtr) + ptr_vectors_alloc_used_;
+    return SlotCount() * sizeof(TaggedPtr) + ptr_vectors_alloc_used_;
   }
 
   bool ExpirationUsed() const {
@@ -397,13 +395,13 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   size_t SizeSlow();
 
  protected:
-  // Grows the table so entries_.size() >= bucket_capacity (power of 2), rehashing in place.
+  // Grows the table so SlotCount() >= bucket_capacity (power of 2), rehashing in place.
   void GrowCapacity(size_t bucket_capacity);
 
   // Grows the table once size_ crosses the overload threshold. GrowCapacity takes a
   // bucket_capacity target, so divide by kOverloadFactor to undo Reserve()'s scaling.
   void TryGrow() {
-    if (size_ >= entries_.size() * kOverloadFactor) [[unlikely]] {
+    if (size_ >= SlotCount() * kOverloadFactor) [[unlikely]] {
       size_t target = size_ + 1;
       if constexpr (kOverloadFactor > 1) {
         target = (target + kOverloadFactor - 1) / kOverloadFactor;
@@ -429,9 +427,17 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     return hash >> (64 - capacity_log);
   }
 
+  // Slot array: BucketCount() home buckets followed by the spare ones (empty if no buckets).
+  TaggedPtr* Slots() const {
+    return Buckets::RawOf(buckets_);
+  }
+  uint32_t SlotCount() const {
+    return Buckets::AllocCountOf(buckets_);
+  }
+
   // A non-owning OAHPtr over bucket slot `i`.
   OAHPtr<Entry> At(uint32_t i) {
-    return OAHPtr<Entry>(entries_[i]);
+    return OAHPtr<Entry>(Slots()[i]);
   }
 
   // Frees the blob/vector of every non-empty bucket. Used by ~OAHTable and Clear().
@@ -456,19 +462,19 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     std::array<TaggedPtr, kMixSize> old_buckets{};
     const size_t mix_size = std::min<size_t>(prev_size, old_buckets.size());
     for (size_t i = 0; i < mix_size; ++i)
-      old_buckets[i] = std::exchange(entries_[i], 0);
+      old_buckets[i] = std::exchange(Slots()[i], 0);
 
     if constexpr (kShrink) {
       for (uint32_t bucket_id = 0; bucket_id < mix_size; ++bucket_id)
         RedistributeBucket<true>(old_buckets[bucket_id], bucket_id, prev_capacity_log);
       for (uint32_t bucket_id = mix_size; bucket_id < prev_size; ++bucket_id) {
-        TaggedPtr slot = std::exchange(entries_[bucket_id], 0);
+        TaggedPtr slot = std::exchange(Slots()[bucket_id], 0);
         RedistributeBucket<true>(slot, bucket_id, prev_capacity_log);
       }
     } else {
       for (uint32_t bucket_id = prev_size; bucket_id > mix_size;) {
         --bucket_id;
-        TaggedPtr slot = std::exchange(entries_[bucket_id], 0);
+        TaggedPtr slot = std::exchange(Slots()[bucket_id], 0);
         RedistributeBucket<false>(slot, bucket_id, prev_capacity_log);
       }
       for (uint32_t bucket_id = mix_size; bucket_id > 0;) {
@@ -509,15 +515,15 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   // point if full. SIMD over EntryWide strides.
   uint32_t FindEmptyAround(uint32_t bid) {
     // Strides scanned in order, so the first empty found is the lowest-index one. In
-    // bounds thanks to entries_' kDisplacementSize-1 slack past BucketCount.
+    // bounds thanks to the kDisplacementSize-1 spare slots past BucketCount.
     for (uint32_t off = 0; off < kDisplacementSize; off += EntryWide::kLanes) {
-      const EntryWide data = EntryWide::Load(&entries_[bid + off]);
+      const EntryWide data = EntryWide::Load(Slots() + (bid + off));
       if (uint32_t empties = (data == uint64_t(0)).GetMSBs())
         return bid + off + std::countr_zero(empties);
     }
     // TODO: add expiration logic.
     const uint32_t ext = GetExtensionPoint(bid);
-    assert(ext < entries_.size());
+    assert(ext < SlotCount());
     return ext;
   }
 
@@ -554,7 +560,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   // EntryWide::kLanes plus a scalar tail for the < kLanes trailing buckets.
   iterator ScanRange(uint32_t lo, uint32_t hi, uint32_t position) {
     for (; lo + EntryWide::kLanes <= hi; lo += EntryWide::kLanes) {
-      const EntryWide data = EntryWide::Load(&entries_[lo]);
+      const EntryWide data = EntryWide::Load(Slots() + lo);
       uint32_t used = (~(data == uint64_t(0))).GetMSBs();
       while (used) {
         const uint32_t b = lo + std::countr_zero(used);
@@ -564,7 +570,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
       }
     }
     for (; lo < hi; ++lo) {
-      if (entries_[lo] == 0)
+      if (Slots()[lo] == 0)
         continue;
       if (auto it = PickFromBucket(lo, position); it != end())
         return it;
@@ -649,11 +655,11 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     const uint32_t shift = 64 - part;
     const uint64_t target = bucket_id & ((uint64_t{1} << part) - 1);
 
-    const TaggedPtr* base = &entries_[bucket_id];
+    const TaggedPtr* base = Slots() + bucket_id;
     // Prefetch every window slot's blob to overlap the loads with the SIMD mask below (an empty
     // slot prefetches null, a no-op).
     for (uint32_t i = 0; i < kDisplacementSize; ++i)
-      oah::PrefetchRead(reinterpret_cast<const char*>(base[i] & ~oah::kTagMask));
+      __builtin_prefetch(reinterpret_cast<const char*>(base[i] & ~oah::kTagMask), 0, 1);
 
     uint32_t vec_mask = 0;
     uint32_t cand = ScanWindowMask(base, target, shift, &vec_mask);
@@ -733,7 +739,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     return nullptr;
   }
 
-  // Probes for an already-encoded query key (content bytes + logical length); assumes entries_ is
+  // Probes for an already-encoded query key (content bytes + logical length); assumes the table is
   // non-empty. Overload so OAHMap's insert path doesn't re-encode.
   iterator Find(std::string_view content, uint32_t len) {
     const uint64_t hash = Hash(content);
@@ -747,9 +753,9 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   template <bool Expire>
   iterator FindInternal(uint32_t bid, std::string_view content, uint32_t len, uint64_t hash) {
     const uint64_t ext_hash = CalcExtHash(hash, capacity_log_);
-    const LaneMasks masks = ProbeWindowShifted(&entries_[bid], ext_hash << oah::kExtHashShift);
+    const LaneMasks masks = ProbeWindowShifted(Slots() + bid, ext_hash << oah::kExtHashShift);
 
-    TaggedPtr* base = entries_.data();
+    TaggedPtr* base = Slots();
     for (uint32_t cand_bits = masks.candidates; cand_bits; cand_bits &= cand_bits - 1) {
       const uint32_t bucket_id = bid + std::countr_zero(cand_bits);
       Entry e(base[bucket_id]);
@@ -853,7 +859,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   std::uint32_t size_ = 0;  // number of elements in the set.
   std::uint32_t time_now_ = 0;
   bool expiration_used_ = false;
-  Buckets entries_;
+  TaggedPtr buckets_ = 0;  // Buckets-encoded slot array; 0 when the table has no buckets.
 };
 
 }  // namespace dfly
