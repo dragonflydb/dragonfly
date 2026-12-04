@@ -24,7 +24,7 @@ test = [
   "psutil>=5.9.5",
   "py>=1.11.0",
   "pyparsing>=3.0.9",
-  "pytest>=7.1.2",
+  "pytest>=7.1.2,<9.2.0",  # 9.2 breaks pytest-asyncio 0.20.1
   "pytest-asyncio==0.20.1",
   "pytest-emoji>=0.2.0",
   "pytest-icdiff>=0.9",
