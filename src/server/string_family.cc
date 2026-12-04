@@ -1165,10 +1165,8 @@ OpStatus SetCmd::DeleteExpiredKey(string_view key, DbSlice::ItAndUpdater* it_upd
   auto& db_slice = op_args_.GetDbSlice();
   it_upd->post_updater.Run();  // finalize memory accounting before the delete
 
-  DbSlice::ExpireParams past{TimeUnit::MSEC, -1, op_args_.db_cntx.time_now_ms, /*cap=*/true};
-  auto res = db_slice.UpdateExpire(op_args_.db_cntx, it_upd->it, past);
-  RETURN_ON_BAD_STATUS(res);
-  DCHECK_EQ(*res, -1);
+  db_slice.DelAtomic(op_args_.db_cntx, it_upd->it.GetInnerIt());
+  db_slice.GetDBTable(op_args_.db_cntx.db_index)->stats.events.expired_keys++;
 
   // SET is NO_AUTOJOURNAL: journal the delete explicitly or the replica keeps the key forever.
   if (op_args_.shard->journal()) {

@@ -1025,11 +1025,14 @@ OpResult<vector<long>> OpFieldExpire(const OpArgs& op_args, string_view key, uin
       if (missing.size() > 1)
         RecordJournal(op_args, "SREM"sv, missing);
     }
-    // FIELDEXPIRE is NO_AUTOJOURNAL because the hash branch above journals its own effect.
-    string ttl = absl::StrCat(ttl_sec);
-    absl::InlinedVector<std::string_view, 6> args{key, ttl};
-    args.insert(args.end(), values.begin(), values.end());
-    RecordJournal(op_args, "FIELDEXPIRE"sv, args);
+    // FIELDEXPIRE is NO_AUTOJOURNAL because the hash branch above journals its own effect. SADDEX
+    // re-adds an updated member that a lagging replica already expired.
+    absl::InlinedVector<string_view, 4> changed;
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (result[i] > 0)
+        changed.push_back(values[i]);
+    }
+    SetFamily::JournalMemberTtl(op_args, key, ttl_sec, changed);
   }
   return result;
 }

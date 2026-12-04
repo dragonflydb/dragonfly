@@ -1450,8 +1450,9 @@ OpResult<int64_t> DbSlice::UpdateExpire(const Context& cntx, Iterator prime_it,
     return OpStatus::SKIPPED;
   }
 
-  // Delete an already expired key; the caller emits the event after journaling.
-  if (rel_msec <= 0) {
+  // Delete an already expired key; the caller emits the event after journaling. As in Valkey, a
+  // replica or AOF replay keeps it with its past deadline until the master's DEL.
+  if (rel_msec <= 0 && AllowExpiredDeletions()) {
     DelAtomic(cntx, prime_it.GetInnerIt());
     db_arr_[cntx.db_index]->stats.events.expired_keys++;
     return -1;
