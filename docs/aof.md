@@ -451,25 +451,28 @@ everything after the first hole, so writing on is pointless.
   without the data ("fsyncgate", PostgreSQL 2018).
 - **Recovery.** A successful checkpoint whose cut is *after* the failure, because its base comes
   from memory. Its rotation continues the log in a fresh segment, and its commit makes the broken
-  segment garbage. Until it commits, `durable_lsn` does not advance past the broken segment.
+  segment garbage. Until it commits, `durable_lsn` does not advance past the broken segment. The
+  checkpoint fiber notices the failure and takes that checkpoint on its own, retrying every
+  second.
 - **Spare failure.** A spare that fails to open means the disk is failing, as above, and is not
   retried. The shard's log goes on in the active segment, but every later checkpoint fails before
   its cut, so only a restart recovers.
-- **Clients.** The server keeps serving reads and writes. Writes accepted while the log is
-  stopped are lost if the server restarts before a checkpoint. `INFO persistence` reports the
-  failure as `aof_last_write_status:err` until a checkpoint clears it.
+- **Clients.** Like Valkey's `MISCONF`, a master rejects client writes with `-MISCONF Errors
+  writing to the AOF file` while any shard's log has failed, and keeps serving reads. It never
+  exits. A replica keeps applying its master's stream, since its data must follow the master, and
+  logs an error. `INFO persistence` reports the failure as `aof_last_write_status:err` until a
+  checkpoint clears it.
 
 **Possible directions.**
-- Schedule a checkpoint right after a failure, or right after the one in progress, instead of
-  waiting for the next trigger.
-- Stricter error policies: reject writes until a checkpoint clears the state (like Redis's
-  `MISCONF`), or exit.
+- Back off between recovery checkpoints, so a persistent failure does not run full snapshots
+  back to back.
+- Exit instead of rejecting writes, at least under `always`.
 - Retry a failed spare, for example on the next checkpoint, so freeing disk space can recover the
   log without a restart.
 
 **Open edge cases.**
-- Which error policies to offer (keep serving, reject writes, exit), and which one is the
-  default under `always`, where serving writes that cannot become durable breaks the contract.
+- Whether to offer exiting as a policy, and whether it is the default under `always`, where a
+  write already acknowledged cannot become durable.
 - Should backpressure ever give up (for example after a timeout) instead of stalling the shard?
 - Unsynced data that already left AOF's buffers sits in the page cache, and is bounded only by
   the kernel's dirty-page throttling (`vm.dirty_*`, cgroup writeback). Decide whether that is

@@ -23,6 +23,17 @@ namespace dfly {
 
 using namespace std;
 
+namespace {
+
+// Streamers whose log failed, see AofLogFailed().
+atomic_uint32_t failed_streamers{0};
+
+}  // namespace
+
+bool AofLogFailed() {
+  return failed_streamers.load(memory_order_relaxed) > 0;
+}
+
 AofStreamer::AofStreamer(string dir, uint32_t shard_id, uint32_t shard_count)
     : dir_(std::move(dir)),
       shard_id_(shard_id),
@@ -59,6 +70,11 @@ error_code AofStreamer::Shutdown() {
     error_code discard_ec = standby_->Discard();
     LOG_IF(WARNING, discard_ec) << "Failed to remove the AOF spare: " << discard_ec.message();
   }
+
+  // The shard stops logging anyway.
+  if (counted_failed_)
+    failed_streamers.fetch_sub(1, memory_order_relaxed);
+  counted_failed_ = false;
   return retired_ec_ ? retired_ec_ : ec;
 }
 
@@ -101,6 +117,7 @@ void AofStreamer::PrepareSpare(uint64_t seq) {
         // Durability stays before the old segment's tail, which may be lost.
         if (!retired_ec_)
           retired_ec_ = ec;
+        UpdateFailed();
       } else if (!retired_ec_) {
         prev_durable_lsn_ = max(prev_durable_lsn_, standby_->DurableLsn());
       }
@@ -129,6 +146,7 @@ void AofStreamer::OnCheckpoint(uint64_t cut_lsn) {
   LOG_IF(INFO, retired_ec_) << "AOF checkpoint at lsn " << cut_lsn << " ends the failed state of "
                             << "shard " << shard_id_;
   retired_ec_.clear();
+  UpdateFailed();
   prev_durable_lsn_ = max(prev_durable_lsn_, cut_lsn - 1);
 
   // GC deletes the segments before the cut's, which is the active one.
@@ -174,6 +192,25 @@ void AofStreamer::ThrottleIfNeeded() {
 
 void AofStreamer::Seal() {
   active_->Seal();
+  UpdateFailed();
+}
+
+bool AofStreamer::WriteOk() const {
+  return !active_->error() && !retired_ec_ && !(Retiring() && standby_->error());
+}
+
+void AofStreamer::UpdateFailed() {
+  bool failed = !WriteOk();
+  if (failed == counted_failed_)
+    return;
+  counted_failed_ = failed;
+  if (failed) {
+    LOG(ERROR) << "AOF shard " << shard_id_ << " cannot log writes until a checkpoint succeeds";
+    failed_streamers.fetch_add(1, memory_order_relaxed);
+  } else {
+    LOG(INFO) << "AOF shard " << shard_id_ << " logs writes again";
+    failed_streamers.fetch_sub(1, memory_order_relaxed);
+  }
 }
 
 AofStats AofStreamer::GetStats() const {
@@ -192,7 +229,7 @@ AofStats AofStreamer::GetStats() const {
     st.fsync += standby_->fsync_stats();
   }
   st.throttle_usec = throttle_usec_;
-  st.write_ok = !active_->error() && !retired_ec_ && !(Retiring() && standby_->error());
+  st.write_ok = WriteOk();
   return st;
 }
 

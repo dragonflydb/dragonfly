@@ -55,6 +55,7 @@ extern "C" {
 #include "server/generic_family.h"
 #include "server/hset_family.h"
 #include "server/http_api.h"
+#include "server/journal/aof_streamer.h"
 #include "server/multi_command_squasher.h"
 #include "server/namespaces.h"
 #include "server/script_mgr.h"
@@ -1415,6 +1416,17 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
 
   if (!etl.is_master && is_write_cmd && !dfly_cntx.is_replicating)
     return ErrorReply{"-READONLY You can't write against a read only replica."};
+
+  // A shard's AOF failed, so a write would not be logged until a checkpoint supersedes the failed
+  // segment. A replica still applies its master's stream, as data must follow the master.
+  if (is_write_cmd && AofLogFailed()) {
+    if (!dfly_cntx.is_replicating) {
+      return ErrorReply{
+          "-MISCONF Errors writing to the AOF file: writes are rejected until a checkpoint "
+          "succeeds"};
+    }
+    LOG_EVERY_T(ERROR, 10) << "Replica applies writes that its AOF cannot log";
+  }
 
   if (multi_active) {
     if (cmd_name == "WATCH" || cmd_name == "FLUSHALL" || cmd_name == "FLUSHDB" ||
