@@ -634,6 +634,9 @@ TEST(MultiShardExecution, EndOfLogWakeup) {
   exe.RemoveFlow();
   flow0.Join();
   EXPECT_EQ(applied, 1);
+
+  // flow1's log lacks the command that ran without it.
+  EXPECT_TRUE(exe.RanWithoutAllFlows());
 }
 
 TEST(MultiShardExecution, MoveThenFlushall) {
@@ -664,6 +667,9 @@ TEST(MultiShardExecution, MoveThenFlushall) {
   for (auto& fb : fibers)
     fb.Join();
   EXPECT_EQ(global_applies, 1);
+
+  // Both flows reached FLUSHALL before either left.
+  EXPECT_FALSE(exe.RanWithoutAllFlows());
 }
 
 TEST(MultiShardExecution, AliasCommandsAreGlobal) {

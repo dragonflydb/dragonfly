@@ -89,7 +89,7 @@ error_code ReplayChain(string_view dir, ShardId sid, AofManifest::Cut cut, Servi
 }  // namespace
 
 error_code ReplayAof(string_view dir, const AofManifest& manifest, Service* service,
-                     const atomic_bool* cancel, vector<AofResume>* resume) {
+                     const atomic_bool* cancel, vector<AofResume>* resume, bool* needs_checkpoint) {
   uint32_t shard_count = shard_set->size();
 
   // TODO: replay into a different shard count.
@@ -106,16 +106,16 @@ error_code ReplayAof(string_view dir, const AofManifest& manifest, Service* serv
                               &max_txids[sid]);
 
     // A chain that ended, cleanly or torn, never reaches another barrier: stop counting it, so
-    // longer chains can run a global command it lacks.
-    // TODO: that global command then exists only in the longer chains, and resuming the logs as
-    // they are breaks a later restart. For example, with shards A and B:
+    // longer chains can run a global command it lacks. That command then exists only in the
+    // longer chains, and resuming the logs as they are breaks a later restart. For example, with
+    // shards A and B:
     //   Run 1: FLUSHALL G1 reaches B's log but not A's (A's log just ends before it). Crash.
     //   Restart 1: A ends and leaves; B runs G1 alone. Both logs resume.
-    //   Run 2: new writes, then FLUSHALL G2 is logged on both shards. Crash.
-    //   Restart 2: A's first global command is G2, B's is G1. Their txids differ, so the round
-    //   is cancelled (kOutOfOrder) and startup fails until the files are fixed by hand. Without
-    //   G2, A would end and leave, and B would run G1 alone after run 2's writes, erasing them.
-    // Fix: checkpoint in LOADING after restart 1, see "Resuming the log" in docs/aof.md.
+    //   Run 2: new writes. Crash.
+    //   Restart 2: A replays run 2's writes and leaves; B runs G1 alone, erasing them. Had run 2
+    //   logged FLUSHALL G2 on both shards, A would meet G2 and B G1: their txids differ, so the
+    //   round is cancelled (kOutOfOrder) and startup fails.
+    // needs_checkpoint makes restart 1 checkpoint in LOADING, so no later replay reaches G1.
     if (!errors[sid]) {
       mse->RemoveFlow();
     } else {
@@ -135,6 +135,8 @@ error_code ReplayAof(string_view dir, const AofManifest& manifest, Service* serv
     if (ec)
       return ec;
   }
+
+  *needs_checkpoint = mse->RanWithoutAllFlows();
 
   // MultiShardExecution checks that shards meet the same global command by comparing txids.
   // Txids must not repeat across restarts, or shards that diverged at a crash pass that check: in
