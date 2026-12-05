@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import struct
 
 import async_timeout
 import pytest
@@ -675,3 +676,51 @@ async def test_replicaof_cancels_aof_restore(df_factory: DflyInstanceFactory, tm
     await client.connection_pool.disconnect()
     node.stop()
     assert node.is_in_logs("AOF restore cancelled by REPLICAOF")
+
+
+def plant_mismatched_shard_count_segment(aof_dir, shard_id: int, shard_count: int):
+    # A header-only segment past the chain's last one, stamped with another shard count: what a
+    # start with a new shard count leaves when it crashes before its checkpoint commits.
+    seqs = [int(p.stem.split("-")[2]) for p in aof_dir.glob(f"appendonly-{shard_id}-*.aof")]
+    seq = max(seqs) + 1
+    hdr = b"DFAOF1" + struct.pack("<IIQQ", shard_id, shard_count, seq, 1)
+    hdr += b"\0" * (60 - len(hdr))
+    (aof_dir / f"appendonly-{shard_id}-{seq}.aof").write_bytes(hdr + struct.pack("<I", crc32c(hdr)))
+
+
+@pytest.mark.exclude_epoll
+async def test_replay_into_different_shard_count(df_factory: DflyInstanceFactory, tmp_path):
+    def create(shards):
+        return df_factory.create(aof=True, dir=str(tmp_path), proactor_threads=4, num_shards=shards)
+
+    df = create(4)
+    await start_and_wait_available_async(df)
+    client = df.client()
+    # A global command in the log, so the chains still meet at the barrier.
+    await SeederV2(key_target=10_000).run(client, target_deviation=0.1)
+    await client.flushall()
+    seeder = SeederV2(key_target=20_000)
+    await seeder.run(client, target_deviation=0.1)
+    before = await SeederV2.capture(client)
+    df.stop()
+
+    # An earlier change to 3 shards crashed before its checkpoint committed.
+    plant_mismatched_shard_count_segment(tmp_path, 0, 3)
+
+    # Fewer shards, then more: each start replays the old chains, then a checkpoint replaces them.
+    for shards in (2, 3):
+        df = create(shards)
+        await start_and_wait_available_async(df)
+        client = df.client()
+        assert await SeederV2.capture(client) == before
+        assert f"shard_count {shards}\n" in read_manifest(tmp_path)
+        assert all(int(p.name.split("-")[1]) < shards for p in tmp_path.glob("appendonly-*-*.aof"))
+
+        # The new chains log what comes next.
+        await client.set(f"after:{shards}", 1)
+        before = await SeederV2.capture(client)
+        df.stop()
+
+    df = create(3)
+    await start_and_wait_available_async(df)
+    assert await SeederV2.capture(df.client()) == before
