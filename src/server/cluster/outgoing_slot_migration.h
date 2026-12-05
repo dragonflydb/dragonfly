@@ -4,11 +4,13 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 
 #include "server/cluster/cluster_defs.h"
 #include "server/execution_state.h"
 #include "server/protocol_client.h"
 #include "server/transaction.h"
+#include "server/version.h"
 
 namespace dfly {
 
@@ -118,6 +120,9 @@ class OutgoingMigration : private ProtocolClient {
   MigrationState state_ ABSL_GUARDED_BY(state_mu_) = MigrationState::C_CONNECTING;
 
   boost::intrusive_ptr<Transaction> tx_;
+
+  // The target's version, registered with DflyCmd while this migration exists.
+  std::optional<DflyVersion> target_version_;
 
   // when migration is finished we need to store number of migrated keys
   // because new request can add or remove keys and we get incorrect statistic

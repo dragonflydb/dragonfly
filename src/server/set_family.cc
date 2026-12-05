@@ -25,6 +25,7 @@ extern "C" {
 #include "server/conn_context.h"
 #include "server/container_utils.h"
 #include "server/db_slice.h"
+#include "server/dflycmd.h"
 #include "server/engine_shard_set.h"
 #include "server/error.h"
 #include "server/journal/journal.h"
@@ -634,7 +635,27 @@ OpResult<uint32_t> OpAddEx(const OpArgs& op_args, string_view key, uint32_t ttl_
     CHECK(IsDenseEncoding(co));
   }
 
-  return StringSetWrapper{co, op_args.db_cntx}.Add(vals, ttl_sec, keepttl);
+  // Sets the container clock, so the KEEPTTL check below sees members that just expired as absent.
+  StringSetWrapper ss{co, op_args.db_cntx};
+
+  // KEEPTTL gives the deadline only to new members; a replica must not re-decide which ones.
+  vector<string_view> changed;
+  if (op_args.shard->journal()) {
+    VisitSet(co.RObjPtr(), [&](auto* s) {
+      for (string_view val : EntriesRange(vals)) {
+        if (!keepttl || !s->Contains(val))
+          changed.push_back(val);
+      }
+    });
+  }
+
+  uint32_t res = ss.Add(vals, ttl_sec, keepttl);
+
+  // Finish mutation accounting before journaling, which may suspend.
+  add_res.post_updater.Run();
+  if (op_args.shard->journal())
+    SetFamily::JournalMemberTtl(op_args, key, ttl_sec, changed);
+  return res;
 }
 
 OpResult<uint32_t> OpRem(const OpArgs& op_args, string_view key, const ParsedArgs& vals,
@@ -1595,19 +1616,46 @@ void CmdSScan(CmdArgParser parser, CommandContext* cmd_cntx) {
   }
 }
 
-// Syntax: saddex key [KEEPTTL] ttl_sec member [member...]
+// Syntax: saddex key [KEEPTTL] (ttl_sec | PXAT unix-ms) member [member...]
 void CmdSAddEx(CmdArgParser parser, CommandContext* cmd_cntx) {
   const std::string_view key = parser.Next<std::string_view>();
   const bool keepttl = parser.Check("KEEPTTL");
-  const uint32_t ttl_sec = parser.Next<FInt<uint32_t{1}, uint32_t{kMaxExpireDeadlineSec}>>();
+  uint32_t ttl_sec = 0;
+  optional<uint64_t> at_ms;
+
+  // PXAT <unix-ms> sets an absolute deadline, as the journal records it.
+  if (parser.Check("PXAT"))
+    at_ms = parser.Next<uint64_t>();
+  else
+    ttl_sec = parser.Next<FInt<uint32_t{1}, uint32_t{kMaxExpireDeadlineSec}>>();
   ParsedArgs vals = parser.RemainingRange(WrongNumArgsError("SADDEX"));
 
   if (auto err = parser.TakeError(); err) {
     return cmd_cntx->SendError(err.MakeReply());
   }
 
-  auto cb = [&](Transaction* t, EngineShard* shard) {
-    return OpAddEx(t->GetOpArgs(shard), key, ttl_sec, vals, keepttl);
+  auto cb = [&](Transaction* t, EngineShard* shard) -> OpResult<uint32_t> {
+    OpArgs op_args = t->GetOpArgs(shard);
+    uint32_t ttl = at_ms ? MemberTtlUntil(*at_ms, op_args.db_cntx.time_now_ms) : ttl_sec;
+    if (ttl > 0)
+      return OpAddEx(op_args, key, ttl, vals, keepttl);
+
+    // A passed deadline adds nothing and deletes the members, as HSETEX does; KEEPTTL keeps them.
+    if (keepttl) {
+      OpStatus status = op_args.GetDbSlice().FindReadOnly(op_args.db_cntx, key, OBJ_SET).status();
+      return status == OpStatus::WRONG_TYPE ? OpResult<uint32_t>{status} : 0u;
+    }
+    OpStatus status = OpRem(op_args, key, vals, false).status();
+    if (status == OpStatus::WRONG_TYPE)
+      return status;
+
+    // Even if nothing live was removed: a replica with a slower clock may still hold the members.
+    if (op_args.shard->journal()) {
+      vector<string_view> args{key};
+      args.insert(args.end(), vals.begin(), vals.end());
+      RecordJournal(op_args, "SREM"sv, args);
+    }
+    return 0u;
   };
 
   OpResult<uint32_t> result = cmd_cntx->tx()->ScheduleSingleHopT(std::move(cb));
@@ -1709,6 +1757,9 @@ using CI = CommandId;
 
 void SetFamily::Register(CommandRegistry* registry) {
   registry->StartFamily(acl::SET);
+
+  // SADDEX journals its effect with an absolute deadline.
+  constexpr auto kAddExOpts = CO::JOURNALED | CO::FAST | CO::DENYOOM | CO::NO_AUTOJOURNAL;
   *registry << CI{"SADD", CO::JOURNALED | CO::FAST | CO::DENYOOM, -3, 1, 1}.HFUNC(SAdd)
             << CI{"SDIFF", CO::READONLY, -2, 1, -1}.HFUNC(SDiff)
             << CI{"SDIFFSTORE",
@@ -1735,7 +1786,29 @@ void SetFamily::Register(CommandRegistry* registry) {
                   -1}
                    .HFUNC(SUnionStore)
             << CI{"SSCAN", CO::READONLY, -3, 1, 1}.HFUNC(SScan)
-            << CI{"SADDEX", CO::JOURNALED | CO::FAST | CO::DENYOOM, -4, 1, 1}.HFUNC(SAddEx);
+            << CI{"SADDEX", kAddExOpts, -4, 1, 1}.HFUNC(SAddEx);
+}
+
+void SetFamily::JournalMemberTtl(const OpArgs& op_args, string_view key, uint32_t ttl_sec,
+                                 absl::Span<const string_view> members) {
+  if (members.empty())
+    return;
+
+  string ttl;
+  vector<string_view> args{key};
+  string_view cmd = "SADDEX";
+  if (ttl_sec == 0) {
+    cmd = "SREM";
+  } else if (DflyCmd::GetMinReplicaVersion() < DflyVersion::VER8) {
+    // Replicas before VER8 can't parse the PXAT form.
+    ttl = absl::StrCat(ttl_sec);
+    args.push_back(ttl);
+  } else {
+    ttl = absl::StrCat(MemberDeadlineMs(ttl_sec, op_args.db_cntx.time_now_ms));
+    args.insert(args.end(), {"PXAT", ttl});
+  }
+  args.insert(args.end(), members.begin(), members.end());
+  RecordJournal(op_args, cmd, args);
 }
 
 uint32_t SetFamily::MaxIntsetEntries() {
