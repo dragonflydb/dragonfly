@@ -34,7 +34,7 @@ template <class T> class PtrVector {
   static constexpr size_t kSizeMask = 0x7FFULL;
   static constexpr size_t kLogModeBit = 1ULL << 63;
   static constexpr size_t kSizeFieldMask = (kSizeMask << kSizeShift) | kLogModeBit;
-  static constexpr size_t kLinearMax = 128;
+  static constexpr size_t kLinearMax = 1024;
 
  public:
   static TaggedPtr Create(size_t count) {
@@ -55,6 +55,21 @@ template <class T> class PtrVector {
         raw[i].~T();
     }
     zfree(raw);
+  }
+
+  // Tags `raw`, an array of `count` elements; at/above kLinearMax `count` must be a power of two.
+  // The tag bits of `raw` are kept.
+  static TaggedPtr Wrap(TaggedPtr raw, size_t count) {
+    return EncodeSize(raw, count);
+  }
+
+  static T* RawOf(TaggedPtr tagged_ptr) {
+    return reinterpret_cast<T*>(tagged_ptr & ~oah::kTagMask);
+  }
+
+  static size_t SizeOf(TaggedPtr tagged_ptr) {
+    const uint64_t field = (tagged_ptr >> kSizeShift) & kSizeMask;
+    return (tagged_ptr & kLogModeBit) ? (size_t(1) << field) : size_t(field);
   }
 
   explicit PtrVector(TaggedPtr& slot) : slot_(&slot) {
@@ -115,15 +130,6 @@ template <class T> class PtrVector {
   }
 
  private:
-  static T* RawOf(TaggedPtr tagged_ptr) {
-    return reinterpret_cast<T*>(tagged_ptr & ~oah::kTagMask);
-  }
-
-  static size_t SizeOf(TaggedPtr tagged_ptr) {
-    const uint64_t field = (tagged_ptr >> kSizeShift) & kSizeMask;
-    return (tagged_ptr & kLogModeBit) ? (size_t(1) << field) : size_t(field);
-  }
-
   // Stores `count` literally below kLinearMax, else its base-2 log; always sets kVectorBit.
   static TaggedPtr EncodeSize(TaggedPtr tagged_ptr, size_t count) {
     const bool log_mode = count >= kLinearMax;

@@ -68,7 +68,9 @@ inline constexpr size_t kExtHashShiftedMask = kExtHashMask << kExtHashShift;
 inline constexpr size_t kLowTagMask = 7;
 inline constexpr size_t kTagMask = kExtHashShiftedMask | kLowTagMask;
 
-inline void PrefetchRead(const void* ptr) noexcept {
+// Always inlined: GCC infers that a wrapper of __builtin_prefetch is const and deletes calls to it
+// that are not inlined early.
+[[gnu::always_inline]] inline void PrefetchRead(const void* ptr) noexcept {
   __builtin_prefetch(ptr, 0, 1);
 }
 

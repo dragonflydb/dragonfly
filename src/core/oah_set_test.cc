@@ -302,21 +302,21 @@ TEST_F(OAHSetTest, PtrVectorLinearThenDouble) {
   vp[0] = 1;
   vp[1] = 2;
 
-  // Linear growth (+2 elements) up to and including kLinearMax (128); sizes stay even.
-  for (size_t expected = 4; expected <= 128; expected += 2) {
+  // Linear growth (+2 elements) up to and including kLinearMax (1024); sizes stay even.
+  for (size_t expected = 4; expected <= 1024; expected += 2) {
     const size_t prev = vp.Size();
     vp.Grow();
     EXPECT_EQ(vp.Size(), expected);
     EXPECT_EQ(vp[0], 1);     // existing elements preserved across reallocation
     EXPECT_EQ(vp[prev], 0);  // newly added slots are default-constructed
   }
-  EXPECT_EQ(vp.Size(), 128u);
+  EXPECT_EQ(vp.Size(), 1024u);
 
   // At/above kLinearMax the vector switches to doubling (log-mode encoding).
   vp.Grow();
-  EXPECT_EQ(vp.Size(), 256u);
+  EXPECT_EQ(vp.Size(), 2048u);
   vp.Grow();
-  EXPECT_EQ(vp.Size(), 512u);
+  EXPECT_EQ(vp.Size(), 4096u);
   EXPECT_EQ(vp[0], 1);
   EXPECT_EQ(vp[1], 2);
 
