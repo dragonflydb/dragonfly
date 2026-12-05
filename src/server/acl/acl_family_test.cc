@@ -718,6 +718,9 @@ TEST_F(AclFamilyTest, TestDryRun) {
   resp = Run("ACL DRYRUN default SELECT 5");
   EXPECT_THAT(resp, "OK");
 
+  resp = Run("ACL DRYRUN default FLUSHALL");
+  EXPECT_THAT(resp, "OK");
+
   // A user pinned to a single db can SELECT into it, but never leave it via MOVE/SELECT.
   resp = Run("ACL SETUSER db-user +@all $2");
   EXPECT_THAT(resp, "OK");
@@ -728,8 +731,17 @@ TEST_F(AclFamilyTest, TestDryRun) {
   resp = Run("ACL DRYRUN db-user SELECT 3");
   EXPECT_THAT(resp, "This user has no permissions to run the 'SELECT' command");
 
+  resp = Run("ACL DRYRUN db-user SELECT -0");
+  EXPECT_THAT(resp, "This user has no permissions to run the 'SELECT' command");
+
   resp = Run("ACL DRYRUN db-user MOVE key 3");
   EXPECT_THAT(resp, "This user has no permissions to run the 'MOVE' command");
+
+  resp = Run("ACL DRYRUN db-user FLUSHALL");
+  EXPECT_THAT(resp, "This user has no permissions to run the 'FLUSHALL' command");
+
+  resp = Run("ACL DRYRUN db-user FLUSHDB");
+  EXPECT_THAT(resp, "OK");
 
   resp = Run("ACL DRYRUN db-user MULTI");
   EXPECT_THAT(resp, "OK");
