@@ -302,21 +302,21 @@ TEST_F(OAHSetTest, PtrVectorLinearThenDouble) {
   vp[0] = 1;
   vp[1] = 2;
 
-  // Linear growth (+2 elements) up to and including kLinearMax (128); sizes stay even.
-  for (size_t expected = 4; expected <= 128; expected += 2) {
+  // Linear growth (+2 elements) up to and including kLinearMax (1024); sizes stay even.
+  for (size_t expected = 4; expected <= 1024; expected += 2) {
     const size_t prev = vp.Size();
     vp.Grow();
     EXPECT_EQ(vp.Size(), expected);
     EXPECT_EQ(vp[0], 1);     // existing elements preserved across reallocation
     EXPECT_EQ(vp[prev], 0);  // newly added slots are default-constructed
   }
-  EXPECT_EQ(vp.Size(), 128u);
+  EXPECT_EQ(vp.Size(), 1024u);
 
   // At/above kLinearMax the vector switches to doubling (log-mode encoding).
   vp.Grow();
-  EXPECT_EQ(vp.Size(), 256u);
+  EXPECT_EQ(vp.Size(), 2048u);
   vp.Grow();
-  EXPECT_EQ(vp.Size(), 512u);
+  EXPECT_EQ(vp.Size(), 4096u);
   EXPECT_EQ(vp[0], 1);
   EXPECT_EQ(vp[1], 2);
 
@@ -363,6 +363,23 @@ TEST_F(OAHSetTest, PtrVectorDestroysAllElements) {
 
   PtrVector<LiveCounter>::Destroy(vec.Release());
   EXPECT_EQ(LiveCounter::live, 0);  // every slot, empty or moved-from, was destroyed
+}
+
+TEST_F(OAHSetTest, PtrVectorSpareElements) {
+  using Vec = PtrVector<LiveCounter, 3>;
+  LiveCounter::live = 0;
+  uint64_t slot = Vec::Create(4);
+  Vec vec(slot);
+  EXPECT_EQ(LiveCounter::live, 7);  // spare slots are constructed too
+
+  vec.Raw()[6].v = 2;  // last spare slot
+  vec.Resize(2048);    // log-mode size
+  EXPECT_EQ(vec.Size(), 2048u);
+  EXPECT_EQ(Vec::AllocCountOf(slot), 2051u);
+  EXPECT_EQ(vec[6].v, 2u);
+
+  Vec::Destroy(vec.Release());
+  EXPECT_EQ(LiveCounter::live, 0);
 }
 
 TEST_F(OAHSetTest, OAHEntryTest) {
@@ -1167,7 +1184,7 @@ TEST_F(OAHSetTest, ReallocIfNeededNoUnderutilized) {
 }
 
 TEST_F(OAHSetTest, ClearStepEmpty) {
-  EXPECT_EQ(ss_->ClearStep(0, 100), 0u);  // nothing to clear, end = entries_.size() = 0
+  EXPECT_EQ(ss_->ClearStep(0, 100), 0u);  // nothing to clear, end = SlotCount() = 0
 }
 
 TEST_F(OAHSetTest, ClearStepIncremental) {
