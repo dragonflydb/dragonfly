@@ -30,6 +30,8 @@ void MaybeStop() {
   }
 }
 
+thread_local bool tl_throttle_owed = false;  // see RecordAtomic()
+
 }  // namespace
 
 void StartInThread() {
@@ -111,6 +113,24 @@ void RecordEntry(TxId txid, Op opcode, DbIndex dbid, std::optional<SlotId> slot,
 
   journal_slice.AddLogRecord(Entry{txid, opcode, dbid, slot, std::move(payload)});
   MaybeStop();
+}
+
+void RecordAtomic(DbIndex dbid, SlotId slot, string_view cmd, ArgSlice args) {
+  const bool prev = journal_slice.SetFlushMode(false);
+  {
+    util::FiberAtomicGuard guard;
+    RecordEntry(0, Op::COMMAND, dbid, slot, Entry::Payload(cmd, args));
+  }
+
+  // Restoring the mode would throttle, which may suspend; ThrottleIfOwed() does it instead. With
+  // flushing already disabled, whoever disabled it throttles.
+  journal_slice.SetFlushMode(prev, false);
+  tl_throttle_owed |= prev;
+}
+
+void ThrottleIfOwed() {
+  if (std::exchange(tl_throttle_owed, false) && journal_slice.SetFlushMode(false))
+    journal_slice.SetFlushMode(true);
 }
 
 bool SetFlushMode(bool allow_flush) {

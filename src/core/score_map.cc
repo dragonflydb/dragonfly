@@ -133,6 +133,11 @@ void ScoreMap::ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) {
   // Should not reach.
 }
 
+std::string_view ScoreMap::ObjKey(const void* obj) const {
+  sds s = (sds)obj;
+  return {s, sdslen(s)};
+}
+
 void ScoreMap::ObjDelete(void* obj) const {
   sds s1 = (sds)obj;
   sdsfree(s1);

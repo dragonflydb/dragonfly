@@ -748,6 +748,7 @@ void Transaction::RunCallback(EngineShard* shard) {
   // Log to journal only once the command finished running
   if ((coordinator_state_ & COORD_CONCLUDING) || (multi_ && multi_->concluding)) {
     LogAutoJournalOnShard(shard, result);
+    db_slice.FinishMemberExpiry();
     MaybeInvokeTrackingCb();
   }
 
@@ -1561,6 +1562,7 @@ OpStatus Transaction::RunSquashedMultiCb(RunnableType cb) {
   db_slice.OnCbFinishBlocking();
 
   LogAutoJournalOnShard(shard, result);
+  db_slice.FinishMemberExpiry();
   MaybeInvokeTrackingCb();
 
   DCHECK_EQ(result.flags, 0);  // if it's sophisticated, we shouldn't squash it

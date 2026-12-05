@@ -65,8 +65,8 @@ class JournalSlice {
   // The caller must ensure that no preemptions occur between the initial call
   // with allow_flush=false and the subsequent call with allow_flush=true.
   // Returns the previous mode, so that callers can restore it. Setting the current mode again
-  // is a no-op.
-  bool SetFlushMode(bool allow_flush);
+  // is a no-op. With throttle=false, enabling flush does not throttle and never preempts.
+  bool SetFlushMode(bool allow_flush, bool throttle = true);
 
   size_t GetRingBufferSize() const {
     return ring_buffer_.size();

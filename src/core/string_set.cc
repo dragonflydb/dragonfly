@@ -181,6 +181,11 @@ void StringSet::ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) {
   return SdsUpdateExpireTime(obj, time_now() + ttl_sec, 0);
 }
 
+std::string_view StringSet::ObjKey(const void* obj) const {
+  sds s = (sds)obj;
+  return {s, sdslen(s)};
+}
+
 void StringSet::ObjDelete(void* obj) const {
   sdsfree((sds)obj);
 }

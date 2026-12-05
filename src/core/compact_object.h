@@ -338,6 +338,9 @@ class CompactObj {
   // is not kEncodingStrMap2.
   uint32_t MemberTime() const;
 
+  // Stamps the key holding this set or map, see MemberOwner. No-op for other encodings.
+  void SetMemberOwner(std::string_view key, uint32_t db, bool paused) const;
+
   // Returns true if any member of the underlying StringSet/StringMap has expiration.
   // Returns false if encoding is not kEncodingStrMap2.
   bool HasMemberExpiration() const;

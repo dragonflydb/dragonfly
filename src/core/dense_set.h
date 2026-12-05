@@ -7,10 +7,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
 #include "core/detail/stateless_allocator.h"
+#include "core/member_expiry.h"
 
 namespace dfly {
 
@@ -270,6 +273,12 @@ class DenseSet {
     return expiration_used_;
   }
 
+  void SetOwner(std::string_view key, uint32_t db, bool is_hash, bool paused) {
+    if (!member_owner_)
+      member_owner_ = std::make_unique<MemberOwner>();
+    member_owner_->Set(key, db, is_hash, paused);
+  }
+
  protected:
   // Virtual functions to be implemented for generic data
   virtual uint64_t Hash(const void* obj, uint32_t cookie) const = 0;
@@ -278,6 +287,9 @@ class DenseSet {
   virtual uint32_t ObjExpireTime(const void* obj) const = 0;
   virtual void ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) = 0;
   virtual void ObjDelete(void* obj) const = 0;
+
+  // The member's key, reported to tl_member_expiry_hook when lazy expiry deletes it.
+  virtual std::string_view ObjKey(const void* obj) const = 0;
   virtual void* ObjectClone(const void* obj, bool has_ttl, bool add_ttl) const = 0;
 
   void CollectExpired();
@@ -413,6 +425,12 @@ class DenseSet {
   // If detach is true, returns the raw object instead of calling ObjDelete.
   void* Delete(DensePtr* prev, DensePtr* ptr, bool detach = false);
 
+  // Reports expired `obj` to tl_member_expiry_hook. False if the hook keeps it.
+  bool ReportExpiry(const void* obj) const {
+    return !member_owner_ || !tl_member_expiry_hook ||
+           tl_member_expiry_hook(*member_owner_, ObjKey(obj), size_ == 1);
+  }
+
   // Processes a single bucket during Shrink, relocating elements as needed.
   void ShrinkBucket(size_t bucket_idx);
 
@@ -426,6 +444,7 @@ class DenseSet {
   uint32_t time_now_ = 0;
 
   mutable bool expiration_used_ = false;
+  std::unique_ptr<MemberOwner> member_owner_;  // see SetOwner()
 };
 
 inline void* DenseSet::FindInternal(const void* obj, uint64_t hashcode, uint32_t cookie) const {

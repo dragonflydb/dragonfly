@@ -19,6 +19,7 @@ extern "C" {
 #include "base/logging.h"
 #include "core/glob_matcher.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/qlist.h"
 #include "facade/reply_builder.h"
 #include "redis/rdb.h"
@@ -1006,25 +1007,13 @@ OpResult<vector<long>> OpFieldExpire(const OpArgs& op_args, string_view key, uin
   if (pv->IsExternal() && !pv->IsCool())
     return OpStatus::CANCELLED;  // can't mutate offloaded values synchronously
 
-  // Only a TTL-carrying StringSet can hold lazily expired members needing compensation.
-  const bool had_member_expiry = pv->Encoding() == kEncodingStrMap2 && pv->HasMemberExpiration();
   auto result = SetFamily::SetFieldsExpireTime(op_args, ttl_sec, values, pv);
   // Finalize memory accounting before potential deletion.
   auto_updater.Run();
   bool key_deleted = DeleteCollectionIfEmpty(db_slice, op_args.db_cntx, key, *pv);
 
-  // Delete lazily expired members on lagging replicas so replay cannot revive them.
   // The cleanup above may journal DEL and yield; use only locals from here on.
   if (!key_deleted && op_args.shard->journal()) {
-    if (had_member_expiry) {
-      absl::InlinedVector<std::string_view, 4> missing{key};
-      for (size_t i = 0; i < values.size(); ++i) {
-        if (result[i] == -2)
-          missing.push_back(values[i]);
-      }
-      if (missing.size() > 1)
-        RecordJournal(op_args, "SREM"sv, missing);
-    }
     // FIELDEXPIRE is NO_AUTOJOURNAL because the hash branch above journals its own effect.
     string ttl = absl::StrCat(ttl_sec);
     absl::InlinedVector<std::string_view, 6> args{key, ttl};
@@ -1100,6 +1089,16 @@ OpResult<uint64_t> OpExpireTime(Transaction* t, EngineShard* shard, string_view 
 // OpMove touches multiple databases (op_args.db_idx, target_db), so it assumes it runs
 // as a global transaction.
 // TODO: Allow running OpMove without a global transaction.
+// Lazy expiry journals a deletion under the key holding the container. Expire a hash's fields
+// before it moves to another key, where indexing would delete them unjournaled. Returns true if
+// that emptied the hash: the journaled deletions remove the key on replicas, so it must not move.
+bool ExpireFieldsBeforeTransfer(const DbContext& cntx, const PrimeValue& pv) {
+  if (pv.ObjType() != OBJ_HASH || pv.Encoding() != kEncodingStrMap2 || !pv.HasMemberExpiration())
+    return false;
+  return VisitMap(container_utils::GetStringMap(pv, cntx),
+                  [](auto* map) { return map->SizeSlow() == 0; });
+}
+
 OpStatus OpMove(const OpArgs& op_args, string_view key, DbIndex target_db) {
   auto& db_slice = op_args.GetDbSlice();
 
@@ -1136,6 +1135,10 @@ OpStatus OpMove(const OpArgs& op_args, string_view key, DbIndex target_db) {
 
   bool sticky = from_res.it->first.IsSticky();
   uint64_t exp_ts = from_res.it->first.GetExpireTime();
+  if (ExpireFieldsBeforeTransfer(op_args.db_cntx, from_res.it->second)) {
+    db_slice.DelMutable(op_args.db_cntx, std::move(from_res));
+    return OpStatus::KEY_NOTFOUND;
+  }
   RemoveKeyFromIndexesIfNeeded(key, op_args.db_cntx, from_res.it->second, op_args.shard);
   from_res.post_updater.ReduceHeapUsage();
   PrimeValue from_obj = std::move(from_res.it->second);
@@ -1188,6 +1191,11 @@ OpResult<void> OpRen(const OpArgs& op_args, string_view from_key, string_view to
     if (!ts->PrepareKeyForTransfer(op_args.db_cntx.db_index, from_key, &from_res.it->second))
       return OpStatus::IO_ERROR;
     from_res.post_updater.ResyncBaseline();  // the read may have uploaded the value
+  }
+
+  if (ExpireFieldsBeforeTransfer(op_args.db_cntx, from_res.it->second)) {
+    db_slice.DelMutable(op_args.db_cntx, std::move(from_res));
+    return OpStatus::KEY_NOTFOUND;
   }
 
   bool is_prior_list = false;
