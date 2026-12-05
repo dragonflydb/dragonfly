@@ -35,7 +35,9 @@ class AofChainReader : public io::Source {
   // Streams the payloads of valid blocks in order; a record cut at the end is left for
   // JournalReader to drop. The log is a prefix by LSN: the first invalid block, LSN break or record
   // cut at a segment's end ends it, even if later segments look valid, since their records may
-  // depend on the lost ones. At the end of the log returns 0 if the log ends cleanly, or
+  // depend on the lost ones. A cut record is not the end if the next segment abandons it: then
+  // returns AofError::kRecordAbandoned once, so the caller drops the record's bytes, and continues
+  // with that segment. At the end of the log returns 0 if the log ends cleanly, or
   // AofError::kTornTail if a damaged tail follows.
   io::Result<size_t> ReadSome(const iovec* v, uint32_t len) override;
 
@@ -82,6 +84,9 @@ class AofChainReader : public io::Source {
     uint64_t seq;
     uint64_t size;
     uint64_t uid;
+
+    // The log resumed here after the previous segment ended inside a record.
+    bool abandons_cut_record = false;
 
     // Opened by Open() and kept until the reader is destroyed.
     std::unique_ptr<util::fb2::LinuxFile> file;

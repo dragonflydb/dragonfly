@@ -1155,7 +1155,7 @@ bool StartStreamers(string_view dir, const vector<AofResume>& resume) {
     ShardId sid = shard->shard_id();
     auto streamer = make_unique<AofStreamer>(string(dir), sid, shard_set->size());
     const AofResume& r = resume[sid];
-    if (error_code ec = streamer->Start(r.seq, r.next_lsn, r.log_size); ec) {
+    if (error_code ec = streamer->Start(r.seq, r.next_lsn, r.log_size, r.abandons_cut_record); ec) {
       LOG(ERROR) << "Failed to start AOF on shard " << sid << ": " << ec.message();
       failed = true;
       return;
