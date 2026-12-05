@@ -1031,6 +1031,12 @@ void SendSaveHelp(RedisReplyBuilder* rb, bool is_bgsave) {
   std::_Exit(EXIT_FAILURE);
 }
 
+// Mirrors aof_rebase == kSyncing on every thread, so dispatch can reject a master's writes.
+void SetAofRebasingOnAllThreads(bool rebasing) {
+  shard_set->pool()->AwaitBrief(
+      [rebasing](unsigned, auto*) { ServerState::tlocal()->aof_rebasing = rebasing; });
+}
+
 // Loads a snapshot, blocking until it finishes.
 using AofLoadFn = std::function<GenericError(const string& path)>;
 
@@ -1856,6 +1862,8 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
             data->aof_base_size = base.size;
             data->aof_rebase = base.rebasing ? AofRebase::kSyncing : AofRebase::kNone;
           });
+          if (base.rebasing)
+            SetAofRebasingOnAllThreads(true);
           aof_checkpoint_fb_ = service_.proactor_pool().GetNextProactor()->LaunchFiber(
               "aof_checkpoint", [this] { AofCheckpointScheduling(); });
           service_.RemoveLoadingState();
@@ -2247,6 +2255,7 @@ GenericError ServerFamily::PauseAofAndEnterRebasing() {
     data->aof_rebase_epoch++;
     data->aof_rebase = AofRebase::kSyncing;
   });
+  SetAofRebasingOnAllThreads(true);
   shard_set->RunBriefInParallel([](EngineShard* shard) {
     if (AofStreamer* streamer = shard->aof_streamer(); streamer)
       streamer->Pause();
@@ -2275,8 +2284,10 @@ void ServerFamily::StartAofRebaseCheckpoint() {
       requested = true;
     }
   });
-  if (requested)
+  if (requested) {
+    SetAofRebasingOnAllThreads(false);
     aof_checkpoint_wake_.Notify();
+  }
 }
 
 GenericError ServerFamily::DoAofCheckpoint() {

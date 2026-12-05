@@ -1416,6 +1416,13 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
   if (!etl.is_master && is_write_cmd && !dfly_cntx.is_replicating)
     return ErrorReply{"-READONLY You can't write against a read only replica."};
 
+  // A master restarted after a crash during a full sync: its AOF logs nothing until a new base
+  // commits, so a write would be lost on the next restart.
+  if (etl.is_master && etl.aof_rebasing && is_write_cmd && !dfly_cntx.is_replicating)
+    return ErrorReply{
+        "-MISCONF AOF is rebasing and does not log writes: send REPLICAOF to resync, or REPLICAOF "
+        "NO ONE to take a new base"};
+
   if (multi_active) {
     if (cmd_name == "WATCH" || cmd_name == "FLUSHALL" || cmd_name == "FLUSHDB" ||
         cid.IsSubscribeFamily())
