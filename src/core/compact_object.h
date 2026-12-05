@@ -7,10 +7,13 @@
 #include <absl/base/internal/endian.h>
 #include <absl/types/span.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "base/pmr/memory_resource.h"
 #include "common/borrowed_string.h"
@@ -329,10 +332,9 @@ class CompactObj {
   // type should not be OBJ_STRING.
   void InitRobj(CompactObjType type, unsigned encoding, void* obj_inner);
 
-  // Sets the abstract time used by per-member lazy expiry on StringSet/StringMap.
-  // The value should typically be obtained via MemberTimeSeconds(now_ms).
-  // Safe to call unconditionally — no-op if the underlying encoding is not kEncodingStrMap2.
-  void SetMemberTime(uint32_t seconds) const;
+  // Sets the abstract time used by per-member expiry on StringSet/StringMap, and whether reads
+  // skip expired members. No-op if the underlying encoding is not kEncodingStrMap2.
+  void SetMemberTime(uint32_t seconds, bool hide_expired = true) const;
 
   // Returns the abstract time previously set via SetMemberTime, or 0 if encoding
   // is not kEncodingStrMap2.
@@ -341,6 +343,14 @@ class CompactObj {
   // Returns true if any member of the underlying StringSet/StringMap has expiration.
   // Returns false if encoding is not kEncodingStrMap2.
   bool HasMemberExpiration() const;
+
+  // True if a member may have expired by `now`, see SweepMembers.
+  bool MemberExpiryDue(uint32_t now) const;
+
+  // Deletes expired members, which reads only hide, for up to `steps` cursor steps from
+  // `cursor`, appending them to `deleted`. Returns the next cursor, 0 when done.
+  uint32_t SweepMembers(uint32_t now, uint32_t cursor, unsigned steps,
+                        std::vector<std::string>* deleted) const;
 
   // For STR object.
   void SetInt(int64_t val);

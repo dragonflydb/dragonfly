@@ -548,7 +548,7 @@ class DbSlice {
     uint32_t traversed = 0;      // total number of traversed entries in the prime table.
   };
 
-  // Deletes some amount of possible expired items.
+  // Deletes some amount of possible expired items, including hash fields and set members.
   DeleteExpiredStats DeleteExpiredStep(const Context& cntx, unsigned count);
 
   // Evicts items with dynamically allocated data from the primary table.
@@ -678,6 +678,11 @@ class DbSlice {
   void DefragTableSegments(DbIndex db_ind, PageUsage* page_usage);
 
  private:
+  // Deletes expired members of the hash or set at `it`, which reads only hide, and journals them.
+  // Deletes the key if it empties. Returns the cursor to resume at, 0 when done or skipped.
+  uint32_t SweepMembers(const Context& cntx, PrimeIterator it, uint32_t cursor,
+                        DeleteExpiredStats* stats);
+
   void PreUpdateBlocking(DbIndex db_ind, const Iterator& it);
   // `slot` is KeySlot(key) if per-slot stats are tracked; computed here if not provided.
   void PostUpdate(DbIndex db_ind, std::string_view key, std::optional<SlotId> slot);

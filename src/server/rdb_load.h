@@ -230,6 +230,7 @@ class RdbLoaderBase {
     bool finalize = false;        // Last portion of chunked stream, finalize object
     bool deep_integrity = false;  // Validate every entry (untrusted RESTORE input)
     uint64_t now_ms = 0;          // Clock for member expiry; 0 means wall clock
+    bool keep_expired = false;    // Keep expired members, for the master's HDEL/SREM to delete
   };
 
   class OpaqueObjLoader;
@@ -379,6 +380,11 @@ class RdbLoader : protected RdbLoaderBase {
 
   void SetLoadUnownedSlots(bool load_unowned) {
     load_unowned_slots_ = load_unowned;
+  }
+
+  // A replica keeps expired hash fields and set members: only the master expires them.
+  void SetKeepExpiredMembers(bool keep) {
+    keep_expired_members_ = keep;
   }
 
   // Sets shard count of the snapshot being loaded.
@@ -543,6 +549,7 @@ class RdbLoader : protected RdbLoaderBase {
   std::string snapshot_id_;
   bool override_existing_keys_ = false;
   bool load_unowned_slots_ = false;
+  bool keep_expired_members_ = false;
   bool rdb_ignore_expiry_;
   const bool deserialize_hnsw_index_;
   uint32_t shard_id_ = UINT32_MAX;

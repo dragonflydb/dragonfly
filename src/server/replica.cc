@@ -1303,6 +1303,7 @@ DflyShardReplica::DflyShardReplica(ServerContext server_context, MasterContext m
       std::make_unique<JournalApplier>(service, std::move(multi_shard_exe), std::move(log_cmd));
   rdb_loader_ = std::make_unique<RdbLoader>(&service_, load_context);
   rdb_loader_->SetLoadUnownedSlots(true);
+  rdb_loader_->SetKeepExpiredMembers(true);
   rdb_loader_->SetShardCount(master_context.num_flows);
 }
 

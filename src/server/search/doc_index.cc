@@ -67,6 +67,8 @@ PreservedEntry ExtractField(PrimeValue& pv, string_view field) {
     return nullptr;
 
   return VisitMap(pv.RObjPtr(), [field](auto* sm) -> PreservedEntry {
+    // An expired field may still back a vector, and the member sweep is about to free it.
+    sm->set_time(sm->time_now(), false);
     auto it = sm->Find(field);
     if (it == sm->end())
       return nullptr;

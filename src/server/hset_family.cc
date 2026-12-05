@@ -300,9 +300,6 @@ OpResult<T> ExecuteRO(Transaction* tx, F&& f) {
     HMapWrap hw{pv, op_args.db_cntx};
     auto res = f(hw);
 
-    if (hw.Length() == 0)  // Expirations might have emptied it
-      DeleteHw(hw, op_args, key);
-
     // Move result into variant or keep error status
     RETURN_ON_BAD_STATUS(res);
     return CbVariant<T>{std::move(res).value()};
@@ -491,26 +488,21 @@ OpStatus OpIncrBy(const OpArgs& op_args, string_view key, string_view field, Inc
   }
 
   const bool is_float = holds_alternative<long double>(*param);
-  string float_val;
-  if (is_float) {
-    float_val = FormatLongDouble(get<long double>(*param));
-    hw.AddOrUpdate(field, float_val);
-  } else {  // integer increment
-    int64_t new_val = get<int64_t>(*param);
-    absl::AlphaNum an(new_val);
-    hw.AddOrUpdate(field, an.Piece());
-  }
+  string new_val =
+      is_float ? FormatLongDouble(get<long double>(*param)) : absl::StrCat(get<int64_t>(*param));
+  hw.AddOrUpdate(field, new_val);
 
   hw.Launder(pv);
   op_args.shard->search_indices()->AddDoc(key, op_args.db_cntx, &pv);
 
-  // A float result is journaled as the value: replicas may compute with another long double.
-  if (is_float && op_args.shard->journal()) {
+  // Journaled as the value: replicas may compute with another long double, and still see a field
+  // that expired here.
+  if (op_args.shard->journal()) {
     add_res.post_updater.Run();
-    JournalFieldValue(op_args, key, field, float_val, pv);
+    JournalFieldValue(op_args, key, field, new_val, pv);
   }
   if (is_float)
-    *param = std::move(float_val);
+    *param = std::move(new_val);
   return OpStatus::OK;
 }
 
@@ -619,8 +611,7 @@ void JournalHGetEx(const OpArgs& op_args, string_view key, uint64_t expire_at_ms
   RecordJournal(op_args, "HGETEX", args);
 }
 
-// Keeps field-TTL updates, replay data, and mutable-entry cleanup together. Construct before
-// reading fields so lazy expiry does not hide the need to compensate a lagging replica.
+// Keeps field-TTL updates, replay data, and mutable-entry cleanup together.
 class FieldExpiry {
  public:
   FieldExpiry(const OpArgs& op_args, string_view key, const ParsedArgs& fields,
@@ -631,13 +622,12 @@ class FieldExpiry {
         exp_params_(exp_params),
         entry_(entry),
         pv_(entry.it->second),
-        had_member_expiry_(pv_.Encoding() == kEncodingStrMap2 && pv_.HasMemberExpiration()),
         journal_(op_args.shard->journal()),
         restored_{key} {
   }
 
   // Apply once, completing the database update before journaling can yield. HGETEX supplies
-  // its saved reply values for PERSIST and for deletions caused by lazy expiry during the read.
+  // its saved reply values for PERSIST.
   vector<long> Apply(ExpireFlags flags, absl::Span<const OptStr> values = {});
 
  private:
@@ -653,7 +643,6 @@ class FieldExpiry {
   const DbSlice::ExpireParams& exp_params_;
   DbSlice::ItAndUpdater& entry_;
   PrimeValue& pv_;
-  const bool had_member_expiry_;
   const bool journal_;
   Args restored_;
 };
@@ -681,7 +670,7 @@ vector<long> FieldExpiry::Apply(ExpireFlags flags, absl::Span<const OptStr> valu
     indices->AddDoc(key_, op_args_.db_cntx, &pv_);
   }
 
-  // Lazy expiry or a zero TTL may have emptied the hash. DelMutable consumes the updater,
+  // A zero TTL may have emptied the hash. DelMutable consumes the updater,
   // ensuring it cannot touch a deleted entry or survive a journal yield.
   if (pv_.Encoding() == kEncodingStrMap2 && pv_.Size() == 0) {
     op_args_.GetDbSlice().DelMutable(op_args_.db_cntx, std::move(entry_));
@@ -703,12 +692,11 @@ void FieldExpiry::Journal(absl::Span<const long> results, absl::Span<const OptSt
 
   Args updated, deleted{key_};
   for (size_t i = 0; i < fields_.size(); ++i) {
-    // A read without an expiry option has no result codes; there a missing value means the field
-    // was lazily expired while HGETEX read it.
-    const long code = results.empty() ? (values[i] ? 0 : -2) : results[i];
+    // A read without an expiry option has no result codes.
+    const long code = results.empty() ? 0 : results[i];
     if (code == 1 && !exp_params_.persist)
       updated.push_back(fields_[i]);
-    else if (code == 2 || (had_member_expiry_ && code == -2))
+    else if (code == 2)
       deleted.push_back(fields_[i]);
   }
 
@@ -731,7 +719,10 @@ template <typename Map> vector<long> FieldExpiry::UpdateTTL(Map* owner, ExpireFl
       restored_.insert(restored_.end(), {field, Value(it)});
     }
   };
-  return ExpireElements(owner, fields_, ttl_sec, flags, before_update);
+  // A replica keeps a field whose replicated deadline already passed, hidden until the master's
+  // HDEL: deleting it early could empty the hash and lose the key TTL.
+  return ExpireElements(owner, fields_, ttl_sec, flags, before_update,
+                        op_args_.db_cntx.HideMembers());
 }
 
 // Removes field TTLs by re-inserting the values without an expiry.
@@ -827,9 +818,11 @@ OpResult<CbVariant<uint32_t>> OpSet(const OpArgs& op_args, string_view key,
   // Only Dragonfly NX skips existing fields; FNX/FXX were already resolved by the caller, so every
   // other mode overwrites.
   const bool skip_existing = op_sp.mode == OpSetParams::Mode::kNX;
-  // HSETEX journals its effect by hand so that deadlines replicate as absolute values.
+  // HSETEX journals its effect by hand so that deadlines replicate as absolute values. HSETNX also
+  // journals the fields it creates as HSET, as a replica still has those that expired here.
   vector<string_view> journal_args;
-  if (op_sp.manual_journal && op_args.shard->journal()) {
+  const bool nx_hidden = skip_existing && pv.HasMemberExpiration();
+  if ((op_sp.manual_journal || nx_hidden) && op_args.shard->journal()) {
     journal_args.push_back(key);
     if (!skip_existing) {  // NX appends only the fields it actually creates, below
       for (auto arg : values)
@@ -1025,30 +1018,14 @@ OpResult<bool> CheckHSetExCondition(const OpArgs& op_args, string_view key,
   if (pv.IsExternal() && !pv.IsCool())
     return OpStatus::CANCELLED;  // can't inspect offloaded hashes synchronously
 
-  // Only a TTL-carrying StringMap can hold lazily expired fields needing compensation.
-  const bool had_member_expiry = pv.Encoding() == kEncodingStrMap2 && pv.HasMemberExpiration();
-
+  // HSETEX journals the applied fields, so replicas never evaluate the condition.
   HMapWrap hw{pv, op_args.db_cntx};
-  bool holds = true;
-  absl::InlinedVector<string_view, 4> missing{key};
   for (size_t i = 0; i < fields.size(); i += 2) {
-    const bool found = bool(hw.Find(fields[i]));
-    if (had_member_expiry && !found)
-      missing.push_back(fields[i]);
     // FNX requires every field to be absent; FXX requires every field to be present.
-    if (fnx == found) {
-      holds = false;
-      break;
-    }
+    if (fnx == bool(hw.Find(fields[i])))
+      return false;
   }
-  if (hw.Length() == 0) {  // Find() may have lazily expired fields and emptied the hash.
-    DeleteHw(hw, op_args, key);
-  } else if (missing.size() > 1 && op_args.shard->journal()) {
-    // A field probed while lazily expired is still alive on a lagging replica and the
-    // replayed condition would decide differently there; delete it explicitly first.
-    RecordJournal(op_args, "HDEL"sv, missing);
-  }
-  return holds;
+  return true;
 }
 
 struct HSetExParams {
@@ -1143,9 +1120,15 @@ void HSetEx(CmdArgParser parser, CommandContext* cmd_cntx) {
       if (!*cond)
         return CbVariant<uint32_t>{uint32_t(0)};  // condition not met -> nothing set
     }
-    if (parsed.passed_deadline)
+    if (!parsed.passed_deadline)
+      return OpSet(op_args, key, parsed.fields, op_sp);
+    if (op_args.db_cntx.HideMembers())
       return OpSetExpired(op_args, key, parsed.fields, *parsed.passed_deadline);
-    return OpSet(op_args, key, parsed.fields, op_sp);
+
+    // A replica keeps the fields hidden until the master's HDEL, see FieldExpiry::UpdateTTL.
+    OpSetParams expired_sp = op_sp;
+    expired_sp.ttl = 0;
+    return OpSet(op_args, key, parsed.fields, expired_sp);
   };
 
   OpResult<uint32_t> result = Unwrap(cmd_cntx->tx()->ScheduleSingleHopT(std::move(cb)));
@@ -1667,7 +1650,7 @@ void CmdHRandField(CmdArgParser parser, CommandContext* cmd_cntx) {
             }
           }
         }
-        return string_map->Empty();
+        return string_map->SizeSlow() == 0;
       };
 
       // Can happen if we use a TTL on hash members.
@@ -1751,28 +1734,29 @@ void HSetFamily::Register(CommandRegistry* registry) {
   constexpr auto kExpiryOpts = CO::JOURNALED | CO::FAST | CO::DENYOOM | CO::NO_AUTOJOURNAL;
 
   registry->StartFamily(acl::HASH);
-  *registry << CI{"HDEL", CO::FAST | CO::JOURNALED, -3, 1, 1}.HFUNC(HDel)
-            << CI{"HLEN", CO::FAST | CO::READONLY, 2, 1, 1}.HFUNC(HLen)
-            << CI{"HEXISTS", CO::FAST | CO::READONLY, 3, 1, 1}.HFUNC(HExists)
-            << CI{"HGET", CO::FAST | CO::READONLY, 3, 1, 1}.HFUNC(HGet)
-            << CI{"HGETALL", CO::READONLY, 2, 1, 1}.HFUNC(HGetAll)
-            << CI{"HMGET", CO::FAST | CO::READONLY, -3, 1, 1}.HFUNC(HMGet)
-            << CI{"HMSET", CO::JOURNALED | CO::FAST | CO::DENYOOM, -4, 1, 1}.HFUNC(HSet)
-            << CI{"HINCRBY", CO::RW | CO::DENYOOM | CO::FAST, 4, 1, 1}.HFUNC(HIncrBy)
-            << CI{"HINCRBYFLOAT", CO::RW | CO::DENYOOM | CO::FAST | CO::NO_AUTOJOURNAL, 4, 1, 1}
-                   .HFUNC(HIncrByFloat)
-            << CI{"HKEYS", CO::READONLY, 2, 1, 1}.HFUNC(HKeys)
-            << CI{"HEXPIRE", kExpiryOpts, -5, 1, 1}.HFUNC(HExpire)
-            << CI{"HPEXPIRETIME", CO::READONLY | CO::FAST, -4, 1, 1}.HFUNC(HPExpireTime)
-            << CI{"HGETEX", kExpiryOpts | CO::RW, -4, 1, 1}.HFUNC(HGetEx)
-            << CI{"HTTL", CO::READONLY | CO::FAST, -4, 1, 1}.HFUNC(HTtl)
-            << CI{"HRANDFIELD", CO::READONLY, -2, 1, 1}.HFUNC(HRandField)
-            << CI{"HSCAN", CO::READONLY, -3, 1, 1}.HFUNC(HScan)
-            << CI{"HSET", CO::JOURNALED | CO::FAST | CO::DENYOOM, -4, 1, 1}.HFUNC(HSet)
-            << CI{"HSETEX", kExpiryOpts, -5, 1, 1}.SetHandler(HSetEx)
-            << CI{"HSETNX", CO::JOURNALED | CO::DENYOOM | CO::FAST, 4, 1, 1}.HFUNC(HSetNx)
-            << CI{"HSTRLEN", CO::READONLY | CO::FAST, 3, 1, 1}.HFUNC(HStrLen)
-            << CI{"HVALS", CO::READONLY, 2, 1, 1}.HFUNC(HVals);
+  *registry
+      << CI{"HDEL", CO::FAST | CO::JOURNALED, -3, 1, 1}.HFUNC(HDel)
+      << CI{"HLEN", CO::FAST | CO::READONLY, 2, 1, 1}.HFUNC(HLen)
+      << CI{"HEXISTS", CO::FAST | CO::READONLY, 3, 1, 1}.HFUNC(HExists)
+      << CI{"HGET", CO::FAST | CO::READONLY, 3, 1, 1}.HFUNC(HGet)
+      << CI{"HGETALL", CO::READONLY, 2, 1, 1}.HFUNC(HGetAll)
+      << CI{"HMGET", CO::FAST | CO::READONLY, -3, 1, 1}.HFUNC(HMGet)
+      << CI{"HMSET", CO::JOURNALED | CO::FAST | CO::DENYOOM, -4, 1, 1}.HFUNC(HSet)
+      << CI{"HINCRBY", CO::RW | CO::DENYOOM | CO::FAST | CO::NO_AUTOJOURNAL, 4, 1, 1}.HFUNC(HIncrBy)
+      << CI{"HINCRBYFLOAT", CO::RW | CO::DENYOOM | CO::FAST | CO::NO_AUTOJOURNAL, 4, 1, 1}.HFUNC(
+             HIncrByFloat)
+      << CI{"HKEYS", CO::READONLY, 2, 1, 1}.HFUNC(HKeys)
+      << CI{"HEXPIRE", kExpiryOpts, -5, 1, 1}.HFUNC(HExpire)
+      << CI{"HPEXPIRETIME", CO::READONLY | CO::FAST, -4, 1, 1}.HFUNC(HPExpireTime)
+      << CI{"HGETEX", kExpiryOpts | CO::RW, -4, 1, 1}.HFUNC(HGetEx)
+      << CI{"HTTL", CO::READONLY | CO::FAST, -4, 1, 1}.HFUNC(HTtl)
+      << CI{"HRANDFIELD", CO::READONLY, -2, 1, 1}.HFUNC(HRandField)
+      << CI{"HSCAN", CO::READONLY, -3, 1, 1}.HFUNC(HScan)
+      << CI{"HSET", CO::JOURNALED | CO::FAST | CO::DENYOOM, -4, 1, 1}.HFUNC(HSet)
+      << CI{"HSETEX", kExpiryOpts, -5, 1, 1}.SetHandler(HSetEx)
+      << CI{"HSETNX", CO::JOURNALED | CO::DENYOOM | CO::FAST, 4, 1, 1}.HFUNC(HSetNx)
+      << CI{"HSTRLEN", CO::READONLY | CO::FAST, 3, 1, 1}.HFUNC(HStrLen)
+      << CI{"HVALS", CO::READONLY, 2, 1, 1}.HFUNC(HVals);
 }
 
 auto HSetFamily::LoadZiplistBlob(std::string_view blob, PrimeValue* pv) -> LoadBlobResult {

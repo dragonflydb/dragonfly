@@ -42,13 +42,18 @@ DenseSet::IteratorBase::IteratorBase(const DenseSet* owner, bool is_end)
     owner_ = nullptr;
   } else {
     curr_entry_ = &(*curr_list_);
-    owner->ExpireIfNeeded(nullptr, curr_entry_);
 
     // find the first non null entry
     if (curr_entry_->IsEmpty()) {
       Advance();
     }
+    SkipHidden();
   }
+}
+
+void DenseSet::IteratorBase::SkipHidden() {
+  while (owner_ && owner_->IsHidden(*curr_entry_))
+    AdvanceRaw();
 }
 
 void DenseSet::IteratorBase::SetExpiryTime(uint32_t ttl_sec) {
@@ -82,35 +87,33 @@ void DenseSet::IteratorBase::SetExpiryTime(uint32_t ttl_sec) {
     }
   }
   owner_->ObjUpdateExpireTime(src, ttl_sec);
+  owner_->NoteExpiry(owner_->ObjExpireTime(src));
 }
 
 void DenseSet::IteratorBase::Advance() {
-  bool step_link = false;
+  AdvanceRaw();
+  SkipHidden();
+}
+
+void DenseSet::IteratorBase::AdvanceRaw() {
   DCHECK(curr_entry_);
 
   if (curr_entry_->IsLink()) {
-    DenseLinkKey* plink = curr_entry_->AsLink();
-    if (!owner_->ExpireIfNeeded(curr_entry_, &plink->next) || curr_entry_->IsLink()) {
-      curr_entry_ = &plink->next;
-      step_link = true;
-    }
+    curr_entry_ = &curr_entry_->AsLink()->next;
+    DCHECK(!curr_entry_->IsEmpty());
+    return;
   }
 
-  if (!step_link) {
-    DCHECK(curr_list_ != owner_->entries_.end());
-    do {
-      ++curr_list_;
-      if (curr_list_ == owner_->entries_.end()) {
-        curr_entry_ = nullptr;
-        owner_ = nullptr;
-        return;
-      }
-      owner_->ExpireIfNeeded(nullptr, &(*curr_list_));
-    } while (curr_list_->IsEmpty());
-    DCHECK(curr_list_ != owner_->entries_.end());
-    curr_entry_ = &(*curr_list_);
-  }
-  DCHECK(!curr_entry_->IsEmpty());
+  DCHECK(curr_list_ != owner_->entries_.end());
+  do {
+    ++curr_list_;
+    if (curr_list_ == owner_->entries_.end()) {
+      curr_entry_ = nullptr;
+      owner_ = nullptr;
+      return;
+    }
+  } while (curr_list_->IsEmpty());
+  curr_entry_ = &(*curr_list_);
 }
 
 DenseSet::DenseSet() {
@@ -135,7 +138,7 @@ size_t DenseSet::PushFront(DenseSet::ChainVectorIterator it, void* data, bool ha
 
   if (has_ttl) {
     it->SetTtl(true);
-    expiration_used_ = true;
+    NoteExpiry(ObjExpireTime(data));
   }
   return ObjectAllocSize(data);
 }
@@ -324,17 +327,17 @@ void DenseSet::ClearBatch(unsigned len, ClearItem* items) {
     len = dest_id;
   }
 }
-bool DenseSet::NoItemBelongsBucket(uint32_t bid) const {
+bool DenseSet::NoItemBelongsBucket(uint32_t bid, vector<string>* deleted) const {
   auto& entries = const_cast<DenseSet*>(this)->entries_;
   DensePtr* curr = &entries[bid];
-  ExpireIfNeeded(nullptr, curr);
+  ExpireIfNeeded(nullptr, curr, deleted);
   if (!curr->IsEmpty() && !curr->IsDisplaced()) {
     return false;
   }
 
   if (bid + 1 < entries_.size()) {
     DensePtr* right_bucket = &entries[bid + 1];
-    ExpireIfNeeded(nullptr, right_bucket);
+    ExpireIfNeeded(nullptr, right_bucket, deleted);
     if (!right_bucket->IsEmpty() && right_bucket->IsDisplaced() &&
         right_bucket->GetDisplacedDirection() == 1)
       return false;
@@ -342,7 +345,7 @@ bool DenseSet::NoItemBelongsBucket(uint32_t bid) const {
 
   if (bid > 0) {
     DensePtr* left_bucket = &entries[bid - 1];
-    ExpireIfNeeded(nullptr, left_bucket);
+    ExpireIfNeeded(nullptr, left_bucket, deleted);
     if (!left_bucket->IsEmpty() && left_bucket->IsDisplaced() &&
         left_bucket->GetDisplacedDirection() == -1)
       return false;
@@ -351,8 +354,6 @@ bool DenseSet::NoItemBelongsBucket(uint32_t bid) const {
 }
 
 auto DenseSet::FindEmptyAround(uint32_t bid) -> ChainVectorIterator {
-  ExpireIfNeeded(nullptr, &entries_[bid]);
-
   if (entries_[bid].IsEmpty()) {
     return entries_.begin() + bid;
   }
@@ -363,14 +364,12 @@ auto DenseSet::FindEmptyAround(uint32_t bid) -> ChainVectorIterator {
 
   if (bid + 1 < entries_.size()) {
     auto it = next(entries_.begin(), bid + 1);
-    ExpireIfNeeded(nullptr, &(*it));
     if (it->IsEmpty())
       return it;
   }
 
   if (bid) {
     auto it = next(entries_.begin(), bid - 1);
-    ExpireIfNeeded(nullptr, &(*it));
     if (it->IsEmpty())
       return it;
   }
@@ -407,15 +406,6 @@ void DenseSet::ShrinkBucket(size_t bucket_idx) {
     // Free link unconditionally - PushFront will create new one if needed
     if (dptr.IsLink()) {
       FreeLink(dptr.AsLink());
-    }
-
-    if (has_ttl && ObjExpireTime(obj) <= time_now_) {
-      size_t obj_size = ObjectAllocSize(obj);
-      DCHECK_GE(obj_malloc_used_, obj_size);
-      obj_malloc_used_ -= obj_size;
-      ObjDelete(obj);
-      --size_;
-      continue;
     }
 
     uint32_t new_bid = BucketId(obj, 0);
@@ -497,13 +487,6 @@ void DenseSet::Grow(size_t prev_size) {
     DensePtr* prev = nullptr;
 
     do {
-      if (ExpireIfNeeded(prev, curr)) {
-        // if curr has disappeared due to expiry and prev was converted from Link to a
-        // regular DensePtr
-        if (prev && !prev->IsLink())
-          break;
-      }
-
       if (curr->IsEmpty())
         break;
       void* ptr = curr->GetObject();
@@ -619,7 +602,7 @@ void DenseSet::AddUnique(void* obj, bool has_ttl, uint64_t hashcode) {
   DensePtr to_insert(obj);
   if (has_ttl) {
     to_insert.SetTtl(true);
-    expiration_used_ = true;
+    NoteExpiry(ObjExpireTime(obj));
   }
 
   while (!entries_[bucket_id].IsEmpty() && entries_[bucket_id].IsDisplaced()) {
@@ -649,8 +632,6 @@ auto DenseSet::Find2(const void* ptr, uint32_t bid, uint32_t cookie)
   DCHECK_LT(bid, entries_.size());
 
   DensePtr* curr = &entries_[bid];
-  ExpireIfNeeded(nullptr, curr);
-
   if (Equal(*curr, ptr, cookie)) {
     return {bid, nullptr, curr};
   }
@@ -659,8 +640,6 @@ auto DenseSet::Find2(const void* ptr, uint32_t bid, uint32_t cookie)
   if (bid > 0) {
     curr = &entries_[bid - 1];
     if (curr->IsDisplaced() && curr->GetDisplacedDirection() == -1) {
-      ExpireIfNeeded(nullptr, curr);
-
       if (Equal(*curr, ptr, cookie)) {
         return {bid - 1, nullptr, curr};
       }
@@ -670,8 +649,6 @@ auto DenseSet::Find2(const void* ptr, uint32_t bid, uint32_t cookie)
   if (bid + 1 < entries_.size()) {
     curr = &entries_[bid + 1];
     if (curr->IsDisplaced() && curr->GetDisplacedDirection() == 1) {
-      ExpireIfNeeded(nullptr, curr);
-
       if (Equal(*curr, ptr, cookie)) {
         return {bid + 1, nullptr, curr};
       }
@@ -682,12 +659,6 @@ auto DenseSet::Find2(const void* ptr, uint32_t bid, uint32_t cookie)
   DensePtr* prev = &entries_[bid];
   curr = prev->Next();
   while (curr != nullptr) {
-    if (ExpireIfNeeded(prev, curr)) {
-      // Chain compacted: prev's LinkKey was freed and curr now dangles.
-      if (!prev->IsLink())
-        break;
-    }
-
     if (Equal(*curr, ptr, cookie)) {
       return {bid, prev, curr};
     }
@@ -747,13 +718,8 @@ DenseSet::ChainVectorIterator DenseSet::GetRandomChain() {
   // Start at random position and scan linearly with wrap-around
   auto it = entries_.begin() + offset;
   for (size_t n = 0; n < entries_.size(); n++) {
-    // Check IsEmpty first to avoid ExpireIfNeeded overhead on empty buckets
-    if (!it->IsEmpty()) {
-      ExpireIfNeeded(nullptr, &*it);
-      if (!it->IsEmpty()) {
-        return it;
-      }
-    }
+    if (!it->IsEmpty())
+      return it;
 
     if (++it == entries_.end()) {
       it = entries_.begin();
@@ -769,33 +735,15 @@ DenseSet::IteratorBase DenseSet::GetRandomIterator() {
     return IteratorBase{};
 
   DensePtr* ptr = &*chain_it;
-  while (ptr->IsLink() && absl::Bernoulli(tl_bit_gen, 0.5)) {
-    DensePtr* next = ptr->Next();
-    if (ExpireIfNeeded(ptr, next))  // stop if we break the chain with expiration
-      break;
-    ptr = next;
-  }
+  while (ptr->IsLink() && absl::Bernoulli(tl_bit_gen, 0.5))
+    ptr = ptr->Next();
 
-  return IteratorBase{(DenseSet*)this, chain_it, ptr};
-}
-
-void* DenseSet::PopInternal() {
-  auto bucket_iter = GetRandomChain();  // Find first non empty chain
-  if (bucket_iter == entries_.end())
-    return nullptr;
-
-  // unlink the first node in the first non-empty chain
-  obj_malloc_used_ -= ObjectAllocSize(bucket_iter->GetObject());
-
-  DensePtr front = PopPtrFront(bucket_iter);
-  void* ret = front.GetObject();
-
-  if (front.IsLink()) {
-    FreeLink(front.AsLink());
-  }
-
-  --size_;
-  return ret;
+  // Past hidden members, wrapping to the start; end() only if all are hidden.
+  IteratorBase it{(DenseSet*)this, chain_it, ptr};
+  it.SkipHidden();
+  if (!it.owner_)
+    it = IteratorBase{this, false};
+  return it;
 }
 
 void* DenseSet::AddOrReplaceObj(void* obj, bool has_ttl) {
@@ -807,7 +755,7 @@ void* DenseSet::AddOrReplaceObj(void* obj, bool has_ttl) {
     // therefore we must set ttl bit before unwrapping below.
     dptr->SetTtl(has_ttl);
     if (has_ttl)
-      expiration_used_ = true;
+      NoteExpiry(ObjExpireTime(obj));
 
     if (dptr->IsLink())  // unwrap the pointer.
       dptr = dptr->AsLink();
@@ -842,7 +790,7 @@ void* DenseSet::AddOrReplaceObj(void* obj, bool has_ttl) {
  * cursor = 0 - initiates a new scan.
  */
 
-uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
+uint32_t DenseSet::ScanImpl(uint32_t cursor, const ItemCb& cb, vector<string>* deleted) const {
   // empty set
   if (capacity_log_ == 0) {
     return 0;
@@ -855,8 +803,12 @@ uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
   // First find the bucket to scan, skip empty buckets.
   // A bucket is empty if the current index is empty and the data is not displaced
   // to the right or to the left.
-  while (entries_idx < entries_.size() && NoItemBelongsBucket(entries_idx)) {
+  while (entries_idx < entries_.size() && NoItemBelongsBucket(entries_idx, deleted)) {
     ++entries_idx;
+
+    // A sweep may empty every bucket it skips, so each one counts as a step.
+    if (deleted)
+      return entries_idx < entries_.size() ? entries_idx << (32 - capacity_log_) : 0;
   }
 
   if (entries_idx == entries_.size()) {
@@ -864,18 +816,21 @@ uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
   }
 
   DensePtr* curr = &entries[entries_idx];
+  if (!curr->IsDisplaced())
+    ExpireIfNeeded(nullptr, curr, deleted);
 
   // Check home bucket
   if (!curr->IsEmpty() && !curr->IsDisplaced()) {
     // scanning add all entries in a given chain
     while (true) {
-      cb(curr->GetObject());
+      if (!IsHidden(*curr))
+        cb(curr->GetObject());
       if (!curr->IsLink())
         break;
 
       DensePtr* mcurr = const_cast<DensePtr*>(curr);
 
-      if (ExpireIfNeeded(mcurr, &mcurr->AsLink()->next) && !mcurr->IsLink()) {
+      if (ExpireIfNeeded(mcurr, &mcurr->AsLink()->next, deleted) && !mcurr->IsLink()) {
         break;
       }
       curr = &curr->AsLink()->next;
@@ -885,10 +840,10 @@ uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
   // Check if the bucket on the left belongs to the home bucket.
   if (entries_idx > 0) {
     DensePtr* left_bucket = &entries[entries_idx - 1];
-    ExpireIfNeeded(nullptr, left_bucket);
+    ExpireIfNeeded(nullptr, left_bucket, deleted);
 
-    if (left_bucket->IsDisplaced() &&
-        left_bucket->GetDisplacedDirection() == -1) {  // left of the home bucket
+    if (left_bucket->IsDisplaced() && left_bucket->GetDisplacedDirection() == -1 &&
+        !IsHidden(*left_bucket)) {  // left of the home bucket
       cb(left_bucket->GetObject());
     }
   }
@@ -901,10 +856,10 @@ uint32_t DenseSet::Scan(uint32_t cursor, const ItemCb& cb) const {
 
   // Check if the bucket on the right belongs to the home bucket.
   DensePtr* right_bucket = &entries[entries_idx];
-  ExpireIfNeeded(nullptr, right_bucket);
+  ExpireIfNeeded(nullptr, right_bucket, deleted);
 
-  if (right_bucket->IsDisplaced() &&
-      right_bucket->GetDisplacedDirection() == 1) {  // right of the home bucket
+  if (right_bucket->IsDisplaced() && right_bucket->GetDisplacedDirection() == 1 &&
+      !IsHidden(*right_bucket)) {  // right of the home bucket
     cb(right_bucket->GetObject());
   }
 
@@ -924,14 +879,16 @@ auto DenseSet::NewLink(void* data, DensePtr next) -> DenseLinkKey* {
   return lk;
 }
 
-bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const {
+bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node,
+                                      vector<string>* deleted) const {
   DCHECK(node != nullptr);
   DCHECK(node->HasTtl());
 
-  bool deleted = false;
+  bool removed = false;
   do {
     uint32_t obj_time = ObjExpireTime(node->GetObject());
     if (obj_time > time_now_) {
+      pass_min_ = std::min(pass_min_, obj_time);
       break;
     }
 
@@ -939,29 +896,43 @@ bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const {
     // which dangles `node` (= &prev->AsLink()->next).
     const bool node_in_prev_link = prev != nullptr && node->IsObject();
 
+    deleted->emplace_back(ObjKey(node->GetObject()));
+
     // updates the *node to next item if relevant or resets it to empty.
     const_cast<DenseSet*>(this)->Delete(prev, node);
-    deleted = true;
+    removed = true;
 
     if (node_in_prev_link)
       break;
   } while (node->HasTtl());
 
-  return deleted;
+  return removed;
 }
 
-void DenseSet::CollectExpired() {
-  // Simply iterating over all items will remove expired
-  auto it = IteratorBase(this, false);
-  while (it.curr_entry_ != nullptr) {
-    it.Advance();
-  }
+uint32_t DenseSet::SweepExpired(uint32_t now, uint32_t cursor, unsigned steps,
+                                vector<string>* deleted) {
+  time_now_ = now;
+  if (cursor == 0)
+    pass_min_ = UINT32_MAX;
+  do {
+    cursor = ScanImpl(
+        cursor, [](const void*) {}, deleted);
+  } while (cursor != 0 && --steps > 0);
+
+  // Members added during the pass lowered pass_min_ too.
+  if (cursor == 0)
+    min_expiry_ = pass_min_;
+  return cursor;
 }
 
 size_t DenseSet::SizeSlow() {
-  if (expiration_used_)
-    CollectExpired();
-  return size_;
+  if (!expiration_used_ || time_now_ == 0)
+    return size_;
+
+  size_t visible = 0;
+  for (IteratorBase it{this, false}; it.owner_; it.Advance())
+    ++visible;
+  return visible;
 }
 
 }  // namespace dfly

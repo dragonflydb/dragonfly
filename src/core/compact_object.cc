@@ -883,8 +883,8 @@ template <typename Fn> auto DispatchSetOrMap(const CompactObj& obj, Fn&& fn) {
 }
 }  // namespace
 
-void CompactObj::SetMemberTime(uint32_t seconds) const {
-  DispatchSetOrMap(*this, [seconds](auto* s) { s->set_time(seconds); });
+void CompactObj::SetMemberTime(uint32_t seconds, bool hide_expired) const {
+  DispatchSetOrMap(*this, [=](auto* s) { s->set_time(seconds, hide_expired); });
 }
 
 uint32_t CompactObj::MemberTime() const {
@@ -893,6 +893,16 @@ uint32_t CompactObj::MemberTime() const {
 
 bool CompactObj::HasMemberExpiration() const {
   return DispatchSetOrMap(*this, [](auto* s) { return s->ExpirationUsed(); });
+}
+
+bool CompactObj::MemberExpiryDue(uint32_t now) const {
+  return DispatchSetOrMap(*this, [now](auto* s) { return s->ExpiryDue(now); });
+}
+
+uint32_t CompactObj::SweepMembers(uint32_t now, uint32_t cursor, unsigned steps,
+                                  std::vector<std::string>* deleted) const {
+  return DispatchSetOrMap(*this,
+                          [&](auto* s) { return s->SweepExpired(now, cursor, steps, deleted); });
 }
 
 void CompactObj::SetInt(int64_t val) {

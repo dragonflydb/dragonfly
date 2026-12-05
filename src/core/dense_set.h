@@ -3,10 +3,12 @@
 //
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -201,6 +203,12 @@ class DenseSet {
 
     void Advance();
 
+    // Moves past hidden members, see IsHidden().
+    void SkipHidden();
+
+    // One step of Advance, which may land on a hidden member.
+    void AdvanceRaw();
+
     DenseSet* owner_;
     ChainVectorIterator curr_list_;
     DensePtr* curr_entry_;
@@ -226,7 +234,7 @@ class DenseSet {
     return size_;
   }
 
-  // Returns an accurate size, post-expiration. O(n).
+  // Returns the number of members that are not hidden. O(n) when members have TTLs.
   size_t SizeSlow();
 
   bool Empty() const {
@@ -247,7 +255,20 @@ class DenseSet {
 
   using ItemCb = std::function<void(const void*)>;
 
-  uint32_t Scan(uint32_t cursor, const ItemCb& cb) const;
+  uint32_t Scan(uint32_t cursor, const ItemCb& cb) const {
+    return ScanImpl(cursor, cb, nullptr);
+  }
+
+  // Reads only hide expired members; this deletes the ones expired at `now`, appending them to
+  // `deleted`. Scans up to `steps` cursor steps from `cursor`. Returns the next cursor, 0 when the
+  // pass is complete.
+  uint32_t SweepExpired(uint32_t now, uint32_t cursor, unsigned steps,
+                        std::vector<std::string>* deleted);
+
+  // True if a member may have expired by `now`, so SweepExpired has work.
+  bool ExpiryDue(uint32_t now) const {
+    return expiration_used_ && min_expiry_ <= now;
+  }
   void Reserve(size_t sz);
 
   // Shrinks the table to the specified size. The size must be a power of 2,
@@ -257,9 +278,10 @@ class DenseSet {
 
   void Fill(DenseSet* other) const;
 
-  // set an abstract time that allows expiry.
-  void set_time(uint32_t val) {
+  // Sets the abstract time that allows expiry. Reads skip expired members only if hide_expired.
+  void set_time(uint32_t val, bool hide_expired = true) {
     time_now_ = val;
+    hide_expired_ = hide_expired;
   }
 
   uint32_t time_now() const {
@@ -278,9 +300,8 @@ class DenseSet {
   virtual uint32_t ObjExpireTime(const void* obj) const = 0;
   virtual void ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) = 0;
   virtual void ObjDelete(void* obj) const = 0;
+  virtual std::string_view ObjKey(const void* obj) const = 0;
   virtual void* ObjectClone(const void* obj, bool has_ttl, bool add_ttl) const = 0;
-
-  void CollectExpired();
 
   bool EraseInternal(void* obj, uint32_t cookie) {
     auto [prev, found] = Find(obj, BucketId(obj, cookie), cookie);
@@ -308,7 +329,7 @@ class DenseSet {
       return IteratorBase{};
 
     auto [bid, _, curr] = Find2(ptr, BucketId(ptr, cookie), cookie);
-    if (curr) {
+    if (curr && !IsHidden(*curr)) {
       return IteratorBase(this, entries_.begin() + bid, curr);
     }
     return IteratorBase{};
@@ -319,8 +340,6 @@ class DenseSet {
 
   // Wrap RandomChain() into iterator and advance with reservoir sampling
   IteratorBase GetRandomIterator();
-
-  void* PopInternal();
 
   void IncreaseMallocUsed(size_t delta) {
     obj_malloc_used_ += delta;
@@ -370,7 +389,10 @@ class DenseSet {
 
   // Return if bucket has no item which is not displaced and right/left bucket has no displaced item
   // belong to given bid
-  bool NoItemBelongsBucket(uint32_t bid) const;
+  bool NoItemBelongsBucket(uint32_t bid, std::vector<std::string>* deleted) const;
+
+  // Scan; also deletes expired members into `deleted` when it is set.
+  uint32_t ScanImpl(uint32_t cursor, const ItemCb& cb, std::vector<std::string>* deleted) const;
   void Grow(size_t prev_size);
 
   // ============ Pseudo Linked List Functions for interacting with Chains ==================
@@ -382,8 +404,13 @@ class DenseSet {
   // ============ Pseudo Linked List in DenseSet end ==================
 
   // returns (prev, item) pair. If item is root, then prev is null.
+  // The write-path probe: deletes a hidden match, so writes treat it as absent.
   std::pair<DensePtr*, DensePtr*> Find(const void* ptr, uint32_t bid, uint32_t cookie) {
     auto [_, p, c] = Find2(ptr, bid, cookie);
+    if (c && IsHidden(*c)) {
+      Delete(p, c);
+      return {nullptr, nullptr};
+    }
     return {p, c};
   }
 
@@ -398,15 +425,26 @@ class DenseSet {
     --num_links_;
   }
 
-  // Returns true if *node was deleted.
-  bool ExpireIfNeeded(DensePtr* prev, DensePtr* node) const {
-    if (node->HasTtl()) {
-      return ExpireIfNeededInternal(prev, node);
-    }
-    return false;
+  // An expired member: reads skip it, the write-path Find deletes it. A zero clock hides nothing.
+  bool IsHidden(const DensePtr& node) const {
+    return hide_expired_ && time_now_ != 0 && node.HasTtl() &&
+           ObjExpireTime(node.GetObject()) <= time_now_;
   }
 
-  bool ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const;
+  // Records that a member expires at `at`, for ExpiryDue().
+  void NoteExpiry(uint32_t at) const {
+    expiration_used_ = true;
+    min_expiry_ = std::min(min_expiry_, at);
+    pass_min_ = std::min(pass_min_, at);
+  }
+
+  // Returns true if *node was deleted. Deletes only for SweepExpired, which sets `deleted`.
+  bool ExpireIfNeeded(DensePtr* prev, DensePtr* node, std::vector<std::string>* deleted) const {
+    return deleted && node->HasTtl() && ExpireIfNeededInternal(prev, node, deleted);
+  }
+
+  bool ExpireIfNeededInternal(DensePtr* prev, DensePtr* node,
+                              std::vector<std::string>* deleted) const;
 
   // Deletes the object pointed by ptr and removes it from the set.
   // If ptr is a link then it will be deleted internally.
@@ -426,6 +464,10 @@ class DenseSet {
   uint32_t time_now_ = 0;
 
   mutable bool expiration_used_ = false;
+
+  mutable uint32_t min_expiry_ = UINT32_MAX;  // no member expires before it
+  mutable uint32_t pass_min_ = UINT32_MAX;    // the same, for the running SweepExpired pass
+  bool hide_expired_ = true;
 };
 
 inline void* DenseSet::FindInternal(const void* obj, uint64_t hashcode, uint32_t cookie) const {

@@ -337,7 +337,7 @@ bool IterateMap(const PrimeValue& pv, const IterateKVFunc& func, bool allow_yiel
 
 void* GetStringMap(const PrimeValue& pv, const DbContext& db_context) {
   DCHECK_EQ(pv.Encoding(), kEncodingStrMap2);
-  pv.SetMemberTime(MemberTimeSeconds(db_context.time_now_ms));
+  db_context.SetMemberClock(pv);
   return pv.RObjPtr();
 }
 

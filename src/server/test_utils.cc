@@ -38,6 +38,7 @@ using namespace std;
 ABSL_DECLARE_FLAG(string, dbfilename);
 ABSL_DECLARE_FLAG(double, rss_oom_deny_ratio);
 ABSL_DECLARE_FLAG(uint32_t, num_shards);
+ABSL_DECLARE_FLAG(uint32_t, dbnum);
 ABSL_FLAG(bool, force_epoll, false, "If true, uses epoll api instead iouring to run tests");
 ABSL_DECLARE_FLAG(uint32_t, acllog_max_len);
 ABSL_DECLARE_FLAG(bool, enable_heartbeat_rss_eviction);
@@ -562,6 +563,27 @@ RespExpr BaseFamilyTest::Run(std::string_view id, ArgSlice slice) {
   last_cmd_dbg_info_ = context->last_cmd_stats;
 
   return conn_wrapper->ParseResponse(single_response_);
+}
+
+void BaseFamilyTest::RunExpirySweep() {
+  // Each step runs in its own fiber: DeleteExpiredStep stops after 1ms of fiber running time.
+  for (DbIndex db = 0; db < absl::GetFlag(FLAGS_dbnum); ++db) {
+    atomic_bool pending = true;
+    while (pending) {
+      pending = false;
+      shard_set->RunBlockingInParallel([&](EngineShard* shard) {
+        Namespace& ns = namespaces->GetDefaultNamespace();
+        DbSlice& db_slice = ns.GetDbSlice(shard->shard_id());
+        if (!db_slice.IsDbValid(db))
+          return;
+
+        // A step traverses the whole small test table; repeat while a large container is pending.
+        db_slice.DeleteExpiredStep(DbContext{&ns, db, TEST_current_time_ms}, 1u << 16);
+        if (db_slice.GetDBTable(db)->member_sweep.cursor != 0)
+          pending = true;
+      });
+    }
+  }
 }
 
 void BaseFamilyTest::RunMany(const std::vector<std::vector<std::string>>& cmds) {
