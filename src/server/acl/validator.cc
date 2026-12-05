@@ -43,15 +43,16 @@ bool IsDbAllowed(size_t acl_db, size_t db_index, const CommandId& id, const Pars
     return true;
 
   // Once we support db ranges this must change.
-  if (id.name() == "MOVE")
+  if (id.name() == "MOVE" || id.name() == "FLUSHALL")
     return false;
 
   if (acl_db != db_index && id.IsTransactional())
     return false;
 
-  size_t target_db = 0;
+  // Same parsing as the SELECT handler, which reads "-0" as db 0.
+  int64_t target_db = 0;
   return !(tail_args.size() == 1 && id.name() == "SELECT" &&
-           absl::SimpleAtoi(tail_args[0], &target_db) && target_db != acl_db);
+           absl::SimpleAtoi(tail_args[0], &target_db) && target_db != static_cast<int64_t>(acl_db));
 }
 
 // PSUBSCRIBE patterns are compared literally against the user's channel globs.
