@@ -495,6 +495,9 @@ void CmdMerge(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (write_result == OpStatus::INVALID_VALUE) {
     return rb->SendError("CMS: dimension mismatch");
   }
+  if (write_result != OpStatus::OK) {
+    return rb->SendError(write_result);
+  }
   return rb->SendOk();
 }
 
