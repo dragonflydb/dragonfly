@@ -44,7 +44,10 @@ void IndexBuilder::Start(const OpArgs& op_args, bool is_restored,
   for (double& weight : weights_)
     weight /= total;
 
-  auto cb = [this, table, db_cntx = op_args.db_cntx, on_complete = std::move(on_complete)] {
+  // The build runs after the command, where deleting expired fields would not be journaled.
+  DbContext build_cntx = op_args.db_cntx;
+  build_cntx.time_now_ms = 0;
+  auto cb = [this, table, db_cntx = build_cntx, on_complete = std::move(on_complete)] {
     CursorLoop(table.get(), db_cntx);
     phase_done_[kScan] = 1;
     VectorLoop(table.get(), db_cntx);

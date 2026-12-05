@@ -862,7 +862,8 @@ void ShardDocIndex::SyncDeferredHnsw(HnswWriteLocks locks) {
     if (!ns || !key_index_.IsValid(id))
       continue;
 
-    DbContext db_cntx{ns, 0, GetCurrentTimeMs()};
+    // Outside a command: a zero clock keeps expired fields, whose deletion would not be journaled.
+    DbContext db_cntx{ns, 0, 0};
     DbSlice& db_slice = db_cntx.GetDbSlice(EngineShard::tlocal()->shard_id());
     if (!db_slice.IsDbValid(0))
       continue;

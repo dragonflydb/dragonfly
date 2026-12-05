@@ -337,7 +337,9 @@ bool IterateMap(const PrimeValue& pv, const IterateKVFunc& func, bool allow_yiel
 
 void* GetStringMap(const PrimeValue& pv, const DbContext& db_context) {
   DCHECK_EQ(pv.Encoding(), kEncodingStrMap2);
-  pv.SetMemberTime(MemberTimeSeconds(db_context.time_now_ms));
+
+  // A zero clock disables lazy expiry, for walks outside a command that must not delete fields.
+  pv.SetMemberTime(db_context.time_now_ms ? MemberTimeSeconds(db_context.time_now_ms) : 0);
   return pv.RObjPtr();
 }
 
