@@ -631,11 +631,9 @@ string ConnectionLogContext(const facade::Connection* conn) {
   return absl::StrCat("(", conn->RemoteEndpointStr(), ")");
 }
 
-string FailedCommandToString(const CommandId& cid, const facade::ParsedArgs& args,
-                             std::string_view reason) {
+string CommandToString(const CommandId& cid, const facade::ParsedArgs& args) {
   constexpr size_t kMaxArgCount = 31;
   constexpr size_t kMaxArgLength = 128;
-  constexpr size_t kMaxReasonLength = 256;
 
   string result;
   absl::StrAppend(&result, " ", cid.name());
@@ -666,10 +664,17 @@ string FailedCommandToString(const CommandId& cid, const facade::ParsedArgs& arg
     }
   }
 
+  return result;
+}
+
+string FailedCommandToString(const CommandId& cid, const facade::ParsedArgs& args,
+                             std::string_view reason) {
+  constexpr size_t kMaxReasonLength = 256;
+  string result = CommandToString(cid, args);
   // Lua error messages for EVAL can contain user-supplied data (PII).
   // "Error running script (call to <sha>): <lua_error>" — strip everything after "): ".
   string_view safe_reason = reason.substr(0, kMaxReasonLength);
-  if (is_eval && absl::StartsWith(reason, "Error running script (call to ")) {
+  if (cid.IsEvalGroup() && absl::StartsWith(reason, "Error running script (call to ")) {
     auto sep = reason.find("): ");
     if (sep != string_view::npos)
       safe_reason = reason.substr(0, sep + 1);
@@ -1336,7 +1341,8 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
   // If there is no connection owner, it means the command it being called
   // from another command or used internally, therefore is always permitted.
   if (dfly_cntx.conn() != nullptr && !dfly_cntx.conn()->IsPrivileged() && cid.IsRestricted()) {
-    VLOG(1) << "Non-admin attempt to execute " << cid.name() << " " << tail_args << " "
+    VLOG(1) << "Non-admin attempt to execute"
+            << FailedCommandToString(cid, tail_args, "restricted command (admin only)") << " "
             << ConnectionLogContext(dfly_cntx.conn());
     return ErrorReply{"Cannot execute restricted command (admin only)", kRestrictDenied};
   }
@@ -1540,7 +1546,7 @@ DispatchResult Service::DispatchCommand(
     if (VLOG_IS_ON(2)) {
       bool under_script = bool(dfly_cntx->conn_state.script_info);
       LOG(INFO) << "Got (" << conn->GetClientId() << "): " << (under_script ? "LUA " : "")
-                << cid->name() << " " << args_no_cmd
+                << CommandToString(*cid, args_no_cmd)
                 << " in dbid=" << dfly_cntx->conn_state.db_index;
     }
 

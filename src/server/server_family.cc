@@ -3412,6 +3412,7 @@ string ServerFamily::FormatInfoMetrics(
     append("arch_bits", 64);
     // Add process_id for Redis compatibility (same order as Redis INFO output).
     append("process_id", getpid());
+    append("run_id", replica_manager_.master_replid());
 
     if (show_managed_info) {
       append("os", GetOSString());
@@ -3734,7 +3735,7 @@ string ServerFamily::FormatInfoMetrics(
 
   auto add_repl_info = [&] {
     if (!m.replica_side_info) {
-      vector<ReplicaRoleInfo> replicas_info = dfly_cmd_->GetReplicasRoleInfo();
+      vector<ReplicaRoleInfo> replicas_info = dfly_cmd_->GetReplicasRoleInfo(/*include_lag=*/true);
       append("role", "master");
       append("connected_slaves", replicas_info.size());
 

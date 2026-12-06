@@ -950,14 +950,16 @@ std::vector<std::shared_ptr<DflyCmd::ReplicaInfo>> DflyCmd::GetReplicaInfoSnapsh
   return result;
 }
 
-std::vector<ReplicaRoleInfo> DflyCmd::GetReplicasRoleInfo() const {
+std::vector<ReplicaRoleInfo> DflyCmd::GetReplicasRoleInfo(bool include_lag) const {
   std::vector<ReplicaRoleInfo> vec;
   auto replica_infos = tl_replica_infos;
   if (!replica_infos)
     return vec;
 
   vec.reserve(replica_infos->size());
-  std::map<uint32_t, LSN> replication_lags = ReplicationLags(*replica_infos);
+  std::map<uint32_t, LSN> replication_lags;
+  if (include_lag)
+    replication_lags = ReplicationLags(*replica_infos);
 
   for (const auto& [id, info] : *replica_infos) {
     SyncState state = info->GetReplicaState();
@@ -1127,7 +1129,7 @@ void DflyCmd::ForceReplicasToFullSync() {
 }
 
 bool DflyCmd::AreAllReplicasInStableSync() const {
-  auto roles = GetReplicasRoleInfo();
+  auto roles = GetReplicasRoleInfo(/*include_lag=*/true);
   if (roles.empty()) {
     return true;
   }

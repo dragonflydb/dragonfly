@@ -280,7 +280,7 @@ class DflyCmd {
   std::shared_ptr<ReplicaInfo> GetReplicaInfoFromConnection(ConnectionState* state);
 
   // Master-side command. Provides Replica info.
-  std::vector<ReplicaRoleInfo> GetReplicasRoleInfo() const ABSL_LOCKS_EXCLUDED(mu_);
+  std::vector<ReplicaRoleInfo> GetReplicasRoleInfo(bool include_lag) const ABSL_LOCKS_EXCLUDED(mu_);
 
   // Oldest connected replica version, or CURRENT_VER if none. Reads the cache without locking.
   static DflyVersion GetMinReplicaVersion() {

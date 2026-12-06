@@ -1825,11 +1825,13 @@ auto DbSlice::DeleteExpiredStep(const Context& cntx, unsigned count) -> DeleteEx
 
   while (result.traversed < count / 3 && quota_remains()) {
     db.expire_cursor = db.prime.TraverseBySegmentOrder(db.expire_cursor, cb, kStep);
+    if (!db.expire_cursor)
+      return result;
   }
 
   // Continue traversing if we had a strong deletion rate among checked TTL keys.
   if (result.deleted * 4 > checked) {
-    while (result.traversed < count && quota_remains()) {
+    while (db.expire_cursor && result.traversed < count && quota_remains()) {
       db.expire_cursor = db.prime.TraverseBySegmentOrder(db.expire_cursor, cb, kStep);
     }
   }

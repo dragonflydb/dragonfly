@@ -554,7 +554,7 @@ void Metrics::Print(uint64_t uptime, const CommandRegistry* registry, DflyCmd* d
                               reconnect_count, MetricType::COUNTER, &resp->body());
   } else {  // Master side
     string replication_lag_metrics;
-    vector<ReplicaRoleInfo> replicas_info = dfly_cmd->GetReplicasRoleInfo();
+    vector<ReplicaRoleInfo> replicas_info = dfly_cmd->GetReplicasRoleInfo(/*include_lag=*/true);
     if (legacy) {
       AppendMetricWithoutLabels(
           "replication_streaming_bytes", "Stable sync replication memory usage",

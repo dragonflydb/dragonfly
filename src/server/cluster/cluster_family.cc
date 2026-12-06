@@ -155,7 +155,8 @@ ClusterShardInfo ClusterFamily::GetEmulatedShardInfo(ConnectionContext* cntx) co
     info.master = {AnnouncedNodeInfo(cntx->conn(), id_), NodeHealth::ONLINE};
 
     if (cntx->conn()->IsPrivileged() || !absl::GetFlag(FLAGS_managed_service_info)) {
-      for (const auto& replica : server_family_->GetDflyCmd()->GetReplicasRoleInfo()) {
+      for (const auto& replica :
+           server_family_->GetDflyCmd()->GetReplicasRoleInfo(/*include_lag=*/false)) {
         info.replicas.push_back({{.id = replica.id,
                                   .ip = replica.address,
                                   .port = static_cast<uint16_t>(replica.listening_port)},
