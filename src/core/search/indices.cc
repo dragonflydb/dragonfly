@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <ranges>
 
 #include "base/flags.h"
@@ -374,6 +375,12 @@ std::optional<GeoIndex::point> GetGeoPoint(const string_view& geo_string) {
   return GeoIndex::point{lon, lat};
 }
 
+// The range tree keeps one entry per (doc, value) pair.
+absl::Span<double> SortedUnique(absl::Span<double> values) {
+  rng::sort(values);
+  return values.first(values.size() - rng::unique(values).size());
+}
+
 };  // namespace
 
 class RangeTreeAdapter : public NumericIndex::RangeTreeBase {
@@ -503,17 +510,19 @@ NumericIndex::NumericIndex(size_t max_range_block_size, PMR_NS::memory_resource*
 
 bool NumericIndex::Add(DocId id, const DocumentAccessor& doc, string_view field) {
   auto numbers = doc.GetNumbers(field);
-  if (!numbers) {
+
+  // The range tree takes finite values only.
+  if (!numbers || !rng::all_of(*numbers, [](double v) { return std::isfinite(v); })) {
     return false;
   }
 
-  range_tree_->Add(id, absl::MakeSpan(numbers.value()));
+  range_tree_->Add(id, SortedUnique(absl::MakeSpan(numbers.value())));
   return true;
 }
 
 void NumericIndex::Remove(DocId id, const DocumentAccessor& doc, string_view field) {
   auto numbers = doc.GetNumbers(field).value();
-  range_tree_->Remove(id, absl::MakeSpan(numbers));
+  range_tree_->Remove(id, SortedUnique(absl::MakeSpan(numbers)));
 }
 
 void NumericIndex::FinalizeInitialization(size_t* done) {

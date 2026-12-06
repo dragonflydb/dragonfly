@@ -577,6 +577,31 @@ TEST_F(SearchTest, MatchDoubleRange) {
   }
 }
 
+// A repeated value is indexed once, also when its document is updated during the initial build.
+TEST(NumericIndexTest, RepeatedValue) {
+  struct NumbersDoc : public MockedDocument {
+    explicit NumbersDoc(NumsList v) : values{std::move(v)} {
+    }
+
+    std::optional<NumsList> GetNumbers(string_view) const override {
+      return values;
+    }
+
+    NumsList values;
+  };
+
+  NumericIndex index{RangeTree::kDefaultMaxRangeBlockSize, PMR_NS::get_default_resource()};
+  index.Add(0, NumbersDoc{{5, 7, 5}}, "n");
+  index.Remove(0, NumbersDoc{{5, 7, 5}}, "n");
+  index.Add(0, NumbersDoc{{5}}, "n");
+
+  // A non-finite value rejects the document; NaN would also keep the two 5s apart in sorting.
+  EXPECT_FALSE(index.Add(1, NumbersDoc{{5, NAN, 5}}, "n"));
+  index.FinalizeInitialization(nullptr);
+
+  EXPECT_THAT(index.Range(5, 5).Take(), testing::ElementsAre(0));
+}
+
 TEST_F(SearchTest, MatchStar) {
   PrepareQuery("*");
   ExpectAll("one", "two", "three", "and", "all", "documents");
