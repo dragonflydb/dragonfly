@@ -2797,7 +2797,7 @@ TEST_F(SearchFamilyTest, FtProfileInvalidQuery) {
   EXPECT_THAT(resp, ErrArg("Invalid field: nosuch"));
 
   resp = Run({"ft.profile", "i1", "search", "query", "@{invalid13289}"});
-  EXPECT_THAT(resp, ErrArg("query syntax error"));
+  EXPECT_THAT(resp, ErrArg("Query syntax error"));
 }
 
 TEST_F(SearchFamilyTest, FtProfileSearchFilterParam) {
