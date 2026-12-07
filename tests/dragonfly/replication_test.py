@@ -1225,6 +1225,9 @@ async def test_script_transfer(df_factory):
 async def test_role_command(df_factory, n_keys=20):
     master, [replica], c_master, [c_replica] = await setup_replication(df_factory, connect=False)
 
+    master_run_id = (await c_master.info("server"))["run_id"]
+    replica_run_id = (await c_replica.info("server"))["run_id"]
+    assert master_run_id != replica_run_id
     assert await c_master.execute_command("role") == master_role_reply([])
     await start_replication(c_replica, master.port)
 
@@ -1234,12 +1237,16 @@ async def test_role_command(df_factory, n_keys=20):
 
     assert await c_master.execute_command("role") == master_role_reply(replica)
     assert await c_replica.execute_command("role") == replica_role_reply(master)
+    assert (await c_master.info("server"))["run_id"] == master_run_id
+    assert (await c_replica.info("server"))["run_id"] == replica_run_id
 
     # This tests that we react fast to socket shutdowns and don't hang on
     # things like the ACK or execution fibers.
     master.stop()
     await asyncio.sleep(0.1)
     assert await c_replica.execute_command("role") == replica_role_reply(master, state="connecting")
+    await c_replica.execute_command("replicaof", "no", "one")
+    assert (await c_replica.info("server"))["run_id"] == replica_run_id
 
     await c_master.connection_pool.disconnect()
     await c_replica.connection_pool.disconnect()

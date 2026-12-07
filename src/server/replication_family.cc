@@ -451,7 +451,7 @@ void ReplicationFamily::Role(facade::CmdArgParser /*parser*/, CommandContext* cm
   if (!replica_info) {
     rb->StartArray(2);
     rb->SendBulkString("master");
-    auto vec = dfly_cmd_->GetReplicasRoleInfo();
+    auto vec = dfly_cmd_->GetReplicasRoleInfo(/*include_lag=*/false);
     rb->StartArray(vec.size());
     for (auto& data : vec) {
       rb->StartArray(3);
