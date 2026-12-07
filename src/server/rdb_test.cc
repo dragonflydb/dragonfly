@@ -1590,6 +1590,18 @@ TEST_F(RdbTest, LoadSkipsEmptyKey) {
   EXPECT_THAT(Run({"exists", "e"}), IntArg(0));
 }
 
+// Header-only intset 'i' (int16 encoding, 0 members), as saved by older versions, followed by
+// string 'f'. The empty intset must be skipped without aborting the load.
+TEST_F(RdbTest, LoadSkipsEmptyIntset) {
+  uint8_t rdb[] = {0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31, 0x31, 0xfe, 0x00, 0x0b, 0x01,
+                   0x69, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x66,
+                   0x01, 0x76, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  auto ec = LoadRdbBytes(rdb, sizeof(rdb));
+  ASSERT_FALSE(ec) << ec.message();
+  EXPECT_EQ(Run("get f"), "v");
+  EXPECT_THAT(Run("exists i"), IntArg(0));
+}
+
 // Odd hash listpack (f1, v1, f2) on the file-load path must fail the load, else HGETALL
 // NULL-derefs the unpaired value.
 TEST_F(RdbTest, LoadRejectsOddHashListpack) {
