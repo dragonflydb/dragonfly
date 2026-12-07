@@ -1600,6 +1600,7 @@ TEST_F(SearchFamilyTest, JsonArrayValues) {
 {
   "name": "Caren",
   "plays" : [
+    {"game": "Doom", "score": 20},
     {"game": "Mario", "score": 9},
     {"game": "Doom", "score": 20}
   ],
@@ -8481,6 +8482,13 @@ TEST_F(SearchFamilyTest, NumericIndexRejectsNonFiniteValues) {
   // Non-finite docs are not in the numeric index; only doc:5 should match the range query.
   auto resp = Run({"FT.SEARCH", "idx", "@val:[-inf +inf]"});
   EXPECT_THAT(resp, RespArray(ElementsAre(IntArg(1), "doc:5", _)));
+
+  // JSON follows the same rule; 1e400 does not fit a double and is stored as inf.
+  Run({"FT.CREATE", "jidx", "ON", "JSON", "PREFIX", "1", "j:", "SCHEMA", "$.val[*]", "AS", "val",
+       "NUMERIC"});
+  Run({"JSON.SET", "j:1", "$", R"({"val": [7, 1e400]})"});
+  Run({"JSON.SET", "j:2", "$", R"({"val": [42]})"});
+  EXPECT_THAT(Run({"FT.SEARCH", "jidx", "@val:[-inf +inf]"}), AreDocIds("j:2"));
 }
 
 class HnswRaceTest : public BaseFamilyTest {
