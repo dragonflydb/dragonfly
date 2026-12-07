@@ -21,7 +21,6 @@
 #include "io/file_util.h"
 #include "server/error.h"
 #include "server/journal/aof.h"
-#include "server/journal/aof_chain_reader.h"
 #include "server/journal/aof_segment_writer.h"
 #include "util/fibers/uring_file.h"
 
@@ -303,7 +302,7 @@ error_code CollectAofGarbage(string_view dir, const AofManifest& manifest, AofGc
     if ((opts.remove_tmp && name.ends_with(".tmp")) ||
         (opts.remove_discarded && name.ends_with(".discarded")) ||
         (AofSegmentWriter::ParseSegmentName(name, &sid, &seq) &&
-         (sid >= manifest.cuts.size() ? opts.remove_other_shards : seq < manifest.cuts[sid].seq)) ||
+         (sid >= manifest.cuts.size() || seq < manifest.cuts[sid].seq)) ||
         (IsOwnedBaseFileName(name) && !IsCurrentBaseFile(name, manifest))) {
       garbage.push_back(path);
     }
@@ -328,12 +327,13 @@ error_code DiscardMismatchedShardCountSegments(string_view dir, const AofManifes
     auto file = util::fb2::OpenLinux(path, O_RDONLY, 0);
     if (!file)
       return file.error();
-    io::Result<optional<AofSegmentHeader>> hdr = ReadAofSegmentHeader(file->get());
-    if (!hdr)
-      return hdr.error();
+    string hdr_bytes(kAofSegmentHeaderSize, '\0');
+    iovec v{hdr_bytes.data(), hdr_bytes.size()};
+    RETURN_ON_ERR((*file)->Read(&v, 1, 0, 0));
 
     // An invalid header is the chain reader's to report.
-    if (*hdr && (*hdr)->shard_count != manifest.cuts.size())
+    auto hdr = DecodeAofSegmentHeader(hdr_bytes);
+    if (hdr && hdr->shard_count != manifest.cuts.size())
       mismatched.emplace_back(seq, path);
   }
   sort(mismatched.rbegin(), mismatched.rend());

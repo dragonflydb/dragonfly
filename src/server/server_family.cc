@@ -1142,7 +1142,7 @@ optional<size_t> CommitAofCheckpoint(const string& base_file, bool owned,
       streamer->OnCheckpoint(cuts[shard->shard_id()].lsn);
   });
   // Also deletes the previous base if the AOF owned it.
-  AofGcOptions gc{.remove_discarded = true, .remove_other_shards = true};
+  AofGcOptions gc{.remove_discarded = true};
   if (error_code ec = CollectAofGarbage(dir, *manifest, gc); ec)
     LOG(WARNING) << "Failed to remove AOF segments below the cut: " << ec.message();
   return AofBaseSize(dir, manifest->base_path);
@@ -1297,7 +1297,7 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
   // count than the manifest. Set them aside, or replay refuses them.
   if (error_code ec = DiscardMismatchedShardCountSegments(dir, manifest); ec)
     ErrorAndExit(absl::StrCat("failed to discard AOF segments: ", ec.message()));
-  AofGcOptions gc{.remove_tmp = true, .remove_other_shards = true};
+  AofGcOptions gc{.remove_tmp = true};
   if (error_code ec = CollectAofGarbage(dir, manifest, gc); ec)
     ErrorAndExit(absl::StrCat("failed to remove stale AOF files: ", ec.message()));
 

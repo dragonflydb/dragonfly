@@ -5,7 +5,6 @@
 #pragma once
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -19,9 +18,6 @@ class LinuxFile;
 }  // namespace util::fb2
 
 namespace dfly {
-
-// Reads a segment's header from the start of its file; nullopt if it does not decode.
-io::Result<std::optional<AofSegmentHeader>> ReadAofSegmentHeader(util::fb2::LinuxFile* file);
 
 // Reads one shard's AOF chain, its segments in seq order, as a single stream of journal records.
 // An io::Source, so JournalReader can read from it directly. Runs on a proactor thread, and is

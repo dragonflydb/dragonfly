@@ -78,14 +78,12 @@ struct AofGcOptions {
 
   // Discarded segments are kept until the next checkpoint commits.
   bool remove_discarded = false;
-
-  // Segments of shard ids the manifest does not have (a shard count change). Only when no running
-  // streamer can own them: at startup, before the streamers start, or with a manifest written for
-  // the current shard count.
-  bool remove_other_shards = false;
 };
 
-// Deletes the segments below each shard's cut and owned bases the manifest does not name.
+// Deletes the segments below each shard's cut or of shard ids without a cut, and owned bases the
+// manifest does not name. No chain replays a shard id without a cut. Such segments are left when
+// fewer shards load the AOF (the old shards' segments, once the checkpoint commits), or when more
+// shards load it and crash before the checkpoint commits (the new shards' empty segments).
 std::error_code CollectAofGarbage(std::string_view dir, const AofManifest& manifest,
                                   AofGcOptions opts);
 

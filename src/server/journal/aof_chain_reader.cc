@@ -43,14 +43,6 @@ error_code LastErrno() {
 
 }  // namespace
 
-io::Result<optional<AofSegmentHeader>> ReadAofSegmentHeader(util::fb2::LinuxFile* file) {
-  string hdr(kAofSegmentHeaderSize, '\0');
-  iovec v{hdr.data(), hdr.size()};
-  if (error_code ec = file->Read(&v, 1, 0, 0); ec)
-    return nonstd::make_unexpected(ec);
-  return DecodeAofSegmentHeader(hdr);
-}
-
 AofChainReader::AofChainReader(string dir, uint32_t shard_id, uint32_t shard_count)
     : dir_(std::move(dir)), shard_id_(shard_id), shard_count_(shard_count) {
 }
@@ -113,12 +105,12 @@ error_code AofChainReader::Open(uint64_t cut_seq) {
 
     // TODO: posix_fadvise(POSIX_FADV_SEQUENTIAL) doubles the kernel's readahead for our reads.
 
-    io::Result<optional<AofSegmentHeader>> read = ReadAofSegmentHeader(seg.file.get());
-    if (!read)
-      return read.error();
+    string hdr_bytes(kAofSegmentHeaderSize, '\0');
+    iovec v{hdr_bytes.data(), hdr_bytes.size()};
+    RETURN_ON_ERR(seg.file->Read(&v, 1, 0, 0));
 
     // The header must be valid and match the file's name.
-    const optional<AofSegmentHeader>& hdr = *read;
+    auto hdr = DecodeAofSegmentHeader(hdr_bytes);
     if (!hdr || hdr->shard_id != shard_id_ || hdr->seq != seg.seq) {
       LOG(ERROR) << "Invalid AOF segment header: " << SegmentPath(seg.seq);
       return AofError::kBadSegmentHeader;
