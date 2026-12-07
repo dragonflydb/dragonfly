@@ -309,6 +309,11 @@ void StringMap::ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) {
   return SdsUpdateExpireTime(obj, time_now() + ttl_sec, 8);
 }
 
+std::string_view StringMap::ObjKey(const void* obj) const {
+  sds s = (sds)obj;
+  return {s, sdslen(s)};
+}
+
 void StringMap::ObjDelete(void* obj) const {
   sds s1 = (sds)obj;
   sds value = GetValue(s1);

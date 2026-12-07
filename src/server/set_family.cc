@@ -17,6 +17,7 @@ extern "C" {
 #include "base/logging.h"
 #include "base/stl_util.h"
 #include "core/detail/listpack_wrap.h"
+#include "core/member_expiry.h"
 #include "core/oah_set.h"
 #include "core/string_set.h"
 #include "facade/cmd_arg_parser.h"
@@ -135,8 +136,10 @@ struct StringSetWrapper {
   pair<unsigned, bool> Remove(const ParsedArgs& entries) const {
     return VisitSet(obj_, [&](auto* s) {
       unsigned removed = 0;
-      for (string_view member : entries)
+      for (string_view member : entries) {
+        SkipMemberExpiry skip{member};
         removed += s->Erase(member);
+      }
       return std::pair<unsigned, bool>{removed, s->Empty()};
     });
   }
