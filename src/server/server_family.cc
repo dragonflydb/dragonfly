@@ -1142,7 +1142,8 @@ optional<size_t> CommitAofCheckpoint(const string& base_file, bool owned,
       streamer->OnCheckpoint(cuts[shard->shard_id()].lsn);
   });
   // Also deletes the previous base if the AOF owned it.
-  if (error_code ec = CollectAofGarbage(dir, *manifest, /*remove_discarded=*/true); ec)
+  AofGcOptions gc{.remove_discarded = true};
+  if (error_code ec = CollectAofGarbage(dir, *manifest, gc); ec)
     LOG(WARNING) << "Failed to remove AOF segments below the cut: " << ec.message();
   return AofBaseSize(dir, manifest->base_path);
 }
@@ -1283,12 +1284,21 @@ enum class AofResumeResult : uint8_t {
 
   // A REPLICAOF cancelled it, see CancelAofRestore().
   kCancelled,
+
+  // The log was written by another shard count: the old chains cannot continue, so appending is
+  // paused and a checkpoint must replace them before serving.
+  kNeedsCheckpoint,
 };
 
 // Loads the manifest's base, replays the log on top and resumes it. The caller holds LOADING.
 AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service* service,
                           const AofRestoreState* restore, const AofLoadFn& load) {
-  if (error_code ec = CollectAofGarbage(dir, manifest); ec)
+  // A crash during a shard count change can leave empty segments whose header has another shard
+  // count than the manifest. Set them aside, or replay refuses them.
+  if (error_code ec = DiscardMismatchedShardCountSegments(dir, manifest); ec)
+    ErrorAndExit(absl::StrCat("failed to discard AOF segments: ", ec.message()));
+  AofGcOptions gc{.remove_tmp = true};
+  if (error_code ec = CollectAofGarbage(dir, manifest, gc); ec)
     ErrorAndExit(absl::StrCat("failed to remove stale AOF files: ", ec.message()));
 
   // No expiry or eviction from the base load until the streamers run: a key may pass its deadline
@@ -1317,6 +1327,12 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
   // A replay that ended without noticing a shutdown, e.g. an empty log.
   if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
     return AofResumeResult::kStopped;
+  if (resume.empty()) {
+    LOG(INFO) << "AOF replayed " << manifest.cuts.size() << " chains into " << shard_set->size()
+              << " shards; a checkpoint replaces them before serving";
+    StartPausedStreamers(dir, manifest);
+    return AofResumeResult::kNeedsCheckpoint;
+  }
   if (!StartStreamers(dir, resume))
     ErrorAndExit("failed to open AOF segments");
 
@@ -1338,6 +1354,10 @@ struct AofBase {
 
   // A shutdown stopped the restore: nothing was appended and no streamer runs.
   bool cancelled = false;
+
+  // The log was written by another shard count: appending is paused and expiry is off, and a
+  // checkpoint must replace the old chains before serving.
+  bool needs_checkpoint = false;
 };
 
 // How startup restores the AOF, decided before the server listens.
@@ -1434,6 +1454,10 @@ AofBase RunAof(const string& dir, const AofStartPlan& plan, Service* service,
           break;
         case AofResumeResult::kCancelled:
           base.rebasing = true;
+          break;
+        case AofResumeResult::kNeedsCheckpoint:
+          base_path = plan.manifest.base_path;
+          base.needs_checkpoint = true;
           break;
       }
       break;
@@ -1856,6 +1880,17 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
             data->aof_base_size = base.size;
             data->aof_rebase = base.rebasing ? AofRebase::kSyncing : AofRebase::kNone;
           });
+
+          // Still LOADING, so no client write lands before the new base covers the replayed data.
+          // A failure exits: the old manifest and chains stay, so the next start retries.
+          if (base.needs_checkpoint) {
+            if (GenericError ec = DoAofCheckpoint(/*ignore_state=*/true);
+                ec && ServerState::tlocal()->gstate() != GlobalState::SHUTTING_DOWN) {
+              ErrorAndExit(
+                  absl::StrCat("AOF checkpoint after a shard count change failed: ", ec.Format()));
+            }
+            AllowExpiryOnAllShards(true);
+          }
           aof_checkpoint_fb_ = service_.proactor_pool().GetNextProactor()->LaunchFiber(
               "aof_checkpoint", [this] { AofCheckpointScheduling(); });
           service_.RemoveLoadingState();
@@ -2279,7 +2314,7 @@ void ServerFamily::StartAofRebaseCheckpoint() {
     aof_checkpoint_wake_.Notify();
 }
 
-GenericError ServerFamily::DoAofCheckpoint() {
+GenericError ServerFamily::DoAofCheckpoint(bool ignore_state) {
 #ifdef __linux__
   // A failure before the save starts is a failed checkpoint too; the save records its own.
   auto fail = [this](GenericError ec) {
@@ -2309,12 +2344,12 @@ GenericError ServerFamily::DoAofCheckpoint() {
   CHECK_NOTNULL(cid);
   boost::intrusive_ptr<Transaction> trans(new Transaction{cid});
   trans->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
-  DoSaveCheckAndStartOpts opts{.aof_owned_base = true};
+  DoSaveCheckAndStartOpts opts{.ignore_state = ignore_state, .aof_owned_base = true};
   if (GenericError ec = DoSaveCheckAndStart(SaveCmdOptions{true, {}, basename}, trans.get(), opts);
       ec) {
     return ec;
   }
-  return WaitUntilSaveFinished(trans.get());
+  return WaitUntilSaveFinished(trans.get(), ignore_state);
 #else
   return GenericError(make_error_code(errc::not_supported), "--aof is supported only on Linux");
 #endif

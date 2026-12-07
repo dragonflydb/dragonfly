@@ -26,10 +26,9 @@ struct AofResume {
 
 #ifdef __linux__
 
-// Replays every shard's AOF chain from its cut in the manifest, in parallel, global commands
-// meeting at the barrier, and fills resume with where each shard's log continues. Runs while the
-// server is LOADING, after the manifest's base was loaded. Setting cancel stops it before the next
-// record; it then returns operation_canceled.
+// Replays each shard's log, starting at the manifest's cut, on top of the loaded base.
+// If the shard count is unchanged, fills resume with where each log continues; otherwise leaves it
+// empty. Returns operation_canceled if cancel is set.
 std::error_code ReplayAof(std::string_view dir, const AofManifest& manifest, Service* service,
                           const std::atomic_bool* cancel, std::vector<AofResume>* resume);
 

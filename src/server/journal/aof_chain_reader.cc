@@ -116,7 +116,7 @@ error_code AofChainReader::Open(uint64_t cut_seq) {
       return AofError::kBadSegmentHeader;
     }
 
-    // TODO: replay into a different shard count.
+    // Replay sets aside segments with another shard count first.
     if (hdr->shard_count != shard_count_) {
       LOG(ERROR) << "AOF segment written with " << hdr->shard_count << " shards, now "
                  << shard_count_ << ": " << SegmentPath(seg.seq);
