@@ -20,6 +20,7 @@
 #include "core/json/json_object.h"
 #include "facade/facade_test.h"
 #include "facade/socket_utils.h"
+#include "server/namespaces.h"
 #include "server/test_utils.h"
 #include "util/accept_server.h"
 #include "util/http/http_handler.h"
@@ -631,6 +632,84 @@ TEST_F(ServerFamilyTest, ClientTrackingExpiredKey) {
     ThisFiber::SleepFor(chrono::milliseconds(10));
   ASSERT_EQ(received(), 2u);
   EXPECT_EQ(GetInvalidationMessage("IO0", 1).key, "BAR");
+}
+
+// Reads of missing keys must not grow the tracking table past its limit.
+TEST_F(ServerFamilyTest, ClientTrackingTableMaxKeys) {
+  // By default, the estimated memory of the table is limited to ~10% of maxmemory.
+  const size_t kShardBudget = 1000;
+  max_memory_limit = kShardBudget * shard_set->size() * 10;
+  const size_t kTableBudget = kShardBudget * shard_set->size();
+  auto stats = [&](std::string_view ns = "") {
+    return service_->server_family()
+        .GetMetrics(&namespaces->GetOrInsert(ns), MetricsCollectOpts{})
+        .events;
+  };
+
+  Run({"HELLO", "3"});
+  Run({"CLIENT", "TRACKING", "ON"});
+  const unsigned kKeys = 200;
+  for (unsigned i = 0; i < kKeys; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  const size_t evicted = stats().tracking_evicted_keys;
+  EXPECT_GT(evicted, 0u);
+  EXPECT_LE(stats().tracking_keys_conn_mem, kTableBudget);
+  EXPECT_EQ(stats().tracking_keys + evicted, kKeys);
+
+  // The evicted keys are invalidated, as the client can no longer learn about their changes.
+  auto received = [&] { return pp_->at(0)->Await([&] { return InvalidationMessagesLen("IO0"); }); };
+  ExpectConditionWithinTimeout([&] { return received() == evicted; });
+
+  // Every key ages out, the first ones too.
+  absl::flat_hash_set<std::string> invalidated;
+  for (size_t i = 0; i < evicted; ++i)
+    invalidated.insert(GetInvalidationMessage("IO0", i).key);
+  for (unsigned i = 0; i < 20; ++i)
+    EXPECT_TRUE(invalidated.contains(absl::StrCat("miss:", i))) << i;
+
+  // Multi-key reads stay within the limit.
+  for (unsigned i = 0; i < kKeys; i += 3) {
+    Run({"MGET", absl::StrCat("batch:", i), absl::StrCat("batch:", i + 1),
+         absl::StrCat("batch:", i + 2)});
+    ASSERT_LE(stats().tracking_keys_conn_mem, kTableBudget) << i;
+  }
+
+  // A lowered limit is reached by the heartbeat, with no further tracked reads.
+  absl::FlagSaver fs;
+  EXPECT_THAT(Run({"CONFIG", "SET", "tracking_table_max_keys", "-2"}), ErrArg("ERR"));
+  Run({"CONFIG", "SET", "tracking_table_max_keys", "0"});
+  for (unsigned i = 0; i < 50; ++i)
+    Run({"GET", absl::StrCat("fixed:", i)});
+
+  // Clients of a tracked key take memory too.
+  const size_t mem = stats().tracking_keys_conn_mem;
+  Run("hot", {"HELLO", "3"});
+  Run("hot", {"CLIENT", "TRACKING", "ON"});
+  Run("hot", {"GET", "fixed:0"});
+  EXPECT_GE(stats().tracking_keys_conn_mem, mem + sizeof(facade::ConnectionRef));
+
+  // Including the tables of other namespaces.
+  namespace_ = "ns1";
+  Run("tenant", {"HELLO", "3"});
+  Run("tenant", {"CLIENT", "TRACKING", "ON"});
+  for (unsigned i = 0; i < 50; ++i)
+    Run("tenant", {"GET", absl::StrCat("tenant:", i)});
+  namespace_ = "";
+  EXPECT_EQ(stats("ns1").tracking_keys, 50u);
+
+  // The namespaces share the limit.
+  const size_t kLimit = 2 * shard_set->size();
+  Run({"CONFIG", "SET", "tracking_table_max_keys", absl::StrCat(kLimit)});
+  ExpectConditionWithinTimeout(
+      [&] { return stats().tracking_keys + stats("ns1").tracking_keys <= kLimit; });
+
+  // A read does not drop its own key, though the table is full.
+  Run({"GET", "own"});
+  Run({"GET", "own"});
+  ThisFiber::SleepFor(chrono::milliseconds(50));
+  for (size_t i = 0; i < received(); ++i)
+    EXPECT_NE(GetInvalidationMessage("IO0", i).key, "own");
 }
 
 TEST_F(ServerFamilyTest, ClientTrackingOptin) {

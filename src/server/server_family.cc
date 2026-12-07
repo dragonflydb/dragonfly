@@ -3600,6 +3600,9 @@ string ServerFamily::FormatInfoMetrics(
 
     append("total_journal_omits", m.events.journal_omit);
     append("total_serialize_skips", m.events.serialize_skip);
+    append("tracking_total_keys", m.events.tracking_keys);
+    append("tracking_keys_conn_mem", m.events.tracking_keys_conn_mem);
+    append("tracking_evicted_keys", m.events.tracking_evicted_keys);
   };
 
   auto add_tiered_info = [&] {
