@@ -2300,6 +2300,82 @@ TEST_F(RdbTest, LoadRejectsHugeDeclaredLength) {
   EXPECT_EQ(err, RdbError(rdb::errc::rdb_file_corrupted));
 }
 
+// Builds a listpack whose single 32-bit-string entry declares far more bytes than are present.
+// The header total-size field and the EOF terminator stay consistent, so shallow validation
+// accepts it; only a deep walk detects that the entry runs past the allocation.
+std::string ForgedListpack() {
+  constexpr uint32_t kForgedLen = 0x40000000;  // declared length, one byte actually present
+  std::string entry;
+  entry.push_back(static_cast<char>(0xF0));  // 32-bit string marker
+  uint8_t len[4];
+  absl::little_endian::Store32(len, kForgedLen);
+  entry.append(reinterpret_cast<const char*>(len), sizeof(len));
+  entry.push_back('A');
+
+  std::string lp;
+  uint8_t hdr[6];
+  absl::little_endian::Store32(hdr, 6 + entry.size() + 1);  // total bytes: header + entry + EOF
+  absl::little_endian::Store16(hdr + 4, 1);                 // numele
+  lp.append(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+  lp.append(entry);
+  lp.push_back(static_cast<char>(0xFF));  // LP_EOF
+  return lp;
+}
+
+// A set listpack (RDB type 20) with a forged entry length must fail the file/replication load
+// instead of reading past the allocation while the set is built.
+TEST_F(RdbTest, LoadRejectsForgedSetListpack) {
+  string body;
+  AppendDbHeader(&body);
+  body.push_back(static_cast<char>(RDB_TYPE_SET_LISTPACK));
+  AppendString(&body, "s");
+  AppendString(&body, ForgedListpack());
+
+  EXPECT_EQ(LoadRdbBounded(WrapInRdb(body)), RdbError(rdb::errc::rdb_file_corrupted));
+  EXPECT_THAT(Run({"exists", "s"}), IntArg(0));
+  Run({"smembers", "s"});  // must not crash
+}
+
+// A quicklist-2 (RDB type 18) packed node with a forged entry length: same deep check as the set
+// path, since the list node is also built by walking the listpack.
+TEST_F(RdbTest, LoadRejectsForgedListQuicklist) {
+  string body;
+  AppendDbHeader(&body);
+  body.push_back(static_cast<char>(RDB_TYPE_LIST_QUICKLIST_2));
+  AppendString(&body, "l");
+  AppendLen(&body, 1);  // one node
+  AppendLen(&body, 2);  // QUICKLIST_NODE_CONTAINER_PACKED
+  AppendString(&body, ForgedListpack());
+
+  EXPECT_EQ(LoadRdbBounded(WrapInRdb(body)), RdbError(rdb::errc::rdb_file_corrupted));
+  EXPECT_THAT(Run({"exists", "l"}), IntArg(0));
+  Run({"lrange", "l", "0", "-1"});  // must not crash
+}
+
+// An intset (RDB type 11) with a duplicate record passes shallow validation but violates the
+// sorted/unique invariant; the deep check must reject it on the file/replication path too.
+TEST_F(RdbTest, LoadRejectsForgedIntset) {
+  std::string is;
+  uint8_t hdr[8];
+  absl::little_endian::Store32(hdr, 2);      // encoding = INTSET_ENC_INT16
+  absl::little_endian::Store32(hdr + 4, 2);  // length = 2
+  is.append(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+  uint8_t rec[2];
+  absl::little_endian::Store16(rec, 5);
+  is.append(reinterpret_cast<const char*>(rec), sizeof(rec));  // 5
+  is.append(reinterpret_cast<const char*>(rec), sizeof(rec));  // 5 again (duplicate)
+
+  string body;
+  AppendDbHeader(&body);
+  body.push_back(static_cast<char>(RDB_TYPE_SET_INTSET));
+  AppendString(&body, "i");
+  AppendString(&body, is);
+
+  EXPECT_EQ(LoadRdbBounded(WrapInRdb(body)), RdbError(rdb::errc::rdb_file_corrupted));
+  EXPECT_THAT(Run({"exists", "i"}), IntArg(0));
+  Run({"smembers", "i"});  // must not crash
+}
+
 TEST_F(RdbTest, LoadRejectsTruncatedFile) {
   string body;
   body.push_back(static_cast<char>(RDB_OPCODE_SELECTDB));

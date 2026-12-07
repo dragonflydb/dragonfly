@@ -1620,8 +1620,11 @@ void CmdSAddEx(CmdArgParser parser, CommandContext* cmd_cntx) {
 
 }  // namespace
 
-auto SetFamily::LoadIntSetBlob(std::string_view blob, bool deep, PrimeValue* pv) -> LoadBlobResult {
-  if (!intsetValidateIntegrity((const uint8_t*)blob.data(), blob.size(), deep ? 1 : 0)) {
+auto SetFamily::LoadIntSetBlob(std::string_view blob, bool /*deep*/, PrimeValue* pv)
+    -> LoadBlobResult {
+  // Validate deeply on every load path, not only RESTORE: file and replication loads are
+  // untrusted too, and a duplicate or out-of-order record would otherwise corrupt the set.
+  if (!intsetValidateIntegrity((const uint8_t*)blob.data(), blob.size(), /*deep=*/1)) {
     LOG(ERROR) << "Intset integrity check failed.";
     return LoadBlobResult::kCorrupted;
   }
@@ -1663,8 +1666,11 @@ template <typename Set> static Set* BuildSetFromLP(unsigned char* lp) {
   return set;
 }
 
-auto SetFamily::LoadLPSetBlob(std::string_view blob, bool deep, PrimeValue* pv) -> LoadBlobResult {
-  if (!lpValidateIntegrity((uint8_t*)blob.data(), blob.size(), deep ? 1 : 0, nullptr, nullptr)) {
+auto SetFamily::LoadLPSetBlob(std::string_view blob, bool /*deep*/, PrimeValue* pv)
+    -> LoadBlobResult {
+  // Validate deeply on every load path, not only RESTORE: the set is built by walking the
+  // listpack, so a forged entry length would read past the allocation during that walk.
+  if (!lpValidateIntegrity((uint8_t*)blob.data(), blob.size(), /*deep=*/1, nullptr, nullptr)) {
     LOG(ERROR) << "ListPack integrity check failed.";
     return LoadBlobResult::kCorrupted;
   }

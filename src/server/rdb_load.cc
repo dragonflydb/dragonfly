@@ -810,7 +810,10 @@ void RdbLoaderBase::OpaqueObjLoader::CreateList(const LoadTrace* ltrace) {
 
     if (rdb_type_ == RDB_TYPE_LIST_QUICKLIST_2) {
       uint8_t* src = (uint8_t*)sv.data();
-      if (!lpValidateIntegrity(src, sv.size(), config_.deep_integrity ? 1 : 0, nullptr, nullptr)) {
+
+      // Validate deeply on every load path, not only RESTORE: the list node is built by walking
+      // the listpack, so a forged entry length would read past the allocation during that walk.
+      if (!lpValidateIntegrity(src, sv.size(), /*deep=*/1, nullptr, nullptr)) {
         LOG(ERROR) << "Listpack integrity check failed.";
         ec_ = RdbError(errc::rdb_file_corrupted);
         return false;
