@@ -7,7 +7,7 @@
 namespace dfly {
 
 void OAHSet::Fill(OAHSet* other) {
-  assert(other->entries_.empty());
+  assert(!other->buckets_);
   other->Reserve(UpperBoundSize());
   other->set_time(time_now());
   for (auto it = begin(), it_end = end(); it != it_end; ++it) {

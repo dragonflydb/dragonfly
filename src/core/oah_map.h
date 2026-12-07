@@ -51,16 +51,16 @@ class OAHMap : public OAHTable<OAHPair> {
 
   // Removes `field` and returns it RAII-owned (freed on destruction), or empty if absent.
   OwnedOAHPair Extract(std::string_view field) {
-    if (entries_.empty())
+    if (!buckets_)
       return {};
     const ASCIIStr key(field);
     const uint64_t hash = Hash(key.content());
     const uint32_t bid = BucketId(hash, capacity_log_);
     const uint64_t ext_hash = CalcExtHash(hash, capacity_log_);
-    const LaneMasks masks = ProbeWindowShifted(&entries_[bid], ext_hash << oah::kExtHashShift);
+    const LaneMasks masks = ProbeWindowShifted(Slots() + bid, ext_hash << oah::kExtHashShift);
 
     TaggedPtr* matched = nullptr;
-    TaggedPtr* base = entries_.data();
+    TaggedPtr* base = Slots();
     for (uint32_t cand_bits = masks.candidates; cand_bits; cand_bits &= cand_bits - 1) {
       TaggedPtr* cell = &base[bid + std::countr_zero(cand_bits)];
       if (OAHPair(*cell).KeyMatches(key.content(), key.len())) {
@@ -154,7 +154,7 @@ class OAHMap : public OAHTable<OAHPair> {
 
     uint64_t hash = Hash(params.key.content());
     auto bucket_id = BucketId(hash, capacity_log_);
-    oah::PrefetchRead(entries_.data() + bucket_id);
+    __builtin_prefetch(Slots() + bucket_id, 0, 1);
 
     const uint64_t ext_hash = CalcExtHash(hash, capacity_log_);
     const uint64_t shifted_ext_hash = ext_hash << oah::kExtHashShift;
@@ -165,12 +165,12 @@ class OAHMap : public OAHTable<OAHPair> {
     }
 
     const uint32_t ext_bid = GetExtensionPoint(bucket_id);
-    oah::PrefetchRead(At(ext_bid).Raw());
+    __builtin_prefetch(At(ext_bid).Raw(), 0, 1);
 
-    const LaneMasks masks = ProbeWindowShifted(&entries_[bucket_id], shifted_ext_hash);
+    const LaneMasks masks = ProbeWindowShifted(Slots() + bucket_id, shifted_ext_hash);
 
     TaggedPtr* matched = nullptr;
-    TaggedPtr* base = entries_.data();
+    TaggedPtr* base = Slots();
     for (uint32_t cand_bits = masks.candidates; cand_bits; cand_bits &= cand_bits - 1) {
       TaggedPtr* cell = &base[bucket_id + std::countr_zero(cand_bits)];
       if (OAHPair(*cell).KeyMatches(params.key.content(), params.key.len())) {
