@@ -1020,6 +1020,23 @@ TEST_F(RdbTest, LoadSkipsEmptyKey) {
   EXPECT_THAT(Run({"exists", "e"}), IntArg(0));
 }
 
+// Header-only intset 'i' (int16 encoding, 0 members), as saved by older versions, followed by
+// string 'f'. The empty intset must be skipped without aborting the load.
+TEST_F(RdbTest, LoadSkipsEmptyIntset) {
+  uint8_t rdb[] = {0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31, 0x31, 0xfe, 0x00, 0x0b, 0x01,
+                   0x69, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x66,
+                   0x01, 0x76, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  auto ec = pp_->at(0)->Await([&] {
+    io::BytesSource src(string_view(reinterpret_cast<const char*>(rdb), sizeof(rdb)));
+    RdbLoadContext load_context;
+    RdbLoader loader(service_.get(), &load_context);
+    return loader.Load(&src);
+  });
+  ASSERT_FALSE(ec) << ec.message();
+  EXPECT_EQ(Run("get f"), "v");
+  EXPECT_THAT(Run("exists i"), IntArg(0));
+}
+
 // With RDB-format snapshots the recorded last-save path must keep its .rdb extension, otherwise
 // DEBUG RELOAD flushes the dataset and then fails to load it back.
 TEST_F(RdbTest, DebugReloadRdbFormat) {

@@ -574,6 +574,8 @@ void RdbLoaderBase::OpaqueObjLoader::CreateSet(const LoadTrace* ltrace) {
       }
       if (set->Empty() && values_expired) {
         ec_ = RdbError(errc::value_expired);
+      } else if (set->Empty() && !config_.chunked && !config_.append) {
+        ec_ = RdbError(errc::empty_key);
       }
     };
     if (g_use_oah_set)
@@ -3261,7 +3263,6 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
       // so we don't set ec_ in this case
       return;
     }
-    ec_ = ec;
     if (ec.value() == errc::empty_key) {
       auto error = error_msg(item, db_ind);
       if (RdbTypeAllowedEmpty(item->val.rdb_type)) {
@@ -3271,6 +3272,7 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
       }
       return;
     }
+    ec_ = ec;
     LOG(ERROR) << "Could not load value for key '" << absl::CHexEscape(item->key) << "' in DB "
                << db_ind << " " << item->load_config.chunked << " " << item->load_config.append
                << " " << item->val.rdb_type;

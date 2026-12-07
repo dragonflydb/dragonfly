@@ -1662,6 +1662,16 @@ bool SetFamily::DeleteSetIfEmpty(DbSlice& db_slice, const DbContext& db_cntx, st
 }
 
 auto SetFamily::LoadIntSetBlob(std::string_view blob, bool deep, PrimeValue* pv) -> LoadBlobResult {
+  // Older versions could save an empty intset (header only); skip it instead of failing the load.
+  if (blob.size() == sizeof(intset)) {
+    const intset* hdr = (const intset*)blob.data();
+    const uint32_t enc = hdr->encoding;
+    const bool valid_enc =
+        enc == sizeof(int16_t) || enc == sizeof(int32_t) || enc == sizeof(int64_t);
+    if (valid_enc && intsetLen(hdr) == 0)
+      return LoadBlobResult::kEmpty;
+  }
+
   if (!intsetValidateIntegrity((const uint8_t*)blob.data(), blob.size(), deep ? 1 : 0)) {
     LOG(ERROR) << "Intset integrity check failed.";
     return LoadBlobResult::kCorrupted;
