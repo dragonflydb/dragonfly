@@ -28,6 +28,7 @@
 #ifdef __linux__
 #include <grp.h>
 #include <pwd.h>
+#include <sys/prctl.h>
 
 #include <cerrno>
 #include <cstring>
@@ -1334,6 +1335,22 @@ Usage: dragonfly [FLAGS]
   // via the environment variables, they will not be overridden.
   mi_option_set_enabled_default(mi_option_show_errors, true);
   mi_option_set_default(mi_option_purge_delay, 0);
+
+  // Disable transparent huge pages for this process by default (see #8951).
+  // With purge_delay=0, mimalloc frees parts of 2MiB huge pages; that memory stays
+  // allocated to the process but leaves RSS, and khugepaged can re-collapse it.
+  // mimalloc applies allow_thp via prctl only during its own init, which runs
+  // before main(), so the default alone is not enough; call prctl explicitly.
+  // Set MIMALLOC_ALLOW_THP=1 to keep THP.
+  mi_option_set_default(mi_option_allow_thp, 0);
+#ifdef __linux__
+  if (!mi_option_is_enabled(mi_option_allow_thp)) {
+    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
+      LOG(WARNING) << "Failed to disable transparent huge pages: " << strerror(errno)
+                   << ". Freed memory may stay hidden from RSS and not be reclaimed.";
+    }
+  }
+#endif
 
   // To see the options after the override, use:
   // mi_options_print();
