@@ -759,9 +759,7 @@ OpResult<void> OpTrackKeys(const OpArgs slice_args, const facade::Connection::We
   DVLOG(2) << "Start tracking keys for client ID: " << conn_ref.GetClientId();
 
   // TODO: There is a bug here that we track all arguments instead of tracking only keys.
-  auto& db_slice = slice_args.GetDbSlice();
-  for (auto key : args)
-    db_slice.TrackKey(conn_ref, key);
+  slice_args.GetDbSlice().TrackKeys(conn_ref, args);
 
   return OpStatus::OK;
 }
@@ -1081,6 +1079,10 @@ void Service::Init(util::AcceptServer* acceptor, std::vector<facade::Listener*> 
   config_registry.RegisterMutable("table_growth_margin");
   config_registry.RegisterMutable("tcp_keepalive");
   config_registry.RegisterMutable("timeout");
+  config_registry.RegisterMutable("tracking_table_max_keys", [](const absl::CommandLineFlag& flag) {
+    auto res = flag.TryGet<int64_t>();
+    return res.has_value() && *res >= -1;
+  });
   config_registry.RegisterMutable("send_timeout");
   config_registry.RegisterMutable("managed_service_info");
 #ifdef WITH_SEARCH

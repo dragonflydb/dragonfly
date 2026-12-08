@@ -82,6 +82,7 @@ void Namespaces::Clear() {
   });
 
   namespaces_.clear();
+  size_.store(0, memory_order_relaxed);
 }
 
 Namespace& Namespaces::GetDefaultNamespace() const {
@@ -101,6 +102,12 @@ void Namespaces::SetExpiredEventsRecording(bool enable) {
       }
     }
   });
+}
+
+void Namespaces::ForEachDbSlice(ShardId sid, absl::FunctionRef<void(DbSlice&)> cb) {
+  dfly::SharedLock guard(mu_);
+  for (auto& entry : namespaces_)
+    cb(entry.second.GetDbSlice(sid));
 }
 
 const Namespace* Namespaces::Find(std::string_view ns) {
@@ -132,6 +139,7 @@ Namespace& Namespaces::GetOrInsert(std::string_view ns) {
     for (ShardId sid = 0; sid < shard_set->size(); ++sid) {
       new_ns.GetDbSlice(sid).SetExpiredEventsRecording(expired_events_recording_default_);
     }
+    size_.store(namespaces_.size(), memory_order_relaxed);
     return new_ns;
   }
 }

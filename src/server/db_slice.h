@@ -93,6 +93,15 @@ struct SliceEvents {
   // how many times the forced snapshot serialization was skipped (superset of journal_omit)
   size_t serialize_skip = 0;
 
+  // Number of keys in the client tracking table. Filled by DbSlice::GetStats().
+  size_t tracking_keys = 0;
+
+  // Estimated bytes of the client tracking table: tracked keys and their connection sets.
+  size_t tracking_keys_conn_mem = 0;
+
+  // Tracked keys dropped and invalidated because of tracking_table_max_keys.
+  size_t tracking_evicted_keys = 0;
+
   SliceEvents& operator+=(const SliceEvents& o);
 };
 
@@ -615,9 +624,13 @@ class DbSlice {
   }
 
   // Track keys for the client represented by the the weak reference to its connection.
-  void TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key) {
-    client_tracking_map_[key].insert(conn_ref);
-  }
+  // If the tracking table exceeds its limit, drops other tracked keys and invalidates them.
+  void TrackKeys(const facade::ConnectionRef& conn_ref, const ShardArgs& keys);
+
+  // Drops tracked keys other than `keep` over the limit, a bounded number per call, and sends
+  // their invalidations. Called by the heartbeat as well, to apply a lowered limit and to shrink a
+  // sparse table.
+  void TrimTrackingTable(const ShardArgs* keep = nullptr);
 
   // Set while a CLIENT TRACKING NOLOOP client runs a command: its own changes do not notify it.
   void SetTrackingNoLoopClient(uint32_t client_id) {
@@ -842,8 +855,24 @@ class DbSlice {
                           absl::container_internal::hash_default_hash<std::string>,
                           absl::container_internal::hash_default_eq<std::string>, AllocatorType>;
   TrackingMap client_tracking_map_, pending_send_map_;
+
+  // Estimated memory of client_tracking_map_, see TrackedKeyConnMem.
+  size_t tracking_keys_conn_mem_ = 0;
+
+  // Key at which TrimTrackingTable resumes its eviction scan.
+  std::string tracking_trim_cursor_;
+
   uint32_t tracking_noloop_client_ = 0;
   util::fb2::detail::FiberInterface* tracking_noloop_fiber_ = nullptr;
+
+  // Adds `clients` to the invalidation messages of `key` in pending_send_map_.
+  void QueueInvalidation(std::string_view key, ConnectionHashSet clients);
+
+  // Estimated memory of a connection in a client set: a slot with its control byte.
+  static constexpr size_t kTrackedConnMem = sizeof(facade::ConnectionRef) + 1;
+
+  // Estimated memory of a client_tracking_map_ entry of `key` tracked by `conns` connections.
+  static size_t TrackedKeyConnMem(std::string_view key, size_t conns);
 
   // Expired events queued by QueueExpiredKeyEvent, sent by SendQueuedExpiredKeyEvents.
   // Consecutive events of the same db share one entry.

@@ -82,6 +82,7 @@ ABSL_FLAG(double, eviction_memory_budget_threshold, 0.1,
           "eviction_memory_budget_threshold * max_memory_limit.");
 ABSL_FLAG(bool, background_heartbeat, false, "Whether to run heartbeat as a background fiber");
 ABSL_DECLARE_FLAG(uint32_t, max_eviction_per_heartbeat);
+ABSL_DECLARE_FLAG(int64_t, tracking_table_max_keys);
 
 namespace dfly {
 
@@ -801,6 +802,10 @@ void EngineShard::Heartbeat() {
   if (!IsReplica()) {  // Never run expiry/evictions on replica.
     RetireExpiredAndEvict();
   }
+
+  // Replicas serve tracked reads too, so their tables are trimmed as well.
+  if (GetFlag(FLAGS_tracking_table_max_keys) != 0)
+    namespaces->ForEachDbSlice(shard_id(), [](DbSlice& slice) { slice.TrimTrackingTable(); });
 
   // Tiered offloading and repacking change values in place, so they keep the shard-wide check.
   if (tiered_storage_ && !db_slice.IsAnyBucketBlocked()) {

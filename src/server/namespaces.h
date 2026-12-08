@@ -5,7 +5,9 @@
 #pragma once
 
 #include <absl/container/node_hash_map.h>
+#include <absl/functional/function_ref.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,12 +68,21 @@ class Namespaces {
   // Returns null if `ns` was never created.
   const Namespace* Find(std::string_view ns) ABSL_LOCKS_EXCLUDED(mu_);
 
+  // Calls `cb` with the DbSlice of shard `sid` of every namespace.
+  void ForEachDbSlice(ShardId sid, absl::FunctionRef<void(DbSlice&)> cb) ABSL_LOCKS_EXCLUDED(mu_);
+
   // Applies to all namespaces and becomes the default for namespaces created later.
   void SetExpiredEventsRecording(bool enable) ABSL_LOCKS_EXCLUDED(mu_);
+
+  // Number of namespaces, without locking.
+  size_t Size() const {
+    return size_.load(std::memory_order_relaxed);
+  }
 
  private:
   util::fb2::SharedMutex mu_{};
   absl::node_hash_map<std::string, Namespace> namespaces_ ABSL_GUARDED_BY(mu_);
+  std::atomic<size_t> size_ = 0;
   Namespace* default_namespace_ = nullptr;
   // Kept apart from the raw flag, which briefly holds unvalidated input during CONFIG SET.
   bool expired_events_recording_default_ ABSL_GUARDED_BY(mu_) = false;
