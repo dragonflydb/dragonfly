@@ -51,6 +51,12 @@ class MultiShardExecution {
   // Wakes every waiting flow; Execute() then fails. Used when sync or replay fails.
   void CancelAllBlockingEntities();
 
+  // A global command ran after a flow had left: the logs that ended before it lack it. Read once
+  // every flow finished.
+  bool RanWithoutAllFlows() const {
+    return ran_without_all_flows_;
+  }
+
  private:
   // Adds the flow to the current round. False if txid is not the round's: the flows got out of
   // order, so it cancels the rendezvous rather than combining different commands in one round.
@@ -60,6 +66,8 @@ class MultiShardExecution {
   util::fb2::CondVar cv_;
   // Flows still taking part; RemoveFlow lowers it.
   uint32_t flows_;
+  const uint32_t initial_flows_;
+  bool ran_without_all_flows_ = false;
   // Flows that arrived at the current round, and its txid.
   uint32_t arrived_ = 0;
   TxId round_txid_ = 0;

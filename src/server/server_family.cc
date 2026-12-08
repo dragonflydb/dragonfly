@@ -1291,8 +1291,10 @@ enum class AofResumeResult : uint8_t {
 };
 
 // Loads the manifest's base, replays the log on top and resumes it. The caller holds LOADING.
+// Sets needs_checkpoint as ReplayAof() does.
 AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service* service,
-                          const AofRestoreState* restore, const AofLoadFn& load) {
+                          const AofRestoreState* restore, const AofLoadFn& load,
+                          bool* needs_checkpoint) {
   // A crash during a shard count change can leave empty segments whose header has another shard
   // count than the manifest. Set them aside, or replay refuses them.
   if (error_code ec = DiscardMismatchedShardCountSegments(dir, manifest); ec)
@@ -1315,7 +1317,9 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
   if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
     return AofResumeResult::kStopped;
   vector<AofResume> resume;
-  if (error_code ec = ReplayAof(dir, manifest, service, &restore->cancel, &resume); ec) {
+  if (error_code ec =
+          ReplayAof(dir, manifest, service, &restore->cancel, &resume, needs_checkpoint);
+      ec) {
     if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
       return AofResumeResult::kStopped;
     if (ec != errc::operation_canceled)
@@ -1355,8 +1359,9 @@ struct AofBase {
   // A shutdown stopped the restore: nothing was appended and no streamer runs.
   bool cancelled = false;
 
-  // The log was written by another shard count: appending is paused and expiry is off, and a
-  // checkpoint must replace the old chains before serving.
+  // A checkpoint must cover the replayed data before serving: the log was written by another
+  // shard count (appending is then paused and expiry is off), or its logs disagree on a global
+  // command.
   bool needs_checkpoint = false;
 };
 
@@ -1445,7 +1450,7 @@ AofBase RunAof(const string& dir, const AofStartPlan& plan, Service* service,
       base.rebasing = true;
       break;
     case AofStartPlan::Kind::kResume:
-      switch (ResumeAof(dir, plan.manifest, service, restore, load)) {
+      switch (ResumeAof(dir, plan.manifest, service, restore, load, &base.needs_checkpoint)) {
         case AofResumeResult::kResumed:
           base_path = plan.manifest.base_path;
           break;
@@ -1886,8 +1891,7 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
           if (base.needs_checkpoint) {
             if (GenericError ec = DoAofCheckpoint(/*ignore_state=*/true);
                 ec && ServerState::tlocal()->gstate() != GlobalState::SHUTTING_DOWN) {
-              ErrorAndExit(
-                  absl::StrCat("AOF checkpoint after a shard count change failed: ", ec.Format()));
+              ErrorAndExit(absl::StrCat("AOF checkpoint after replay failed: ", ec.Format()));
             }
             AllowExpiryOnAllShards(true);
           }
