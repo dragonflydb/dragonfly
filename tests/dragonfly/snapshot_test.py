@@ -1050,8 +1050,8 @@ async def test_save_hash_with_expired_fields(async_client: aioredis.Redis):
 
     await asyncio.sleep(max(0, deadline_ms / 1000 - time.time()) + 0.1)
 
-    # Trigger lazy expiry of the field — the key remains but has 0 fields.
-    assert await async_client.execute_command("FIELDTTL", "mykey", "f1") == -3
+    # The field is hidden (-3), or the heartbeat already deleted the emptied key (-2).
+    assert await async_client.execute_command("FIELDTTL", "mykey", "f1") in (-2, -3)
 
     # This SAVE crashes on unfixed code: SaveEntry sees empty hash → DFATAL.
     await async_client.execute_command("SAVE")

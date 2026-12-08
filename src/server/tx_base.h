@@ -229,6 +229,9 @@ void RecordJournal(const OpArgs& op_args, std::string_view cmd, ArgSlice args);
 // Does nothing if the journal is disabled.
 void RecordDelete(DbIndex dbid, std::string_view key);
 
+// Records members of a hash or set that the heartbeat deleted, like RecordDelete.
+void RecordMemberDelete(DbIndex dbid, std::string_view cmd, ArgSlice key_and_members);
+
 // Record expiry in journal with independent transaction.
 // Must be called from shard thread owning key.
 // Might block the calling fiber unless journal::SetFlushMode(false) is called.

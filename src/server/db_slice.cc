@@ -1796,22 +1796,42 @@ auto DbSlice::DeleteExpiredStep(const Context& cntx, unsigned count) -> DeleteEx
   auto& db = *db_arr_[cntx.db_index];
   DeleteExpiredStats result;
 
+  // The traversal below counts entries, so an empty table would spin until the quota ends.
+  if (db.prime.size() == 0)
+    return result;
+
   std::string stash;
+
+  // Finish a container sweep that an earlier step left midway.
+  const uint32_t member_now = MemberTimeSeconds(cntx.time_now_ms);
+  if (auto& pending = db.member_sweep; pending.cursor != 0) {
+    auto it = db.prime.Find(pending.key);
+    const bool same = IsValid(it) && it->second.MemberExpiryDue(member_now) &&
+                      it->second.RObjPtr() == pending.obj;
+    pending.cursor = same ? SweepMembers(cntx, it, pending.cursor, count, &result) : 0;
+    if (pending.cursor == 0)
+      pending = {};
+  }
 
   unsigned checked = 0;
   auto cb = [&](PrimeTable::iterator it) {
     result.traversed++;
 
-    if (!it->first.HasExpire())
+    if (!it->first.HasExpire() || it->first.GetExpireTime() > cntx.time_now_ms) {
+      checked += it->first.HasExpire();
+
+      // A sweep that spans steps finishes before another starts.
+      if (db.member_sweep.cursor == 0 && result.deleted_members < count &&
+          it->second.MemberExpiryDue(member_now)) {
+        if (uint32_t cursor = SweepMembers(cntx, it, 0, count, &result); cursor != 0)
+          db.member_sweep = {string{it->first.GetSlice(&stash)}, it->second.RObjPtr(), cursor};
+      }
       return;
+    }
 
     checked++;
 
     string_view key = it->first.GetSlice(&stash);
-
-    int64_t ttl = it->first.GetExpireTime() - cntx.time_now_ms;
-    if (ttl > 0)
-      return;
 
     if (!CheckLock(IntentLock::EXCLUSIVE, cntx.db_index, key)) {
       // A client blocked on this key holds the lock itself, so we can never expire it here.
@@ -1829,14 +1849,10 @@ auto DbSlice::DeleteExpiredStep(const Context& cntx, unsigned count) -> DeleteEx
     }
   };
 
-  auto quota_remains = [] {
-    // Break out of traversal if we spent more than 1ms
-    return base::CycleClock::ToUsec(ThisFiber::GetRunningTimeCycles()) < 1000;
-  };
-
   constexpr unsigned kStep = 8;
 
-  while (result.traversed < count / 3 && quota_remains()) {
+  while (result.traversed < count / 3 &&
+         base::CycleClock::ToUsec(ThisFiber::GetRunningTimeCycles()) < 1000) {
     db.expire_cursor = db.prime.TraverseBySegmentOrder(db.expire_cursor, cb, kStep);
     if (!db.expire_cursor)
       return result;
@@ -1844,12 +1860,71 @@ auto DbSlice::DeleteExpiredStep(const Context& cntx, unsigned count) -> DeleteEx
 
   // Continue traversing if we had a strong deletion rate among checked TTL keys.
   if (result.deleted * 4 > checked) {
-    while (db.expire_cursor && result.traversed < count && quota_remains()) {
+    while (db.expire_cursor && result.traversed < count &&
+           base::CycleClock::ToUsec(ThisFiber::GetRunningTimeCycles()) < 1000) {
       db.expire_cursor = db.prime.TraverseBySegmentOrder(db.expire_cursor, cb, kStep);
     }
   }
 
   return result;
+}
+
+uint32_t DbSlice::SweepMembers(const Context& cntx, PrimeIterator it, uint32_t cursor,
+                               unsigned count, DeleteExpiredStats* stats) {
+  constexpr unsigned kSteps = 64;
+
+  string scratch;
+  string_view key = it->first.GetSlice(&scratch);
+
+  // Retried on a later pass, which restarts the container.
+  if (!AllowExpiredDeletions() || !CheckLock(IntentLock::EXCLUSIVE, cntx.db_index, key) ||
+      !CanDeleteWithoutBlocking(it.bucket_address()))
+    return 0;
+
+  auto& db = *db_arr_[cntx.db_index];
+  PrimeValue& pv = it->second;
+  const unsigned type = pv.ObjType();
+  const auto slot = StatsSlotOf(key, db);
+  vector<string> deleted;
+
+  // Journal and delete atomically, like TryExpire.
+  journal::DisableFlushGuard flush_guard;
+  {
+    // Charges the freed members to the container type; ends before journaling can suspend.
+    AtomicMemoryScope scope(type);
+    const int64_t used = pv.MallocUsed();
+    if (type == OBJ_HASH)
+      owner_->search_indices()->RemoveDoc(key, cntx, pv);
+
+    // Continues while the step's time quota and count last; a cut pass resumes on the next step.
+    const uint32_t now = MemberTimeSeconds(cntx.time_now_ms);
+    do {
+      cursor = pv.SweepMembers(now, cursor, kSteps, &deleted);
+    } while (cursor != 0 && base::CycleClock::ToUsec(ThisFiber::GetRunningTimeCycles()) < 1000 &&
+             stats->deleted_members + deleted.size() < count);
+
+    if (type == OBJ_HASH && pv.Size() != 0)
+      owner_->search_indices()->AddDoc(key, cntx, &pv);
+    AccountObjectMemory(key, type, int64_t(pv.MallocUsed()) - used, &db, slot);
+    stats->deleted_members += deleted.size();
+    stats->deleted_bytes += used - int64_t(pv.MallocUsed());
+  }
+
+  if (pv.Size() == 0) {
+    ++stats->deleted;
+    stats->deleted_bytes += it->first.MallocUsed() + pv.MallocUsed();
+    RecordExpiryBlocking(cntx.db_index, key);
+    DelAtomic(cntx, it, &db);
+    return 0;
+  }
+
+  if (!deleted.empty()) {
+    PostUpdate(cntx.db_index, key, slot);
+    vector<string_view> args{key};
+    args.insert(args.end(), deleted.begin(), deleted.end());
+    RecordMemberDelete(cntx.db_index, type == OBJ_HASH ? "HDEL" : "SREM", args);
+  }
+  return cursor;
 }
 
 int32_t DbSlice::GetNextSegmentForEviction(int32_t segment_id, DbIndex db_ind) const {

@@ -552,12 +552,13 @@ class DbSlice {
   void FlushChangeToEarlierCallbacks(DbIndex db_ind, Iterator it, uint64_t upper_bound);
 
   struct DeleteExpiredStats {
-    uint32_t deleted = 0;        // number of deleted items due to expiry.
-    uint32_t deleted_bytes = 0;  // total bytes of deleted items.
-    uint32_t traversed = 0;      // total number of traversed entries in the prime table.
+    uint32_t deleted = 0;          // number of keys deleted due to expiry.
+    uint32_t deleted_members = 0;  // hash fields and set members deleted due to expiry.
+    uint32_t deleted_bytes = 0;    // total bytes of deleted items.
+    uint32_t traversed = 0;        // total number of traversed entries in the prime table.
   };
 
-  // Deletes some amount of possible expired items.
+  // Deletes some amount of possible expired items, including hash fields and set members.
   DeleteExpiredStats DeleteExpiredStep(const Context& cntx, unsigned count);
 
   // Evicts items with dynamically allocated data from the primary table.
@@ -691,6 +692,12 @@ class DbSlice {
   void DefragTableSegments(DbIndex db_ind, PageUsage* page_usage);
 
  private:
+  // Deletes expired members of the hash or set at `it` and journals them, until the step deleted
+  // `count` members. Deletes the key if it empties. Returns the cursor to resume at, 0 when done or
+  // skipped.
+  uint32_t SweepMembers(const Context& cntx, PrimeIterator it, uint32_t cursor, unsigned count,
+                        DeleteExpiredStats* stats);
+
   void PreUpdateBlocking(DbIndex db_ind, const Iterator& it);
   // `slot` is KeySlot(key) if per-slot stats are tracked; computed here if not provided.
   void PostUpdate(DbIndex db_ind, std::string_view key, std::optional<SlotId> slot);

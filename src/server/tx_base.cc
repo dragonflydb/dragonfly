@@ -70,6 +70,13 @@ void RecordDelete(DbIndex dbid, string_view key) {
   journal::RecordEntry(0, journal::Op::COMMAND, dbid, KeySlot(key), Payload("DEL", ArgSlice{key}));
 }
 
+void RecordMemberDelete(DbIndex dbid, string_view cmd, ArgSlice key_and_members) {
+  if (!EngineShard::tlocal()->journal())
+    return;
+  journal::RecordEntry(0, journal::Op::COMMAND, dbid, KeySlot(key_and_members.front()),
+                       Payload(cmd, key_and_members));
+}
+
 LockTag::LockTag(std::string_view key) {
   if (LockTagOptions::instance().enabled)
     str_ = LockTagOptions::instance().Tag(key);

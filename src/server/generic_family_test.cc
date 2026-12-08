@@ -2196,6 +2196,16 @@ TEST_F(GenericFamilyTest, FieldExpireHashDeletesEmptyHash) {
   EXPECT_EQ(0, CheckedInt({"EXISTS", "key"}));
 }
 
+// The heartbeat deletes expired members without a read, and the keys they empty.
+TEST_F(GenericFamilyTest, HeartbeatSweepsExpiredMembers) {
+  Run("saddex s 1 a b");
+  Run("hsetex h 1 f v");
+
+  AdvanceTime(2000);
+  RunExpirySweep();
+  EXPECT_EQ(0, CheckedInt({"EXISTS", "s", "h"}));
+}
+
 // SHRINK calls set_time() then DenseSet::Shrink() which expires entries during
 // bucket compaction.  If all entries expire, the key must be deleted.
 TEST_F(GenericFamilyTest, ShrinkDeletesEmptyContainer) {
