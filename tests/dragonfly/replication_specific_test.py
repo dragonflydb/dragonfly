@@ -1314,22 +1314,16 @@ async def test_set_member_expiry_replication(
     df_factory: DflyInstanceFactory, trigger_cmd, members, extra_setup
 ):
     """
-    Verify that lazy set-member expiry on master is replicated to the replica.
-
-    When all members of a StringSet expire via lazy expiry (triggered by a read),
-    DeleteSetIfEmpty removes the key on master but does not journal the deletion.
-    This causes the replica to retain a stale key that no longer exists on master.
-
-    SISMEMBER/SMOVE are point lookups that only expire entries in the accessed bucket,
-    so a single member is used to guarantee the set becomes empty.
-    SINTER needs a second set to exist for the intersection code path to iterate.
+    Reads on the master only hide expired members. The master's heartbeat deletes the emptied
+    set and journals it, so the replica drops it too. SINTER needs a second set to iterate.
     """
     # Set up replication before writing data to avoid race with TTL
     master, [replica], c_master, [c_replica] = await setup_replication(
         df_factory, master_args={"proactor_threads": 2}, replica_args={"proactor_threads": 2}
     )
 
-    await c_master.execute_command("SADDEX", "myset", "1", *members)
+    # Member deadlines are whole seconds, so a 1s TTL can expire before the replica is checked.
+    await c_master.execute_command("SADDEX", "myset", "3", *members)
     for cmd in extra_setup:
         await c_master.execute_command(*cmd)
 
@@ -1340,21 +1334,18 @@ async def test_set_member_expiry_replication(
 
     assert await c_replica.scard("myset") == num_members
 
-    # Wait for members to expire
-    await asyncio.sleep(1)
-
-    # Trigger lazy expiry on master via a read command.
-    # Each variant exercises a different DeleteSetIfEmpty call site.
+    await asyncio.sleep(3)
     await c_master.execute_command(*trigger_cmd)
 
-    # The key should be gone on master
-    assert await c_master.exists("myset") == 0
+    async with async_timeout.timeout(5):
+        while await c_master.exists("myset"):
+            await asyncio.sleep(0.05)
 
     await check_all_replicas_finished([c_replica], c_master)
 
     assert await c_replica.exists("myset") == 0, (
-        f"Replica still has 'myset' after lazy expiry triggered by {trigger_cmd[0]}. "
-        "DeleteSetIfEmpty must journal the deletion so the replica stays in sync."
+        f"Replica still has 'myset' after the master deleted it ({trigger_cmd[0]}). "
+        "The heartbeat must journal the deletion so the replica stays in sync."
     )
 
 
@@ -1930,10 +1921,10 @@ async def test_shrink_emptied_key_replication_lag(df_factory: DflyInstanceFactor
             await c_master.execute_command("FIELDEXPIRE", "mykey", "3", *survivors)
             await asyncio.sleep(3.2)
 
-        # Compaction lazily expires every remaining entry and deletes the emptied key.
-        freed = await c_master.execute_command("SHRINK", "mykey")
-        assert freed > 0, "bucket array was already compact - SHRINK did not compact"
-        assert await c_master.exists("mykey") == 0
+        # The master's heartbeat deletes the expired entries and the emptied key.
+        async with async_timeout.timeout(5):
+            while await c_master.exists("mykey"):
+                await asyncio.sleep(0.05)
     finally:
         resume_time = time.monotonic()
         resume_process(replica.proc.pid)
