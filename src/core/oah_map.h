@@ -134,7 +134,7 @@ class OAHMap : public OAHTable<OAHPair> {
 
   TaggedPtr MakePair(const AddParams& params, uint32_t ttl_sec, uint64_t shifted_ext_hash) {
     if (ttl_sec != UINT32_MAX)
-      expiration_used_ = true;
+      NoteExpiry(EntryTTL(ttl_sec));
     TaggedPtr ptr =
         OAHPair::Create(params.key.content(), params.key.len(), params.value, EntryTTL(ttl_sec));
     OAHPair pair(ptr);

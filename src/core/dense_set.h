@@ -3,10 +3,13 @@
 //
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -248,6 +251,17 @@ class DenseSet {
   using ItemCb = std::function<void(const void*)>;
 
   uint32_t Scan(uint32_t cursor, const ItemCb& cb) const;
+
+  // Deletes the members expired at `now`, appending them to `deleted`. Scans up to `steps` cursor
+  // steps from `cursor`. Returns the next cursor, 0 when the pass is complete.
+  uint32_t SweepExpired(uint32_t now, uint32_t cursor, unsigned steps,
+                        std::vector<std::string>* deleted);
+
+  // True if a member may have expired by `now`, so SweepExpired has work.
+  bool ExpiryDue(uint32_t now) const {
+    return expiration_used_ && min_expiry_ <= now;
+  }
+
   void Reserve(size_t sz);
 
   // Shrinks the table to the specified size. The size must be a power of 2,
@@ -278,6 +292,7 @@ class DenseSet {
   virtual uint32_t ObjExpireTime(const void* obj) const = 0;
   virtual void ObjUpdateExpireTime(const void* obj, uint32_t ttl_sec) = 0;
   virtual void ObjDelete(void* obj) const = 0;
+  virtual std::string_view ObjKey(const void* obj) const = 0;
   virtual void* ObjectClone(const void* obj, bool has_ttl, bool add_ttl) const = 0;
 
   void CollectExpired();
@@ -398,15 +413,24 @@ class DenseSet {
     --num_links_;
   }
 
-  // Returns true if *node was deleted.
-  bool ExpireIfNeeded(DensePtr* prev, DensePtr* node) const {
+  // Returns true if *node was deleted. Appends deleted members to `deleted` when it is set.
+  bool ExpireIfNeeded(DensePtr* prev, DensePtr* node,
+                      std::vector<std::string>* deleted = nullptr) const {
     if (node->HasTtl()) {
-      return ExpireIfNeededInternal(prev, node);
+      return ExpireIfNeededInternal(prev, node, deleted);
     }
     return false;
   }
 
-  bool ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const;
+  bool ExpireIfNeededInternal(DensePtr* prev, DensePtr* node,
+                              std::vector<std::string>* deleted) const;
+
+  // Records that a member expires at `at`, for ExpiryDue().
+  void NoteExpiry(uint32_t at) const {
+    expiration_used_ = true;
+    min_expiry_ = std::min(min_expiry_, at);
+    pass_min_ = std::min(pass_min_, at);
+  }
 
   // Deletes the object pointed by ptr and removes it from the set.
   // If ptr is a link then it will be deleted internally.
@@ -426,6 +450,9 @@ class DenseSet {
   uint32_t time_now_ = 0;
 
   mutable bool expiration_used_ = false;
+
+  mutable uint32_t min_expiry_ = UINT32_MAX;  // no member expires before it
+  mutable uint32_t pass_min_ = UINT32_MAX;    // the same, for the running SweepExpired pass
 };
 
 inline void* DenseSet::FindInternal(const void* obj, uint64_t hashcode, uint32_t cookie) const {

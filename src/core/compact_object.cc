@@ -895,6 +895,16 @@ bool CompactObj::HasMemberExpiration() const {
   return DispatchSetOrMap(*this, [](auto* s) { return s->ExpirationUsed(); });
 }
 
+bool CompactObj::MemberExpiryDue(uint32_t now) const {
+  return DispatchSetOrMap(*this, [now](auto* s) { return s->ExpiryDue(now); });
+}
+
+uint32_t CompactObj::SweepMembers(uint32_t now, uint32_t cursor, unsigned steps,
+                                  std::vector<std::string>* deleted) const {
+  return DispatchSetOrMap(*this,
+                          [&](auto* s) { return s->SweepExpired(now, cursor, steps, deleted); });
+}
+
 void CompactObj::SetInt(int64_t val) {
   DCHECK(!IsExternal());
 

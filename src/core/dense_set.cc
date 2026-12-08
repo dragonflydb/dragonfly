@@ -82,6 +82,7 @@ void DenseSet::IteratorBase::SetExpiryTime(uint32_t ttl_sec) {
     }
   }
   owner_->ObjUpdateExpireTime(src, ttl_sec);
+  owner_->NoteExpiry(owner_->ObjExpireTime(src));
 }
 
 void DenseSet::IteratorBase::Advance() {
@@ -135,7 +136,7 @@ size_t DenseSet::PushFront(DenseSet::ChainVectorIterator it, void* data, bool ha
 
   if (has_ttl) {
     it->SetTtl(true);
-    expiration_used_ = true;
+    NoteExpiry(ObjExpireTime(data));
   }
   return ObjectAllocSize(data);
 }
@@ -619,7 +620,7 @@ void DenseSet::AddUnique(void* obj, bool has_ttl, uint64_t hashcode) {
   DensePtr to_insert(obj);
   if (has_ttl) {
     to_insert.SetTtl(true);
-    expiration_used_ = true;
+    NoteExpiry(ObjExpireTime(obj));
   }
 
   while (!entries_[bucket_id].IsEmpty() && entries_[bucket_id].IsDisplaced()) {
@@ -807,7 +808,7 @@ void* DenseSet::AddOrReplaceObj(void* obj, bool has_ttl) {
     // therefore we must set ttl bit before unwrapping below.
     dptr->SetTtl(has_ttl);
     if (has_ttl)
-      expiration_used_ = true;
+      NoteExpiry(ObjExpireTime(obj));
 
     if (dptr->IsLink())  // unwrap the pointer.
       dptr = dptr->AsLink();
@@ -924,16 +925,21 @@ auto DenseSet::NewLink(void* data, DensePtr next) -> DenseLinkKey* {
   return lk;
 }
 
-bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const {
+bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node,
+                                      vector<string>* deleted) const {
   DCHECK(node != nullptr);
   DCHECK(node->HasTtl());
 
-  bool deleted = false;
+  bool removed = false;
   do {
     uint32_t obj_time = ObjExpireTime(node->GetObject());
     if (obj_time > time_now_) {
+      pass_min_ = std::min(pass_min_, obj_time);
       break;
     }
+
+    if (deleted)
+      deleted->emplace_back(ObjKey(node->GetObject()));
 
     // Delete on a tail Object with non-null prev frees prev's LinkKey,
     // which dangles `node` (= &prev->AsLink()->next).
@@ -941,13 +947,13 @@ bool DenseSet::ExpireIfNeededInternal(DensePtr* prev, DensePtr* node) const {
 
     // updates the *node to next item if relevant or resets it to empty.
     const_cast<DenseSet*>(this)->Delete(prev, node);
-    deleted = true;
+    removed = true;
 
     if (node_in_prev_link)
       break;
   } while (node->HasTtl());
 
-  return deleted;
+  return removed;
 }
 
 void DenseSet::CollectExpired() {
@@ -956,6 +962,46 @@ void DenseSet::CollectExpired() {
   while (it.curr_entry_ != nullptr) {
     it.Advance();
   }
+}
+
+uint32_t DenseSet::SweepExpired(uint32_t now, uint32_t cursor, unsigned steps,
+                                vector<string>* deleted) {
+  if (capacity_log_ == 0)
+    return 0;
+  time_now_ = now;
+  if (cursor == 0)
+    pass_min_ = UINT32_MAX;
+
+  // Like Scan, by home bucket so a resize between steps skips nothing, but bounded: Scan skips the
+  // buckets its expiry empties, so one call could sweep the whole set.
+  size_t bid = cursor >> (32 - capacity_log_);
+  for (; steps > 0 && bid < entries_.size(); --steps, ++bid) {
+    DensePtr* curr = &entries_[bid];
+    if (!curr->IsDisplaced()) {
+      ExpireIfNeeded(nullptr, curr, deleted);
+      while (curr->IsLink()) {
+        // Deleting the chain's tail turns curr back into an object.
+        if (ExpireIfNeeded(curr, &curr->AsLink()->next, deleted) && !curr->IsLink())
+          break;
+        curr = &curr->AsLink()->next;
+      }
+    }
+
+    // Members of this home bucket displaced into a neighbor.
+    if (DensePtr* left = bid > 0 ? &entries_[bid - 1] : nullptr;
+        left && left->IsDisplaced() && left->GetDisplacedDirection() == -1)
+      ExpireIfNeeded(nullptr, left, deleted);
+    if (DensePtr* right = bid + 1 < entries_.size() ? &entries_[bid + 1] : nullptr;
+        right && right->IsDisplaced() && right->GetDisplacedDirection() == 1)
+      ExpireIfNeeded(nullptr, right, deleted);
+  }
+
+  if (bid < entries_.size())
+    return bid << (32 - capacity_log_);
+
+  // Members added during the pass lowered pass_min_ too.
+  min_expiry_ = pass_min_;
+  return 0;
 }
 
 size_t DenseSet::SizeSlow() {

@@ -12,9 +12,11 @@
 #include <bit>
 #include <cassert>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "common/rapidhash.h"
 #include "core/oah_base.h"
@@ -67,7 +69,7 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
       owner_->obj_alloc_used_ -= entry.AllocSize();
       owner_->At(bucket_)[pos_].SetExpiry(owner_->EntryTTL(ttl_sec));
       owner_->obj_alloc_used_ += entry.AllocSize();
-      owner_->expiration_used_ = true;
+      owner_->NoteExpiry(owner_->EntryTTL(ttl_sec));
     }
 
     iterator& operator++() {
@@ -234,6 +236,33 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
 
   uint32_t Scan(uint32_t cursor, const ItemCb& cb) {
     return ScanEntries(cursor, cb);
+  }
+
+  // Deletes the entries expired at `now`, appending their keys to `deleted`. Scans up to `steps`
+  // home buckets from `cursor`. Returns the next cursor, 0 when the pass is complete.
+  uint32_t SweepExpired(uint32_t now, uint32_t cursor, unsigned steps,
+                        std::vector<std::string>* deleted) {
+    if (!buckets_)
+      return 0;
+    time_now_ = now;
+    if (cursor == 0)
+      pass_min_ = UINT32_MAX;
+
+    uint32_t bucket_id = cursor >> (32 - capacity_log_);
+    for (; steps > 0 && bucket_id < BucketCount(); --steps, ++bucket_id)
+      ScanHomeBucket<false>(bucket_id, [&](Entry e) { SweepEntry(e, deleted); });
+
+    if (bucket_id < BucketCount())
+      return bucket_id << (32 - capacity_log_);
+
+    // Entries added during the pass lowered pass_min_ too.
+    min_expiry_ = pass_min_;
+    return 0;
+  }
+
+  // True if an entry may have expired by `now`, so SweepExpired has work.
+  bool ExpiryDue(uint32_t now) const {
+    return expiration_used_ && min_expiry_ <= now;
   }
 
   // Like Scan, but reports each live entry as cb(Entry), so derived containers can report more
@@ -847,6 +876,26 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
     expiration_used_ ? ExpireIfNeeded<true>(entry) : ExpireIfNeeded<false>(entry);
   }
 
+  // SweepExpired's step: deletes `entry` into `deleted` if it expired, else notes its deadline.
+  void SweepEntry(Entry entry, std::vector<std::string>* deleted) {
+    if (!entry.HasExpiry())
+      return;
+    if (entry.GetExpiry() > time_now_) {
+      pass_min_ = std::min(pass_min_, entry.GetExpiry());
+      return;
+    }
+    const oah::key::Decoded key = DecodeKey(entry);
+    deleted->emplace_back(key.view());
+    entry.ExpireIfNeeded(time_now_, &size_, &obj_alloc_used_);
+  }
+
+  // Records that an entry expires at `at`, for ExpiryDue().
+  void NoteExpiry(uint32_t at) {
+    expiration_used_ = true;
+    min_expiry_ = std::min(min_expiry_, at);
+    pass_min_ = std::min(pass_min_, at);
+  }
+
   // True when `entry`'s TTL has elapsed (HasExpiry() already covers the no-TTL case).
   bool IsExpired(Entry entry) const {
     return entry.HasExpiry() && entry.GetExpiry() <= time_now_;
@@ -860,6 +909,9 @@ template <typename Entry> class OAHTable {  // Open Addressing Hash table
   std::uint32_t time_now_ = 0;
   bool expiration_used_ = false;
   TaggedPtr buckets_ = 0;  // Buckets-encoded slot array; 0 when the table has no buckets.
+
+  uint32_t min_expiry_ = UINT32_MAX;  // no entry expires before it
+  uint32_t pass_min_ = UINT32_MAX;    // the same, for the running SweepExpired pass
 };
 
 }  // namespace dfly

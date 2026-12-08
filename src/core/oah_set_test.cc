@@ -930,6 +930,26 @@ TEST_F(OAHSetTest, SetFieldExpireNoHasExpiry) {
   EXPECT_EQ(k.ExpiryTime(), 10);
 }
 
+TEST_F(OAHSetTest, SweepExpired) {
+  ss_->set_time(1);
+  for (unsigned i = 0; i < 10; ++i)
+    EXPECT_TRUE(ss_->Add(absl::StrCat("m", i), i < 5 ? 1 : 10));
+  EXPECT_FALSE(ss_->ExpiryDue(1));
+  EXPECT_TRUE(ss_->ExpiryDue(2));
+
+  std::vector<std::string> deleted;
+  uint32_t cursor = 0;
+  do {
+    cursor = ss_->SweepExpired(2, cursor, 1, &deleted);
+  } while (cursor != 0);
+  EXPECT_EQ(deleted.size(), 5u);
+  EXPECT_EQ(ss_->UpperBoundSize(), 5u);
+
+  // The pass recomputed the earliest deadline.
+  EXPECT_FALSE(ss_->ExpiryDue(10));
+  EXPECT_TRUE(ss_->ExpiryDue(11));
+}
+
 TEST_F(OAHSetTest, Ttl) {
   EXPECT_TRUE(ss_->Add("bla"sv, 1));
   EXPECT_FALSE(ss_->Add("bla"sv, 1));

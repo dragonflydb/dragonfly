@@ -66,7 +66,7 @@ class OAHSet : public OAHTable<OAHEntry> {
     TaggedPtr entry_tagged_ptr = OAHEntry::Create(content, len, EntryTTL(ttl_sec));
     OAHEntry(entry_tagged_ptr).SetShiftedExtHash(shifted_ext_hash);  // reuse the shifted value
     if (ttl_sec != UINT32_MAX)
-      expiration_used_ = true;
+      NoteExpiry(EntryTTL(ttl_sec));
     const size_t entry_alloc_size = zmalloc_used_memory_tl - mem_before;
 
     const uint32_t ext_bid = GetExtensionPoint(bucket_id);

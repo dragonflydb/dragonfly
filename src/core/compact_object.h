@@ -9,8 +9,10 @@
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "base/pmr/memory_resource.h"
 #include "common/borrowed_string.h"
@@ -341,6 +343,14 @@ class CompactObj {
   // Returns true if any member of the underlying StringSet/StringMap has expiration.
   // Returns false if encoding is not kEncodingStrMap2.
   bool HasMemberExpiration() const;
+
+  // True if a member may have expired by `now`, see SweepMembers.
+  bool MemberExpiryDue(uint32_t now) const;
+
+  // Deletes expired members for up to `steps` cursor steps from `cursor`, appending them to
+  // `deleted`. Returns the next cursor, 0 when done.
+  uint32_t SweepMembers(uint32_t now, uint32_t cursor, unsigned steps,
+                        std::vector<std::string>* deleted) const;
 
   // For STR object.
   void SetInt(int64_t val);

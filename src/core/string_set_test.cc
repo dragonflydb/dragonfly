@@ -488,6 +488,27 @@ TEST_F(StringSetTest, Ttl) {
 // Regression: AddMany with TTL on a member originally added without TTL must
 // reallocate the SDS with TTL space. Before the fix, ObjUpdateExpireTime wrote
 // 4 bytes past the SDS null terminator causing a heap buffer overflow.
+TEST_F(StringSetTest, SweepExpired) {
+  ss_->set_time(1);
+  for (unsigned i = 0; i < 10; ++i)
+    EXPECT_TRUE(ss_->Add(absl::StrCat("m", i), i < 5 ? 1 : 10));
+  EXPECT_FALSE(ss_->ExpiryDue(1));
+  EXPECT_TRUE(ss_->ExpiryDue(2));
+
+  // One bucket per step, even when it empties the bucket.
+  vector<string> deleted;
+  uint32_t cursor = ss_->SweepExpired(2, 0, 1, &deleted);
+  EXPECT_NE(cursor, 0u);
+  while (cursor != 0)
+    cursor = ss_->SweepExpired(2, cursor, 1, &deleted);
+  EXPECT_EQ(deleted.size(), 5u);
+  EXPECT_EQ(ss_->UpperBoundSize(), 5u);
+
+  // The pass recomputed the earliest deadline.
+  EXPECT_FALSE(ss_->ExpiryDue(10));
+  EXPECT_TRUE(ss_->ExpiryDue(11));
+}
+
 TEST_F(StringSetTest, AddBatchTtlOverflow) {
   // Add members without TTL (allocated via sdsnewlen, no extra space).
   EXPECT_TRUE(ss_->Add("foobar"sv));
