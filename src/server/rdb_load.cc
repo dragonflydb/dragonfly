@@ -2256,7 +2256,7 @@ auto RdbLoaderBase::ReadSBFImpl(bool filter_is_chunked) -> io::Result<OpaqueObj>
     SET_OR_UNEXPECT(FetchBinaryDouble(), res.grow_factor);
     // A later expansion multiplies by grow_factor, so guard it as LoadSBFHeader does - RESTORE
     // and replicas reach this without going through that check.
-    if (!std::isfinite(res.grow_factor) || res.grow_factor < 1.0)
+    if (!std::isfinite(res.grow_factor) || (res.grow_factor != 0 && res.grow_factor < 1.0))
       return Unexpected(errc::rdb_file_corrupted);
     SET_OR_UNEXPECT(FetchBinaryDouble(), res.fp_prob);
     SET_OR_UNEXPECT(LoadLen(nullptr), res.prev_size);
@@ -2267,9 +2267,11 @@ auto RdbLoaderBase::ReadSBFImpl(bool filter_is_chunked) -> io::Result<OpaqueObj>
 
     // A filterless SBF is a BF.LOADCHUNK restore that stopped after the header: no probability
     // and no sizes yet. A populated one must satisfy the loader's fp_prob range.
-    const bool state_ok = num_filters == 0 ? res.fp_prob == 0 && res.prev_size == 0 &&
-                                                 res.current_size == 0 && res.max_capacity == 0
-                                           : res.fp_prob > 0 && res.fp_prob <= kMaxSBFFpProb;
+    const bool state_ok =
+        (num_filters == 0 ? res.fp_prob == 0 && res.prev_size == 0 && res.current_size == 0 &&
+                                res.max_capacity == 0
+                          : res.fp_prob > 0 && res.fp_prob <= kMaxSBFFpProb) &&
+        (res.grow_factor != 0 || num_filters <= 1);
     if (!state_ok)
       return Unexpected(errc::rdb_file_corrupted);
   } else {

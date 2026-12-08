@@ -79,7 +79,8 @@ OpResult<AddResult> OpAdd(const OpArgs& op_args, string_view key, ParsedArgs ite
 
   AddResult result(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
-    result[i] = sbf->Add(ToSV(items[i]));
+    std::optional<bool> added = sbf->Add(ToSV(items[i]));
+    result[i] = added ? OpResult<bool>(*added) : OpResult<bool>(OpStatus::BLOOM_FILTER_FULL);
   }
   return result;
 }
@@ -156,12 +157,37 @@ void CmdReserve(CmdArgParser parser, CommandContext* cmd_cntx) {
   SbfParams params;
 
   tie(params.error, params.init_capacity) = parser.Next<double, uint32_t>();
+
+  bool nonscaling = false;
+  std::optional<uint32_t> expansion;
+  while (parser.HasNext()) {
+    uint32_t expansion_value = 0;
+    if (parser.Check("NONSCALING")) {
+      nonscaling = true;
+    } else if (parser.Check("EXPANSION", &expansion_value)) {
+      expansion = expansion_value;
+    } else {
+      break;
+    }
+  }
+
   auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
-  if (parser.TakeError())
+  if (!parser.Finalize())
     return rb->SendError(kSyntaxErr);
 
   if (!params.ok())
     return rb->SendError("error rate is out of range", kSyntaxErrType);
+
+  if (expansion && *expansion == 0)
+    return rb->SendError("expansion is out of range", kSyntaxErrType);
+
+  if (expansion && nonscaling)
+    return rb->SendError("NONSCALING filters cannot expand");
+
+  if (nonscaling)
+    params.grow_factor = 0;
+  else if (expansion)
+    params.grow_factor = *expansion;
 
   const auto cb = [&](Transaction* t, EngineShard* shard) {
     return OpReserve(params, t->GetOpArgs(shard), key);

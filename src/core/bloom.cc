@@ -204,7 +204,9 @@ uint8_t* SBF::AllocateFilter(size_t alloc_size, unsigned hash_cnt) {
   return ptr;
 }
 
-bool SBF::Add(std::string_view str) {
+std::optional<bool> SBF::Add(std::string_view str) {
+  if (grow_factor_ == 0 && current_size_ >= max_capacity_)
+    return Exists(str) ? std::optional<bool>(false) : std::nullopt;
   DCHECK_LT(current_size_, max_capacity_);
 
   XXH128_hash_t hash = Hash(str);
@@ -224,7 +226,7 @@ bool SBF::Add(std::string_view str) {
 
   // Based on the paper, the optimal fill ratio for SBF is 50%.
   // Lets add a new slice if we reach it.
-  if (current_size_ >= max_capacity_) {
+  if (grow_factor_ > 0 && current_size_ >= max_capacity_) {
     prev_size_ += max_capacity_;
     fp_prob_ *= kSBFErrorFactor;
     filters_.emplace_back().Init(max_capacity_ * grow_factor_, fp_prob_,
@@ -403,7 +405,7 @@ nonstd::expected<SBF*, SBFLoadResult> LoadSBFHeader(std::string_view header_data
     return make_unexpected(kBadVersion);
 
   const double grow_factor = std::bit_cast<double>(absl::little_endian::Load64(ptr + 4));
-  if (!std::isfinite(grow_factor) || grow_factor < 1.0)
+  if (!std::isfinite(grow_factor) || (grow_factor != 0 && grow_factor < 1.0))
     return make_unexpected(kBadInput);
 
   // Initialize everything to 0, later filters will overwrite these values
@@ -429,7 +431,11 @@ SBFLoadResult AddNewFilterToSBF(std::string_view data, SBF* sbf) {
   if (!std::isfinite(state.fp_prob) || state.fp_prob <= 0.0 || state.fp_prob > kMaxSBFFpProb)
     return kBadInput;
 
-  if (state.max_capacity == 0 || state.current_size >= state.max_capacity)
+  if (state.max_capacity == 0 || state.current_size > state.max_capacity ||
+      (state.current_size == state.max_capacity && sbf->grow_factor() != 0))
+    return kBadInput;
+
+  if (sbf->grow_factor() == 0 && sbf->num_filters() > 0)
     return kBadInput;
 
   const size_t payload = data.size() - kDumpFilterMetaSize;
