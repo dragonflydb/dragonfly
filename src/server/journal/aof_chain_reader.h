@@ -35,7 +35,7 @@ class AofChainReader : public io::Source {
   // Streams the payloads of valid blocks in order; a record cut at the end is left for
   // JournalReader to drop. The log is a prefix by LSN: the first invalid block, LSN break or record
   // cut at a segment's end ends it, even if later segments look valid, since their records may
-  // depend on the lost ones. Unless the next segment abandons the cut record: then returns
+  // depend on the lost ones. Unless the next segment resumed after the cut record: then returns
   // AofError::kRecordAbandoned once and continues with that segment. At the end of the log returns
   // 0 if the log ends cleanly, or AofError::kTornTail if a damaged tail follows.
   io::Result<size_t> ReadSome(const iovec* v, uint32_t len) override;
@@ -67,12 +67,6 @@ class AofChainReader : public io::Source {
     return end.seq + 1;
   }
 
-  // The last valid block ends inside a record that never completed. Valid once the end was
-  // reached.
-  bool EndsMidRecord() const {
-    return ends_mid_record_;
-  }
-
   // Makes the files match the log as read: drops what follows the last valid block and syncs the
   // rest. Call once the end was reached, before resuming. The valid end may still be inside a
   // record: that block is kept, since it also holds complete records that replay applied.
@@ -83,7 +77,6 @@ class AofChainReader : public io::Source {
     uint64_t seq;
     uint64_t size;
     uint64_t uid;
-    bool abandons_cut_record = false;
 
     // Opened by Open() and kept until the reader is destroyed.
     std::unique_ptr<util::fb2::LinuxFile> file;
@@ -100,6 +93,10 @@ class AofChainReader : public io::Source {
   // Decodes the next block of the current segment and points pending_ at its payload, or ends the
   // log if the block is not valid.
   std::error_code ReadBlock();
+
+  // The next segment's first block starts a new record at the cut record's LSN. Only a restart that
+  // resumed after the cut writes that: had the writer continued, the record completed before it.
+  io::Result<bool> PeekNextSegmentResumesCut() const;
 
   // Marks the end of the log and computes the discarded bytes.
   void MarkEndOfLog(End end);

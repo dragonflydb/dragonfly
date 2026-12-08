@@ -65,7 +65,7 @@ class AofTest : public ::testing::Test {
 };
 
 TEST_F(AofTest, SegmentHeader) {
-  AofSegmentHeader hdr{3, 8, 42, kUid, true};
+  AofSegmentHeader hdr{3, 8, 42, kUid};
   string bytes = EncodeAofSegmentHeader(hdr);
   ASSERT_EQ(bytes.size(), kAofSegmentHeaderSize);
 
@@ -75,7 +75,6 @@ TEST_F(AofTest, SegmentHeader) {
   EXPECT_EQ(decoded->shard_count, 8u);
   EXPECT_EQ(decoded->seq, 42u);
   EXPECT_EQ(decoded->segment_uid, kUid);
-  EXPECT_TRUE(decoded->abandons_cut_record);
 
   string bad_magic = bytes;
   bad_magic[0] = 'X';
@@ -543,11 +542,10 @@ TEST_F(AofStreamerOneShardTest, DurableLsnWaitsForRetiredSegment) {
 class AofChainReaderTest : public AofSegmentWriterTest {
  protected:
   // Writes segment seq, one block per record.
-  void WriteSegment(uint64_t seq, uint64_t first_lsn, const vector<string>& records,
-                    bool abandons_cut_record = false) {
+  void WriteSegment(uint64_t seq, uint64_t first_lsn, const vector<string>& records) {
     pp_->at(0)->Await([&] {
       AofSegmentWriter writer(dir_, 2, 4);
-      ASSERT_FALSE(writer.Open(seq, abandons_cut_record));
+      ASSERT_FALSE(writer.Open(seq));
       for (size_t i = 0; i < records.size(); ++i) {
         writer.AddRecord(records[i], first_lsn + i);
         writer.Seal();
@@ -663,7 +661,7 @@ TEST_F(AofChainReaderTest, PartialRecordAtEnd) {
   // Repair() drops the torn block, then the restart resumes in segment 1 at the cut record's LSN.
   filesystem::resize_file(seg0,
                           kAofSegmentHeaderSize + 2 * kAofBlockHeaderSize + 2 + kAofBlockBytes);
-  WriteSegment(1, 2, {"d4444"}, true);
+  WriteSegment(1, 2, {"d4444"});
 
   // The next replay reads past the cut record, once told to drop it.
   res = ReadChain();

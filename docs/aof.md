@@ -288,10 +288,7 @@ fixed-width little-endian:
 - `shard_id` (u32), `shard_count` (u32), segment `seq` (u64)
 - `segment_uid` (u64): a random id per prepared file. It seeds the block CRCs, so a block
   validates only in the segment it was written to.
-- `flags` (u8): bit 0 (abandons cut record) means the previous segment's last valid block ends
-  inside a record that never completed, and the log resumed here at that record's LSN. See
-  [End of log](#end-of-log).
-- `reserved` (29 bytes, always 0), for later fields such as a per-run id
+- `reserved` (30 bytes, always 0), for later fields such as a per-run id
 - header CRC32C (u32) over the first 60 bytes
 
 The start LSN is not in the header, because it is unknown when the spare is prepared. The first
@@ -789,7 +786,7 @@ Global commands meet at the `MultiShardExecution` barrier, keyed by txid.
 Within a segment, replay reads blocks up to the first invalid one. It moves on to the next
 non-empty segment only if the current segment ended cleanly, at end of file, and the next one
 starts at the expected LSN. An invalid block anywhere ends the chain. A segment that ends inside
-a record also ends the chain, unless the next segment abandons that record (below).
+a record also ends the chain, unless the next segment resumed after that record (below).
 - Data written after the last sync can reach the disk in any order (parallel writes, writeback),
   so a crashed tail can hold holes and torn blocks followed by valid ones.
 - Replay keeps every valid record before the end, and discards everything after it, including
@@ -801,15 +798,18 @@ a record also ends the chain, unless the next segment abandons that record (belo
   discarded seq.
 - The last valid block may end inside a record whose rest was lost. Replay keeps that block,
   since cutting inside it would break its CRC and lose the complete records it holds, and drops
-  only the cut record. The resumed segment starts at the cut record's LSN and sets the
-  abandons-cut-record flag in its header, which is made durable atomically with the file, so
-  nothing on disk is rewritten. A later replay reaching that boundary drops the record's bytes
-  and continues into the resumed segment.
+  only the cut record. The resumed segment starts a new record at the cut record's LSN, and
+  nothing on disk is rewritten. A later replay reaching that boundary drops the cut record's
+  bytes and continues into the resumed segment.
+- Only a resume starts a segment that way: records never span segments, so had the writer
+  continued, the cut record would have completed before the next segment, which would start at a
+  later LSN. If the resumed segment is missing, empty or torn, the chain ends at the cut as before
+  and the next restart resumes there again.
 - Valkey (`aof-load-truncated`) truncates the file right after the last complete command and
   appends from there; its log is plain commands, so any command boundary is a valid end. Here the
   cut lands inside a checksummed block: truncating there loses the block's complete records, and
-  rewriting the block risks tearing them. The flag in the new segment's header, created
-  atomically, drops the record without touching any durable byte.
+  rewriting the block risks tearing them. Resuming in a new segment at the cut record's LSN drops
+  the record without touching any durable byte.
 - `aof_load_discarded_bytes` and a warning report what each shard discarded.
 - Replay does not tell torn tails from corruption of synced data (see
   [Corruption Scenarios Not Covered](#corruption-scenarios-not-covered)).

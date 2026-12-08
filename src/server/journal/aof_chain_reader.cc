@@ -75,7 +75,7 @@ error_code AofChainReader::Open(uint64_t cut_seq) {
     // Before the cut: in the base, and garbage.
     if (seq < cut_seq)
       continue;
-    segment_chain_.push_back({seq, file.size, 0, false, nullptr});
+    segment_chain_.push_back({seq, file.size, 0, nullptr});
   }
   if (segment_chain_.empty())
     return AofError::kNoSegments;
@@ -125,7 +125,6 @@ error_code AofChainReader::Open(uint64_t cut_seq) {
 
     // Seeds the CRCs of the segment's blocks.
     seg.uid = hdr->segment_uid;
-    seg.abandons_cut_record = hdr->abandons_cut_record;
   }
   return {};
 }
@@ -186,6 +185,20 @@ error_code AofChainReader::ReadBlock() {
   return {};
 }
 
+io::Result<bool> AofChainReader::PeekNextSegmentResumesCut() const {
+  if (read_seg_id_ + 1 == segment_chain_.size())
+    return false;
+  const Segment& next = segment_chain_[read_seg_id_ + 1];
+  string block(min<uint64_t>(kMaxBlockBytes, next.size - kAofSegmentHeaderSize), '\0');
+  iovec v{block.data(), block.size()};
+  RETURN_ON_ERR_T(nonstd::make_unexpected, next.file->Read(&v, 1, kAofSegmentHeaderSize, 0));
+
+  // A torn first block resumes nothing: the log ends at the cut, and the restart resumes again.
+  auto hdr = DecodeAofBlock(block, next.uid);
+  return hdr && hdr->total_block_bytes <= kMaxBlockBytes && !(hdr->flags & kStartsMidRecord) &&
+         hdr->first_lsn == expected_first_lsn_;
+}
+
 io::Result<size_t> AofChainReader::ReadSome(const iovec* v, uint32_t len) {
   while (pending_.empty()) {
     if (end_ == End::kTailTorn)
@@ -193,14 +206,18 @@ io::Result<size_t> AofChainReader::ReadSome(const iovec* v, uint32_t len) {
     if (end_ == End::kTailReached)
       return 0;
     if (SegmentFullyRead()) {
-      bool abandoned = ends_mid_record_ && read_seg_id_ + 1 < segment_chain_.size() &&
-                       segment_chain_[read_seg_id_ + 1].abandons_cut_record;
+      if (ends_mid_record_) {
+        io::Result<bool> resumed = PeekNextSegmentResumesCut();
+        if (!resumed)
+          return nonstd::make_unexpected(resumed.error());
 
-      // A record cut at the end of the log.
-      if (ends_mid_record_ && !abandoned) {
-        MarkEndOfLog(End::kTailTorn);
-        continue;
+        // A record cut at the end of the log.
+        if (!*resumed) {
+          MarkEndOfLog(End::kTailTorn);
+          continue;
+        }
       }
+      bool abandoned = ends_mid_record_;
       ++read_seg_id_;
 
       // Read past the last segment: the log ends cleanly.

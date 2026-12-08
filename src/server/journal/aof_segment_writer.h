@@ -32,7 +32,7 @@ class AofSegmentWriter {
 
   // Creates segment `seq` with a durable header: tmp -> header -> fdatasync -> link -> fsync dir.
   // Synchronous
-  std::error_code Open(uint64_t seq, bool abandons_cut_record = false);
+  std::error_code Open(uint64_t seq);
 
   // Starts the periodic fdatasync. Never yields, so a rotation can call it.
   void StartPeriodicSync();

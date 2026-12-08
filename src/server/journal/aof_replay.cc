@@ -41,8 +41,8 @@ error_code ReplayChain(string_view dir, ShardId sid, uint32_t source_count, AofM
   uint64_t records = 0;
   error_code read_ec;
   do {
-    // A fresh reader drops the bytes of a record the next segment abandons. The writer selects the
-    // db before its first record after a restart, so starting at db 0 is safe.
+    // A fresh reader drops the bytes of a cut record the next segment resumed after. The writer
+    // selects the db before its first record after a restart, so starting at db 0 is safe.
     ExecutionState cntx;
     JournalReader reader{&chain, /*dbid=*/0};
     while (tx_reader.NextTxData(&reader, &cntx, &tx)) {
@@ -83,12 +83,11 @@ error_code ReplayChain(string_view dir, ShardId sid, uint32_t source_count, AofM
     return {};
 
   // Only a crash cuts a record, split across blocks with only its first part written. Repair()
-  // keeps that block; the resumed segment abandons the record and reuses its LSN.
+  // keeps that block; the resumed segment reuses the record's LSN, which marks it abandoned.
   RETURN_ON_ERR(chain.Repair());
 
   // An empty chain resumes at its cut.
-  *resume = {chain.NextSeq(), max(chain.LastLsn() + 1, cut.lsn), chain.LogSize(),
-             chain.EndsMidRecord()};
+  *resume = {chain.NextSeq(), max(chain.LastLsn() + 1, cut.lsn), chain.LogSize()};
   return {};
 }
 }  // namespace

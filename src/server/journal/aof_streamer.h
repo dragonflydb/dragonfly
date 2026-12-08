@@ -31,7 +31,7 @@ class AofStreamer : public journal::JournalConsumerInterface {
 
   // Opens segment seq, starts the journal at next_lsn and registers as its consumer. Then prepares
   // segment seq + 1 as the spare. log_size is the size of the segments before seq.
-  std::error_code Start(uint64_t seq, uint64_t next_lsn, size_t log_size, bool abandons_cut_record);
+  std::error_code Start(uint64_t seq, uint64_t next_lsn, size_t log_size);
 
   // Unregisters first, so no record arrives after the segment is closed. Deletes the unused
   // spare. Returns the first error, including one from a writer retired by a rotation.
@@ -127,8 +127,7 @@ class AofStreamer : public journal::JournalConsumerInterface {
   AofStreamer(std::string dir, uint32_t shard_id, uint32_t shard_count) {
   }
 
-  std::error_code Start(uint64_t seq, uint64_t next_lsn, size_t log_size,
-                        bool abandons_cut_record) {
+  std::error_code Start(uint64_t seq, uint64_t next_lsn, size_t log_size) {
     return std::make_error_code(std::errc::not_supported);
   }
 

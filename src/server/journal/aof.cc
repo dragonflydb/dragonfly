@@ -26,7 +26,6 @@ constexpr size_t kSegmentShardIdOffset = 6;
 constexpr size_t kSegmentShardCountOffset = 10;
 constexpr size_t kSegmentSeqOffset = 14;
 constexpr size_t kSegmentUidOffset = 22;
-constexpr size_t kSegmentFlagsOffset = 30;
 constexpr size_t kSegmentCrcOffset = 60;
 static_assert(kSegmentShardIdOffset == kAofMagic.size());
 static_assert(kSegmentCrcOffset + 4 == kAofSegmentHeaderSize);
@@ -117,7 +116,6 @@ std::string EncodeAofSegmentHeader(const AofSegmentHeader& hdr) {
   Store32(p + kSegmentShardCountOffset, hdr.shard_count);
   Store64(p + kSegmentSeqOffset, hdr.seq);
   Store64(p + kSegmentUidOffset, hdr.segment_uid);
-  p[kSegmentFlagsOffset] = hdr.abandons_cut_record;
   Store32(p + kSegmentCrcOffset,
           static_cast<uint32_t>(absl::ComputeCrc32c({p, kSegmentCrcOffset})));
   return res;
@@ -131,8 +129,7 @@ std::optional<AofSegmentHeader> DecodeAofSegmentHeader(std::string_view src) {
   if (crc != Load32(p + kSegmentCrcOffset))
     return std::nullopt;
   return AofSegmentHeader{Load32(p + kSegmentShardIdOffset), Load32(p + kSegmentShardCountOffset),
-                          Load64(p + kSegmentSeqOffset), Load64(p + kSegmentUidOffset),
-                          p[kSegmentFlagsOffset] != 0};
+                          Load64(p + kSegmentSeqOffset), Load64(p + kSegmentUidOffset)};
 }
 
 std::optional<AofBlockHeader> DecodeAofBlock(std::string_view src, uint64_t segment_uid) {

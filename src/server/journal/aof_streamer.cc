@@ -30,10 +30,9 @@ AofStreamer::AofStreamer(string dir, uint32_t shard_id, uint32_t shard_count)
       max_buffered_bytes_(absl::GetFlag(FLAGS_aof_max_buffered_bytes)) {
 }
 
-error_code AofStreamer::Start(uint64_t seq, uint64_t next_lsn, size_t log_size,
-                              bool abandons_cut_record) {
+error_code AofStreamer::Start(uint64_t seq, uint64_t next_lsn, size_t log_size) {
   active_ = make_shared<AofSegmentWriter>(dir_, shard_id_, shard_count_);
-  RETURN_ON_ERR(active_->Open(seq, abandons_cut_record));
+  RETURN_ON_ERR(active_->Open(seq));
   active_->StartPeriodicSync();
   seq_ = seq;
 
