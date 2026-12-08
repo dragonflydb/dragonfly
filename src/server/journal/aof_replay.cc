@@ -33,35 +33,41 @@ error_code ReplayChain(string_view dir, ShardId sid, uint32_t source_count, AofM
   AofChainReader chain(string(dir), sid, source_count);
   RETURN_ON_ERR(chain.Open(cut.seq));
 
-  ExecutionState cntx;
-  JournalReader reader{&chain, /*dbid=*/0};
   TransactionReader tx_reader;
   JournalApplier applier(service, std::move(mse));
   TransactionData tx;
 
   // Records read, compared with the block headers below.
   uint64_t records = 0;
-  while (tx_reader.NextTxData(&reader, &cntx, &tx)) {
-    if (cancel && cancel->load(memory_order_relaxed))
-      return make_error_code(errc::operation_canceled);
+  error_code read_ec;
+  do {
+    // A fresh reader drops the bytes of a cut record the next segment resumed after. The writer
+    // selects the db before its first record after a restart, so starting at db 0 is safe.
+    ExecutionState cntx;
+    JournalReader reader{&chain, /*dbid=*/0};
+    while (tx_reader.NextTxData(&reader, &cntx, &tx)) {
+      if (cancel && cancel->load(memory_order_relaxed))
+        return make_error_code(errc::operation_canceled);
 
-    // Before the PING skip: a PING has an LSN too.
-    ++records;
-    if (tx.opcode == journal::Op::PING)
-      continue;
-    *max_txid = max(*max_txid, tx.txid);
-    if (!applier.Apply(std::move(tx), &cntx)) {
-      // A shutdown rejects every command; the caller stops the restore without a failure.
-      if (ServerState::tlocal()->gstate() != GlobalState::SHUTTING_DOWN)
-        LOG(ERROR) << "Failed to apply an AOF record of shard " << sid;
-      return make_error_code(errc::state_not_recoverable);
+      // Before the PING skip: a PING has an LSN too.
+      ++records;
+      if (tx.opcode == journal::Op::PING)
+        continue;
+      *max_txid = max(*max_txid, tx.txid);
+      if (!applier.Apply(std::move(tx), &cntx)) {
+        // A shutdown rejects every command; the caller stops the restore without a failure.
+        if (ServerState::tlocal()->gstate() != GlobalState::SHUTTING_DOWN)
+          LOG(ERROR) << "Failed to apply an AOF record of shard " << sid;
+        return make_error_code(errc::state_not_recoverable);
+      }
     }
-  }
+    read_ec = cntx.GetError();
+  } while (read_ec == AofError::kRecordAbandoned);
 
   // JournalReader reports running out of input as an error, so the loop always ends with one. It is
   // the normal end only if the chain reached the end of its log; otherwise a read or parse failed.
   if (!chain.AtEnd())
-    return cntx.GetError();
+    return read_ec;
 
   // The records parsed must match the block headers, counted from the cut. A chain that does not
   // start at the cut fails it too. A record cut at the end is in neither count.
@@ -76,19 +82,10 @@ error_code ReplayChain(string_view dir, ShardId sid, uint32_t source_count, AofM
   if (!resume)
     return {};
 
-  // TODO: resume after a record cut at the end. Only a crash leaves one: a record split across
-  // blocks whose first part was written and the rest was not; rotations, shutdowns and heartbeats
-  // never split a record across segments. Repair() keeps that block, since rewriting it could tear
-  // the complete records it holds. Instead, the resumed segment's header must mark the record
-  // abandoned, and replay must drop its bytes at that boundary. Otherwise the next replay sees a
-  // new record where it expects the continuation, and stops there.
-  if (chain.EndsMidRecord()) {
-    LOG(ERROR) << "AOF shard " << sid << ": the log ends inside a record after lsn "
-               << chain.LastLsn() << ", resuming after it is not supported yet";
-    return make_error_code(errc::state_not_recoverable);
-  }
-
+  // Only a crash cuts a record, split across blocks with only its first part written. Repair()
+  // keeps that block; the resumed segment reuses the record's LSN, which marks it abandoned.
   RETURN_ON_ERR(chain.Repair());
+
   // An empty chain resumes at its cut.
   *resume = {chain.NextSeq(), max(chain.LastLsn() + 1, cut.lsn), chain.LogSize()};
   return {};

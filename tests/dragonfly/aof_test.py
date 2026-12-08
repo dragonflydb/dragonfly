@@ -415,16 +415,45 @@ async def test_checkpoint_then_log_restores_data(df_factory: DflyInstanceFactory
     assert await SeederV2.capture(df.client()) == before
 
 
-# TODO: test a record cut at the end of the log, once replay can resume after it: kill during a
-# burst, so the last written block ends mid-record, and check that the restart keeps every whole
-# record and that a later restart still replays the resumed segment.
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2, "num_shards": 1})
+async def test_resume_after_cut_record(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+    await client.set("before", "1")
+
+    # Larger than two blocks, so its record spans three.
+    await client.set("big", "x" * 20_000)
+    df.stop()
+
+    # A crash before the big record's last block reached the disk: that block, over 3 KB, is torn,
+    # and the block before it ends inside the record.
+    seg = max(tmp_path.glob("appendonly-0-*.aof"), key=lambda p: int(p.stem.split("-")[2]))
+    os.truncate(seg, seg.stat().st_size - 3000)
+
+    # The restart keeps every whole record and drops the cut one.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.get("before") == "1"
+    assert await client.get("big") is None
+    await client.set("after", "1")
+    df.stop()
+
+    # The next replay reads past the cut record into the segment that resumed the log.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.get("before") == "1"
+    assert await client.get("big") is None
+    assert await client.get("after") == "1"
+
+
 @pytest.mark.exclude_epoll
 @pytest.mark.debug_only
 @dfly_args({"proactor_threads": 2, "num_shards": 1})
 async def test_kill_loses_only_unwritten_tail(df_factory: DflyInstanceFactory, tmp_path):
     # The bulk is written before the kill; the batch fits one block, so it stays in memory until
-    # the next heartbeat seals it. Every record is whole: a size seal could split one across blocks,
-    # and replay cannot resume after a record cut at the end of the log yet.
+    # the next heartbeat seals it.
     bulk, batch = 50_000, 100
     keys = [f"key:{i}" for i in range(bulk + batch)]
 

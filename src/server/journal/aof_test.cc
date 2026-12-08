@@ -557,6 +557,7 @@ class AofChainReaderTest : public AofSegmentWriterTest {
   struct ChainResult {
     string data;
     bool torn = false;
+    unsigned abandoned = 0;
     uint64_t last_lsn = 0;
     uint64_t discarded = 0;
   };
@@ -571,6 +572,10 @@ class AofChainReaderTest : public AofSegmentWriterTest {
       while (true) {
         iovec v{buf, sizeof(buf)};
         auto n = reader.ReadSome(&v, 1);
+        if (!n && n.error() == AofError::kRecordAbandoned) {
+          ++res.abandoned;
+          continue;
+        }
         if (!n) {
           ASSERT_EQ(n.error(), AofError::kTornTail);
           res.torn = true;
@@ -652,6 +657,37 @@ TEST_F(AofChainReaderTest, PartialRecordAtEnd) {
   EXPECT_EQ(res.data, "a1" + string(kAofBlockBytes, 'h'));
   EXPECT_TRUE(res.torn);
   EXPECT_EQ(res.last_lsn, 1u);
+
+  // Repair() drops the torn block, then the restart resumes in segment 1 at the cut record's LSN.
+  filesystem::resize_file(seg0,
+                          kAofSegmentHeaderSize + 2 * kAofBlockHeaderSize + 2 + kAofBlockBytes);
+  WriteSegment(1, 2, {"d4444"});
+
+  // The next replay reads past the cut record, once told to drop it.
+  res = ReadChain();
+  EXPECT_EQ(res.data, "a1" + string(kAofBlockBytes, 'h') + "d4444");
+  EXPECT_FALSE(res.torn);
+  EXPECT_EQ(res.abandoned, 1u);
+  EXPECT_EQ(res.last_lsn, 2u);
+}
+
+TEST_F(AofChainReaderTest, ResumeAfterEmptySegment) {
+  string huge(2 * kAofBlockBytes, 'h');
+  WriteSegment(0, 1, {"a1", huge});
+  string seg0 = SegmentPath(0);
+  filesystem::resize_file(seg0,
+                          kAofSegmentHeaderSize + 2 * kAofBlockHeaderSize + 2 + kAofBlockBytes);
+
+  // The resumed segment 1 stayed empty: a checkpoint rotated it, then failed to commit.
+  WriteSegment(1, 2, {});
+  ASSERT_EQ(filesystem::file_size(SegmentPath(1)), kAofSegmentHeaderSize);
+  WriteSegment(2, 2, {"d4444"});
+
+  ChainResult res = ReadChain();
+  EXPECT_EQ(res.data, "a1" + string(kAofBlockBytes, 'h') + "d4444");
+  EXPECT_FALSE(res.torn);
+  EXPECT_EQ(res.abandoned, 1u);
+  EXPECT_EQ(res.last_lsn, 2u);
 }
 
 TEST_F(AofChainReaderTest, BlocksAcrossReadChunks) {

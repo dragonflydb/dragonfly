@@ -31,6 +31,7 @@ enum class AofError {
   kShardCountChanged,
   kBadManifest,
   kManifestVersion,
+  kRecordAbandoned,
 };
 
 std::error_code make_error_code(AofError e);

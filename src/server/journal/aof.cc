@@ -94,6 +94,8 @@ class AofErrorCategory : public std::error_category {
         return "invalid AOF manifest";
       case AofError::kManifestVersion:
         return "unsupported AOF manifest version";
+      case AofError::kRecordAbandoned:
+        return "AOF record abandoned at a segment boundary";
     }
     return "unknown AOF error";
   }
