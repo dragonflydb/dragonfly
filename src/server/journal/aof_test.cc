@@ -671,6 +671,25 @@ TEST_F(AofChainReaderTest, PartialRecordAtEnd) {
   EXPECT_EQ(res.last_lsn, 2u);
 }
 
+TEST_F(AofChainReaderTest, ResumeAfterEmptySegment) {
+  string huge(2 * kAofBlockBytes, 'h');
+  WriteSegment(0, 1, {"a1", huge});
+  string seg0 = SegmentPath(0);
+  filesystem::resize_file(seg0,
+                          kAofSegmentHeaderSize + 2 * kAofBlockHeaderSize + 2 + kAofBlockBytes);
+
+  // The resumed segment 1 stayed empty: a checkpoint rotated it, then failed to commit.
+  WriteSegment(1, 2, {});
+  ASSERT_EQ(filesystem::file_size(SegmentPath(1)), kAofSegmentHeaderSize);
+  WriteSegment(2, 2, {"d4444"});
+
+  ChainResult res = ReadChain();
+  EXPECT_EQ(res.data, "a1" + string(kAofBlockBytes, 'h') + "d4444");
+  EXPECT_FALSE(res.torn);
+  EXPECT_EQ(res.abandoned, 1u);
+  EXPECT_EQ(res.last_lsn, 2u);
+}
+
 TEST_F(AofChainReaderTest, BlocksAcrossReadChunks) {
   // 5000-byte records sealed one per block: 5025-byte blocks don't divide the 128 KB read chunk,
   // so refills keep a partial block and some blocks span two reads.

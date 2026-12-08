@@ -186,9 +186,13 @@ error_code AofChainReader::ReadBlock() {
 }
 
 io::Result<bool> AofChainReader::PeekNextSegmentResumesCut() const {
-  if (read_seg_id_ + 1 == segment_chain_.size())
+  // Skip empty segments, as reading does: a checkpoint may rotate a just-resumed one and then fail.
+  size_t id = read_seg_id_ + 1;
+  while (id < segment_chain_.size() && segment_chain_[id].size == kAofSegmentHeaderSize)
+    ++id;
+  if (id == segment_chain_.size())
     return false;
-  const Segment& next = segment_chain_[read_seg_id_ + 1];
+  const Segment& next = segment_chain_[id];
   string block(min<uint64_t>(kMaxBlockBytes, next.size - kAofSegmentHeaderSize), '\0');
   iovec v{block.data(), block.size()};
   RETURN_ON_ERR_T(nonstd::make_unexpected, next.file->Read(&v, 1, kAofSegmentHeaderSize, 0));
