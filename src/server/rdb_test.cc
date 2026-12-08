@@ -590,6 +590,13 @@ TEST_F(RdbTest, SaveLoadExpiredValuesSSet) {
   RespExpr resp = Run({"TYPE", "skey"});
   ASSERT_EQ(resp, "set");
 
+  // Keep the heartbeat from sweeping the set before the save.
+  pp_->at(0)->Await([] {
+    shard_set->RunBriefInParallel([](EngineShard* es) {
+      namespaces->GetDefaultNamespace().GetDbSlice(es->shard_id()).SetExpireAllowed(false);
+    });
+  });
+
   AdvanceTime(10'000);
   resp = Run({"save", "RDB"});
   ASSERT_EQ(resp, "OK");
