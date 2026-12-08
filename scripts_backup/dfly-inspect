@@ -6385,6 +6385,19 @@ TIERING_INFO_FIELDS = (
     "tiered_clients_throttled",
 )
 
+TIERING_ADDITIONAL_COUNTER_FIELDS = (
+    "tiered_total_failed_grows",
+    "tiered_total_clients_throttled",
+)
+
+TIERING_DISPLAY_FIELDS = (
+    ("tiered_entries", "tiered_entries"),
+    ("tiered_entries_bytes", "tiered_data"),
+    ("tiered_allocated_bytes", "allocated"),
+    ("tiered_capacity_bytes", "capacity"),
+    ("allocation_percent", "allocation_percent"),
+)
+
 TIERING_VERBOSE_INFO_FIELDS = (
     "tiered_alloc_segment_bytes",
     "tiered_alloc_large_bytes",
@@ -6397,6 +6410,7 @@ TIERING_VERBOSE_INFO_FIELDS = (
     "tiered_total_uploads",
     "tiered_total_defrags",
     "tiered_total_stash_overflows",
+    *TIERING_ADDITIONAL_COUNTER_FIELDS,
     "tiered_offloading_usec",
     "tiered_defrag_usec",
 )
@@ -6436,11 +6450,8 @@ def print_tiering_vertical(rows: Sequence[Mapping[str, object]]) -> None:
         print(f"Node #{index}: {row['node_id']}")
         print(f"  shard_id: {row['shard_id']}")
         print(f"  role: {row['role']}")
-        print(f"  tiered_entries: {row['tiered_entries']}")
-        print(f"  tiered_data: {row['tiered_data']}")
-        print(f"  allocated: {row['allocated']}")
-        print(f"  capacity: {row['capacity']}")
-        print(f"  allocation_percent: {row['allocation_percent']}")
+        for label, field in TIERING_DISPLAY_FIELDS:
+            print(f"  {label}: {row[field]}")
 
 
 def tiering_totals(rows: Sequence[Mapping[str, object]]) -> dict[str, int | float | None]:
@@ -6470,8 +6481,9 @@ def format_tiering_allocation(totals: Mapping[str, int | float | None]) -> str:
         f"{allocation_percent:.1f}%" if isinstance(allocation_percent, float) else "unavailable"
     )
     return (
-        f"{format_tiering_bytes(int(totals['allocated_bytes']))} allocated / "
-        f"{format_tiering_bytes(int(totals['capacity_bytes']))} capacity ({percent})"
+        f"tiered_allocated_bytes={format_tiering_bytes(int(totals['allocated_bytes']))} / "
+        f"tiered_capacity_bytes={format_tiering_bytes(int(totals['capacity_bytes']))} "
+        f"(allocation_percent={percent}, derived)"
     )
 
 
@@ -6496,38 +6508,45 @@ def format_tiering_duration(usec: int) -> str:
     return f"{seconds / 3600:.1f}h"
 
 
-def tiering_verbose_totals(rows: Sequence[Mapping[str, object]]) -> dict[str, int]:
+def tiering_verbose_totals(rows: Sequence[Mapping[str, object]]) -> dict[str, int | None]:
     totals = {}
     for field in TIERING_VERBOSE_INFO_FIELDS:
-        values = [int(row["verbose"][field]) for row in rows if field in row.get("verbose", {})]
-        if values:
+        values = [
+            int(row["verbose"][field])
+            for row in rows
+            if row.get("verbose", {}).get(field) is not None
+        ]
+        if field in TIERING_ADDITIONAL_COUNTER_FIELDS:
+            totals[field] = sum(values) if rows and len(values) == len(rows) else None
+        elif values:
             totals[field] = sum(values)
     return totals
 
 
-def print_tiering_verbose_totals(totals: Mapping[str, int]) -> None:
+def print_tiering_verbose_totals(totals: Mapping[str, int | None]) -> None:
     storage_layout = (
-        ("Segment allocations", "tiered_alloc_segment_bytes"),
-        ("Large allocations", "tiered_alloc_large_bytes"),
-        ("Free extents", "tiered_alloc_free_extent_bytes"),
-        ("Cold storage", "tiered_cold_storage_bytes"),
+        "tiered_alloc_segment_bytes",
+        "tiered_alloc_large_bytes",
+        "tiered_alloc_free_extent_bytes",
+        "tiered_cold_storage_bytes",
     )
     event_counts = (
-        ("Stashes", "tiered_total_stashes"),
-        ("Fetches", "tiered_total_fetches"),
-        ("Uploads", "tiered_total_uploads"),
-        ("Deletes", "tiered_total_deletes"),
-        ("Cancels", "tiered_total_cancels"),
-        ("Defrags", "tiered_total_defrags"),
-        ("Stash overflows", "tiered_total_stash_overflows"),
+        "tiered_total_stashes",
+        "tiered_total_fetches",
+        "tiered_total_uploads",
+        "tiered_total_deletes",
+        "tiered_total_cancels",
+        "tiered_total_defrags",
+        "tiered_total_stash_overflows",
+        *TIERING_ADDITIONAL_COUNTER_FIELDS,
     )
     timing_fields = (
-        ("Cumulative offloading time", "tiered_offloading_usec"),
-        ("Cumulative defrag time", "tiered_defrag_usec"),
+        "tiered_offloading_usec",
+        "tiered_defrag_usec",
     )
-    has_storage_layout = any(field in totals for _, field in storage_layout)
-    has_lifetime_events = any(field in totals for _, field in event_counts)
-    has_lifetime_timing = any(field in totals for _, field in timing_fields)
+    has_storage_layout = any(field in totals for field in storage_layout)
+    has_lifetime_events = any(field in totals for field in event_counts)
+    has_lifetime_timing = any(field in totals for field in timing_fields)
     if not (has_storage_layout or has_lifetime_events or has_lifetime_timing):
         print(
             "Verbose tiering data is unavailable: INFO TIERED did not include storage-layout "
@@ -6537,21 +6556,25 @@ def print_tiering_verbose_totals(totals: Mapping[str, int]) -> None:
         return
     if has_storage_layout:
         print("--- Storage layout (all reporting nodes; point-in-time) ---")
-        for label, field in storage_layout:
+        for field in storage_layout:
             if field in totals:
-                print(f"{label}: {format_tiering_bytes(totals[field])}")
+                print(f"{field}: {format_tiering_bytes(totals[field])}")
         print()
     if has_lifetime_events or has_lifetime_timing:
         print(
             "--- Lifetime tiering events (all reporting nodes; counters reset when a node "
             "restarts) ---"
         )
-        for label, field in event_counts:
+        for field in event_counts:
             if field in totals:
-                print(f"{label}: {format_tiering_entry_count(totals[field])}")
-        for label, field in timing_fields:
-            if field in totals:
-                print(f"{label}: {format_tiering_duration(totals[field])}")
+                value = totals[field]
+                formatted = (
+                    format_tiering_entry_count(value) if value is not None else "unavailable"
+                )
+                print(f"{field}: {formatted}")
+        for field in timing_fields:
+            if (value := totals.get(field)) is not None:
+                print(f"{field}: {format_tiering_duration(value)}")
         print()
 
 
@@ -6623,7 +6646,9 @@ def tiering_report(
             "pending_reads_count": None,
             "pending_writes_count": None,
             "throttled_clients_count": None,
-            "verbose": {},
+            "verbose": (
+                {field: None for field in TIERING_ADDITIONAL_COUNTER_FIELDS} if verbose else {}
+            ),
             "error": "",
         }
         try:
@@ -6663,7 +6688,9 @@ def tiering_report(
         row["throttled_clients_count"] = throttled_clients
         if verbose:
             row["verbose"] = {
-                field: values[field] for field in TIERING_VERBOSE_INFO_FIELDS if field in values
+                field: values.get(field)
+                for field in TIERING_VERBOSE_INFO_FIELDS
+                if field in values or field in TIERING_ADDITIONAL_COUNTER_FIELDS
             }
         if capacity_bytes and allocated_bytes is not None:
             row["allocation_percent"] = f"{100 * allocated_bytes / capacity_bytes:.1f}%"
@@ -6731,7 +6758,7 @@ def tiering_report(
     }
     if verbose:
         report["verbose_totals"] = verbose_totals
-        report["verbose_available"] = bool(verbose_totals)
+        report["verbose_available"] = any(value is not None for value in verbose_totals.values())
     if output_format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
         return 1 if not successful_rows else 0
@@ -6766,20 +6793,15 @@ def tiering_report(
         )
     if not successful_rows:
         return 1
-    columns = [
-        "node_id",
-        "shard_id",
-        "role",
-        "tiered_entries",
-        "tiered_data",
-        "allocated",
-        "capacity",
-        "allocation_percent",
-    ]
+    columns = ["node_id", "shard_id", "role", *(label for label, _ in TIERING_DISPLAY_FIELDS)]
     if output_format == "vertical":
         print_tiering_vertical(successful_rows)
     else:
-        dimensions = table_exceeds_terminal_width(columns, successful_rows, None)
+        table_rows = [
+            {**row, **{label: row[field] for label, field in TIERING_DISPLAY_FIELDS}}
+            for row in [*successful_rows, tiering_total_row(physical_totals)]
+        ]
+        dimensions = table_exceeds_terminal_width(columns, table_rows, None)
         if dimensions:
             table_width, terminal_width = dimensions
             print(
@@ -6793,7 +6815,7 @@ def tiering_report(
         else:
             print_multi_table(
                 columns,
-                [*successful_rows, tiering_total_row(physical_totals)],
+                table_rows,
                 None,
                 divider_before={len(successful_rows)},
             )
@@ -10158,9 +10180,11 @@ def parse_arguments() -> argparse.Namespace:
             "  vertical  One reporting node at a time; used automatically when the table is too wide.\n"
             "  json      Structured report, including status, live counters, errors, and totals.\n"
             "  totals    Physical totals include replicas; primary-only totals avoid replica copies.\n\n"
+            "            Metric names match INFO TIERED; allocation_percent is derived.\n\n"
             "  order     Rows are grouped by shard, with the primary before its replicas.\n\n"
             "  verbose   Add point-in-time storage layout and lifetime counters. Lifetime counters\n"
-            "            reset when a node restarts and are not rates; availability varies by server version.\n\n"
+            "            include failed grows and client throttling events, reset on restart, and are not rates.\n"
+            "            A counter total is unavailable when any reporting node lacks that counter.\n\n"
             "JSON status meanings:\n"
             "  active      Tiered data or allocated SSD capacity is present.\n"
             "  busy        Tiered reads or writes are currently pending.\n"
@@ -11928,7 +11952,6 @@ def run_command(arguments: argparse.Namespace | None = None) -> int:
                 arguments.workers,
                 arguments.format,
                 arguments.max_elements,
-                arguments.verbose,
             )
         if arguments.command == "tiering":
             return tiering_report(
