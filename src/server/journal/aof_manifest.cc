@@ -158,8 +158,7 @@ bool IsCurrentBaseFile(string_view name, const AofManifest& manifest) {
 error_code RemoveFiles(string_view dir, const vector<string>& paths) {
   for (const string& path : paths) {
     LOG(INFO) << "Removing AOF file " << path;
-    if (unlink(path.c_str()) != 0)
-      return LastErrno();
+    RETURN_ON_ERR(util::fb2::Unlink(path.c_str()));
   }
   return paths.empty() ? error_code{} : AofSyncDir(string(dir));
 }
@@ -248,7 +247,7 @@ error_code WriteAofManifest(string_view dir, const AofManifest& manifest) {
     return file.error();
 
   // On failure, drop the tmp file: the old manifest stays in place until the rename.
-  absl::Cleanup remove_tmp = [&] { unlink(tmp_path.c_str()); };
+  absl::Cleanup remove_tmp = [&] { std::ignore = util::fb2::Unlink(tmp_path.c_str()); };
   RETURN_ON_ERR((*file)->Write(io::Buffer(text), 0, 0));
   RETURN_ON_ERR((*file)->FSync(IORING_FSYNC_DATASYNC));
   RETURN_ON_ERR((*file)->Close());
