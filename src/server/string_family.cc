@@ -119,7 +119,7 @@ class SetCmd {
   struct SetParams {
     uint16_t flags = SET_ALWAYS;
     uint32_t memcache_flags = 0;
-    uint64_t expire_after_ms = 0;  // Relative value based on now. 0 means no expiration.
+    uint64_t expire_at_ms = 0;                   // Absolute deadline. 0 means no expiration.
     optional<StringResult>* prev_val = nullptr;  // if set, previous value will be stored if found
     BackPressureFuture* backpressure = nullptr;
     bool expire_in_past = false;  // the parsed absolute expiration has already elapsed
@@ -983,6 +983,9 @@ OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value
   DCHECK(db_slice.IsDbValid(op_args_.db_cntx.db_index));
   VLOG(2) << "Set " << key << "(" << db_slice.shard_id() << ") ";
 
+  // Replicas and replay store a passed deadline instead, and keep the key until the logged DEL.
+  const bool expired = params.expire_in_past && db_slice.AllowExpiredDeletions();
+
   if (params.IsConditionalSet()) {
     auto find_res = db_slice.FindMutable(op_args_.db_cntx, key);
     if (auto status = CachePrevIfNeeded(params, find_res.it); status != OpStatus::OK)
@@ -990,7 +993,7 @@ OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value
 
     if (params.flags & SET_IF_EXISTS) {
       if (IsValid(find_res.it)) {
-        if (params.expire_in_past)
+        if (expired)
           return DeleteExpiredKey(key, &find_res);
         return SetExisting(params, value, &find_res);
       } else {
@@ -1002,11 +1005,11 @@ OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value
         return OpStatus::SKIPPED;
       }
       // The new value would already be expired: nothing to create.
-      if (params.expire_in_past)
+      if (expired)
         return OpStatus::OK;
       // else AddNew() is called below
     }
-  } else if (params.expire_in_past) {
+  } else if (expired) {
     // Unconditional set with an elapsed expiration: delete the existing key instead of storing.
     auto find_res = db_slice.FindMutable(op_args_.db_cntx, key);
     if (auto status = CachePrevIfNeeded(params, find_res.it); status != OpStatus::OK)
@@ -1044,8 +1047,7 @@ OpStatus SetCmd::SetExisting(const SetParams& params, string_view value,
   EngineShard* shard = op_args_.shard;
 
   auto& db_slice = op_args_.GetDbSlice();
-  uint64_t at_ms =
-      params.expire_after_ms ? params.expire_after_ms + op_args_.db_cntx.time_now_ms : 0;
+  uint64_t at_ms = params.expire_at_ms;
 
   if (!(params.flags & SET_KEEP_EXPIRE)) {
     if (at_ms) {
@@ -1092,9 +1094,8 @@ void SetCmd::AddNew(const SetParams& params, DbSlice::ItAndUpdater& it_upd, std:
   const auto& it = it_upd.it;
   it->second = PrimeValue{value};
 
-  if (params.expire_after_ms) {
-    db_slice.AddExpire(op_args_.db_cntx.db_index, it,
-                       params.expire_after_ms + op_args_.db_cntx.time_now_ms);
+  if (params.expire_at_ms) {
+    db_slice.AddExpire(op_args_.db_cntx.db_index, it, params.expire_at_ms);
   }
 
   if (params.memcache_flags) {
@@ -1140,7 +1141,7 @@ void SetCmd::RecordJournal(const SetParams& params, string_view key, string_view
 
   std::string exp_str;
   if (params.flags & SET_EXPIRE_AFTER_MS) {
-    exp_str = absl::StrCat(params.expire_after_ms + op_args_.db_cntx.time_now_ms);
+    exp_str = absl::StrCat(params.expire_at_ms);
     cmds.insert(cmds.end(), {"PXAT", exp_str});
   } else if (params.flags & SET_KEEP_EXPIRE) {
     cmds.push_back("KEEPTTL");
@@ -1214,7 +1215,7 @@ std::variant<SetCmd::SetParams, facade::ErrorReply> ParseSetParams(CmdArgParser 
   sparams.memcache_flags = opts.memcache_flags;
 
   optional<DbSlice::ExpireParams> expiry;
-  // The transaction time: the same clock that anchors expire_after_ms during execution.
+  // The transaction time, the clock the command runs at.
   const uint64_t now_ms = cmd_cntx->tx()->GetDbContext().time_now_ms;
   if (opts.expiry.value) {
     if (*opts.expiry.value <= 0)
@@ -1239,10 +1240,8 @@ std::variant<SetCmd::SetParams, facade::ErrorReply> ParseSetParams(CmdArgParser 
     auto [rel_ms, abs_ms] = expiry->Calculate(now_ms, true);
     if (abs_ms < 0)
       return facade::ErrorReply{InvalidExpireTime("set")};
-    if (rel_ms <= 0)
-      sparams.expire_in_past = true;
-    else
-      sparams.expire_after_ms = rel_ms;
+    sparams.expire_in_past = rel_ms <= 0;
+    sparams.expire_at_ms = abs_ms;
   }
 
   auto has_mask = [&](uint16_t m) { return (sparams.flags & m) == m; };
@@ -1330,7 +1329,7 @@ cmd::CmdR CmdSetExGeneric(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   SetCmd::SetParams sparams;
   sparams.flags |= SetCmd::SET_EXPIRE_AFTER_MS;
-  sparams.expire_after_ms = expiry.Calculate(now_ms, true).first;
+  sparams.expire_at_ms = expiry.Calculate(now_ms, true).second;
 
   bool explicit_journal = cmd_cntx->cid()->opt_mask() & CO::NO_AUTOJOURNAL;
   auto cb = [&](Transaction* t, EngineShard* shard) {

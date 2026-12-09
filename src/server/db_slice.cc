@@ -1450,8 +1450,9 @@ OpResult<int64_t> DbSlice::UpdateExpire(const Context& cntx, Iterator prime_it,
     return OpStatus::SKIPPED;
   }
 
-  // Delete an already expired key; the caller emits the event after journaling.
-  if (rel_msec <= 0) {
+  // Delete an already expired key; the caller emits the event after journaling. Replicas and replay
+  // keep it until the logged DEL.
+  if (rel_msec <= 0 && AllowExpiredDeletions()) {
     DelAtomic(cntx, prime_it.GetInnerIt());
     db_arr_[cntx.db_index]->stats.events.expired_keys++;
     return -1;
@@ -1637,8 +1638,12 @@ auto DbSlice::TryExpire(const Context& cntx, PrimeIterator it) const -> ExpireRe
   // and a replica only runs writes that the master replicated.
   // TODO: replicas still expire hash fields and set members by their own clock; see
   // test_replica_expires_hash_field_on_own_clock.
-  if (!AllowExpiredDeletions())
-    return expire_allowed_ && !cntx.hide_expired ? ExpireResult::Valid : ExpireResult::ExpiryPaused;
+  // Expiry paused while LOADING is the AOF restore: replayed commands see expired keys, reads too.
+  if (!AllowExpiredDeletions()) {
+    const bool visible = expire_allowed_ ? !cntx.hide_expired
+                                         : ServerState::tlocal()->gstate() == GlobalState::LOADING;
+    return visible ? ExpireResult::Valid : ExpireResult::ExpiryPaused;
+  }
 
   // A serializer may still reference the entry, and the journal append may block.
   if (!CanDeleteWithoutBlocking(it.bucket_address()))
