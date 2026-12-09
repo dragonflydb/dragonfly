@@ -8,7 +8,7 @@ metadata:
   labels:
     app.kubernetes.io/name: dragonfly
     app.kubernetes.io/instance: test
-    app.kubernetes.io/version: "v2.0.2"
+    app.kubernetes.io/version: "v2.2.0"
     app.kubernetes.io/managed-by: Helm
 ---
 # Source: dragonfly/templates/extra-manifests.yaml
@@ -28,7 +28,7 @@ metadata:
   labels:
     app.kubernetes.io/name: dragonfly
     app.kubernetes.io/instance: test
-    app.kubernetes.io/version: "v2.0.2"
+    app.kubernetes.io/version: "v2.2.0"
     app.kubernetes.io/managed-by: Helm
 type: kubernetes.io/tls
 data:
@@ -44,7 +44,7 @@ metadata:
   labels:
     app.kubernetes.io/name: dragonfly
     app.kubernetes.io/instance: test
-    app.kubernetes.io/version: "v2.0.2"
+    app.kubernetes.io/version: "v2.2.0"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -66,7 +66,7 @@ metadata:
   labels:
     app.kubernetes.io/name: dragonfly
     app.kubernetes.io/instance: test
-    app.kubernetes.io/version: "v2.0.2"
+    app.kubernetes.io/version: "v2.2.0"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -77,7 +77,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/tls-secret: f4b35fa899c0dee0dd01ca2def4b7429f22cbed99e8f120a3b1c78cdc0236c08
+        checksum/tls-secret: 2358b24ec36b1d9eca3e950d5ef1828d1a18b192e98e456c3634fe1b986d4fd0
       labels:
         app.kubernetes.io/name: dragonfly
         app.kubernetes.io/instance: test
@@ -85,7 +85,7 @@ spec:
       serviceAccountName: test-dragonfly
       containers:
         - name: dragonfly
-          image: "docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.2"
+          image: "docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.0"
           imagePullPolicy: IfNotPresent
           ports:
             - name: dragonfly
