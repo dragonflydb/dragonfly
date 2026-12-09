@@ -1424,6 +1424,10 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
   if (!etl.is_master && is_write_cmd && !dfly_cntx.is_replicating)
     return ErrorReply{"-READONLY You can't write against a read only replica."};
 
+  // Journal records carry no namespace, so the AOF would replay these into the default one.
+  if (is_write_cmd && dfly_cntx.ns != &namespaces->GetDefaultNamespace() && GetFlag(FLAGS_aof))
+    return ErrorReply{"Writes in a non-default namespace are not supported with --aof"};
+
   if (multi_active) {
     if (cmd_name == "WATCH" || cmd_name == "FLUSHALL" || cmd_name == "FLUSHDB" ||
         cid.IsSubscribeFamily())

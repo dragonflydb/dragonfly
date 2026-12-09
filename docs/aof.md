@@ -231,8 +231,9 @@ Details: [Replay Protocol](#replay-protocol).
 
 **Restrictions,** lifted by later stages:
 - AOF can be enabled only at startup (`--aof`), not through `CONFIG SET`.
-- Not supported on replicas. `DFLY LOAD` and `DEBUG RELOAD` are rejected.
-- Default namespace only.
+- `DFLY LOAD` and `DEBUG RELOAD` are rejected: their keys bypass the journal.
+- Default namespace only: writes in other namespaces are rejected, since journal records carry no
+  namespace.
 
 ## Later Stages
 
@@ -241,7 +242,8 @@ Details: [Replay Protocol](#replay-protocol).
 - **[Atomic groups](#atomic-groups).** Mark single-shard transaction boundaries in the log, so
   replay applies a MULTI/EXEC or script either whole or not at all.
 - **[Re-base](#re-base).** Support the paths that change data without going through the journal
-  (enabling AOF at runtime, replicas, `DFLY LOAD`) by taking a checkpoint after them.
+  (enabling AOF at runtime, `DFLY LOAD`) by taking a checkpoint after them. Replicas already
+  re-base after each full sync.
 - **[Multi-shard tail atomicity](#multi-shard-tail-atomicity).** Hold back a multi-shard
   transaction at the tail until every participating shard's part is known to be present.
 - **[Other extensions](#other-extensions).** Direct I/O, partial replica sync from AOF segments,
@@ -253,7 +255,7 @@ Details: [Replay Protocol](#replay-protocol).
    together.
 2. **Fsync policy:** `always` with group commit, and `no`.
 3. **Atomic groups.**
-4. **Re-base:** `CONFIG SET appendonly`, AOF on replicas, `DFLY LOAD` and `DEBUG RELOAD`.
+4. **Re-base:** `CONFIG SET appendonly`, `DFLY LOAD` and `DEBUG RELOAD`.
 5. **Optional:** multi-shard tail atomicity, size-based rotation, direct I/O, partial sync from
    AOF, repair tool.
 
@@ -664,19 +666,30 @@ before `T`:
 
 ```
 SET k 10 EXAT T
-INCRBY k 5
+APPEND k 0
 ```
 
-Originally, `k = 15` with deadline `T`. Replayed after `T`, `SET ... EXAT T` would see an elapsed
-deadline and delete the key, and so would `PEXPIREAT`. `INCRBY` would then recreate `k` as `5`,
-with no TTL. Turning off lazy and active expiry is not enough, because the command itself makes
-the check.
+Originally, `k = "100"` with deadline `T`. Replayed after `T`, `SET ... EXAT T` would see an
+elapsed deadline and delete the key, and so would `PEXPIREAT`. `APPEND` would then recreate `k`
+as `"0"`, with no TTL. Turning off lazy and active expiry is not enough, because the command
+itself makes the check.
+
+Two kinds of later records go wrong this way, whenever the log holds no `DEL` for the deadline
+(the master stopped before it expired the key, or the `DEL` was in the lost tail):
+- Records that create a missing key, journaled as the command (`APPEND`, `LPUSH`, `HSET`, `SADD`,
+  `SETNX`, ...): the key comes back with a wrong value and no TTL.
+- Records that extend or remove the TTL (`PERSIST`, `PEXPIREAT` with a later deadline): they find
+  nothing, and a key that outlived `T` is lost.
+
+Records journaled as their outcome with the deadline (`INCRBY` as `SET ... PXAT`, `SUNIONSTORE` as
+`DEL` and `SADD`, `COPY` as `RESTORE ... ABSTTL`) are not affected.
 
 **No expiry during replay**, as Valkey does while loading its AOF:
-- Commands that delete a key whose deadline has passed store the deadline instead: `SET` with
-  `PXAT`/`EXAT`, the expire family, `GETEX`, `RESTORE ... ABSTTL` and a cross-shard `RENAME`.
-- Replayed commands see expired keys, including keys they only read (the sources of
-  `SUNIONSTORE`, `COPY`, `SORT ... STORE`, ...).
+- Records whose deadline has passed store it instead of deleting the key: `SET ... PXAT`,
+  `PEXPIREAT` (which the expire family and `GETEX` are journaled as) and `RESTORE ... ABSTTL`
+  (which a cross-shard `RENAME` and `COPY` are journaled as).
+- Replayed commands see expired keys, including the source keys of the multi-key commands that are
+  journaled as themselves: a same-shard `RENAME`/`RENAMENX` and `MOVE`.
 - Lazy and active expiry are off, and the base load keeps expired keys, including the dump adopted
   at bootstrap. Normal expiry resumes after replay and removes whatever is past due, journaling it
   as `DEL`.
@@ -731,8 +744,6 @@ work. Either fix would also remove the same divergence on replicas today.
 - Audit that every time-based decision is journaled as its outcome, and that every journaled
   deadline is absolute (starting with `SADDEX`, `FIELDEXPIRE` and `RESTORE`, which can carry a
   relative TTL).
-- Whether a snapshot serializes a key whose deadline passes between the cut and its
-  serialization.
 
 ### Global-command barrier
 
@@ -1115,8 +1126,6 @@ with pipelining.
 
 ## Open Questions
 
-- Time-based commands in replay: no expiry during replay, or logical time (see
-  [Time-based commands](#time-based-commands))?
 - Defaults for `--aof_max_buffered_bytes` and `kAofBlockBytes`.
 - Should `ThrottleIfNeeded` ever drop AOF instead of stalling the shard?
 - Group latency coupling under `always` (see [Atomic groups](#atomic-groups)).
