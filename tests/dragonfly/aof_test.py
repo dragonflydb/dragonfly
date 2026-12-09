@@ -49,6 +49,37 @@ async def test_replay_restores_data(df_factory: DflyInstanceFactory, tmp_path):
 # time-based commands fix first, see docs/aof.md.
 
 
+# Set member deadlines that pass while the server is down must not bring members or keys back.
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2})
+async def test_replay_past_member_deadlines(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+    for cmd in [
+        # SADD of a member with a TTL must not re-create it without one.
+        "SADDEX s 2 a",
+        "SADD s a",
+        # KEEPTTL gives the deadline only to the new member.
+        "SADDEX k 100 x",
+        "SADDEX k KEEPTTL 2 x y",
+        # FIELDEXPIRE, logged as SADDEX, must not re-create the expired key.
+        "SADD e m",
+        "EXPIRE e 2",
+        "FIELDEXPIRE e 100 m",
+    ]:
+        await client.execute_command(cmd)
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    await asyncio.sleep(3)
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.exists("s", "e") == 0
+    assert await client.smembers("k") == {"x"}
+    assert 90 < await client.execute_command("FIELDTTL k x") <= 100
+
+
 @pytest.mark.exclude_epoll
 @dfly_args({"proactor_threads": 4})
 async def test_replay_across_restarts(df_factory: DflyInstanceFactory, tmp_path):
