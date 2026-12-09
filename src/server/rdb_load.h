@@ -550,6 +550,9 @@ class RdbLoader : protected RdbLoaderBase {
   ScriptMgr* script_mgr_;
   std::vector<ItemsBuf> shard_buf_;
 
+  // Per shard: sets/hashes skipped because all their members expired.
+  std::vector<size_t> expired_skipped_;
+
   size_t keys_loaded_ = 0;
   double load_time_ = 0;
 

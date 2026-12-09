@@ -2637,7 +2637,8 @@ RdbLoader::RdbLoader(Service* service, RdbLoadContext* load_context, std::string
       rdb_ignore_expiry_{GetFlag(FLAGS_rdb_ignore_expiry)},
       deserialize_hnsw_index_{GetFlag(FLAGS_deserialize_hnsw_index)},
       script_mgr_{service == nullptr ? nullptr : service->script_mgr()},
-      shard_buf_{shard_set->size()} {
+      shard_buf_{shard_set->size()},
+      expired_skipped_(shard_set->size(), 0) {
 }
 
 RdbLoader::~RdbLoader() {
@@ -3070,6 +3071,12 @@ void RdbLoader::FinishLoad(absl::Time start_time, size_t* keys_loaded) {
   absl::Duration dur = absl::Now() - start_time;
   load_time_ = double(absl::ToInt64Milliseconds(dur)) / 1000;
   keys_loaded_ = *keys_loaded;
+
+  for (unsigned i = 0; i < expired_skipped_.size(); ++i) {
+    if (expired_skipped_[i] > 0)
+      LOG(INFO) << "Shard " << i << " skipped " << expired_skipped_[i]
+                << " sets/hashes whose members all expired";
+  }
 }
 
 auto RdbLoaderBase::EnsureRead(size_t min_sz) -> Error {
@@ -3530,6 +3537,8 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
     if (ec.value() == errc::value_expired) {
       // hmap and sset values can expire and we ok with it,
       // so we don't set ec_ in this case
+      if (!item->load_config.chunked || item->load_config.finalize)
+        ++expired_skipped_[db_slice->shard_id()];
       return;
     }
     if (ec.value() == errc::empty_key) {
