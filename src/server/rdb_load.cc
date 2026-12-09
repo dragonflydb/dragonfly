@@ -86,6 +86,11 @@ using namespace tiering::literals;
 
 namespace {
 
+// The AOF base keeps keys past their deadline: the log deletes them where they expired.
+bool KeepExpired() {
+  return GetFlag(FLAGS_aof) && ServerState::tlocal()->gstate() == GlobalState::LOADING;
+}
+
 int64_t LpGetIntegerIfValid(unsigned char* ele, int* valid) {
   int64_t v = 0;
   *valid = lpGetInteger(ele, &v);
@@ -3566,7 +3571,7 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
     return;
   }
 
-  if (item->expire_ms > 0 && db_cntx.time_now_ms >= item->expire_ms) {
+  if (item->expire_ms > 0 && db_cntx.time_now_ms >= item->expire_ms && !KeepExpired()) {
     VLOG(2) << "Expire key on load: " << item->key;
     return;
   }
@@ -3810,7 +3815,7 @@ bool RdbLoader::ShouldDiscardKey(std::string_view key, const ObjSettings& settin
    * Similarly if the RDB is the preamble of an AOF file, we want to
    * load all the keys as they are, since the log of operations later
    * assume to work in an exact keyspace state. */
-  if (ServerState::tlocal()->is_master && (settings.has_expired)) {
+  if (ServerState::tlocal()->is_master && settings.has_expired && !KeepExpired()) {
     VLOG(3) << "Expire key on read: " << key;
     return true;
   }

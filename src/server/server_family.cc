@@ -1166,7 +1166,8 @@ bool StartStreamers(string_view dir, const vector<AofResume>& resume) {
   return !failed;
 }
 
-// Turns expiry and eviction on or off on every shard.
+// Turns expiry and eviction on or off on every shard. While off, replayed commands see expired
+// keys, which stay until the log deletes them.
 void AllowExpiryOnAllShards(bool allowed) {
   shard_set->RunBriefInParallel([allowed](EngineShard* shard) {
     namespaces->GetDefaultNamespace().GetDbSlice(shard->shard_id()).SetExpireAllowed(allowed);
@@ -1215,6 +1216,9 @@ optional<string> BootstrapAof(string_view dir, const string& adopt_path, const A
   if (error_code ec = WriteAofManifest(dir, manifest); ec)
     ErrorAndExit(absl::StrCat("failed to write the AOF manifest: ", ec.message()));
 
+  // No expiry or eviction until the streamers run, so the dump's expired keys go with a logged DEL.
+  AllowExpiryOnAllShards(false);
+
   if (!adopt_path.empty()) {
     // TODO: record the dump's identity, in case it is replaced before the next start.
     manifest.base_path = filesystem::path(adopt_path).filename().string();
@@ -1227,6 +1231,7 @@ optional<string> BootstrapAof(string_view dir, const string& adopt_path, const A
     return nullopt;
   if (!StartStreamers(dir, vector<AofResume>(shard_set->size())))
     ErrorAndExit("failed to open AOF segments");
+  AllowExpiryOnAllShards(true);
 
   // Committed once the cut segments exist, so an active manifest always has them.
   manifest.state = AofManifest::State::kActive;
@@ -1304,12 +1309,10 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
     ErrorAndExit(absl::StrCat("failed to remove stale AOF files: ", ec.message()));
 
   // No expiry or eviction from the base load until the streamers run: a key may pass its deadline
-  // before a later record, such as PERSIST, changes it, and commands allowed while LOADING (SCAN)
-  // would expire it. Resumed once the streamers run, so every expiry is logged.
+  // before a later record, such as PERSIST, changes it. Resumed once the streamers run, so every
+  // expiry is logged.
   AllowExpiryOnAllShards(false);
 
-  // TODO(#8410): RdbLoader still drops keys whose TTL passed (ShouldDiscardKey), so a key the log
-  // later PERSISTs is lost. The base must load as it was, as Valkey does for AOF preambles.
   if (!manifest.base_path.empty() && !LoadAofBase(dir, manifest.base_path, load))
     return AofResumeResult::kStopped;
 

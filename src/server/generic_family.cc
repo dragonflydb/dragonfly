@@ -166,7 +166,8 @@ struct RestoreArgs {
     return expiration.value != NO_EXPIRATION;
   }
 
-  [[nodiscard]] bool UpdateExpiration(int64_t now_msec);
+  // Makes the expiration absolute. A passed one becomes -1 (Expired) unless keep_passed is set.
+  [[nodiscard]] bool UpdateExpiration(int64_t now_msec, bool keep_passed);
 };
 
 int RestoredObjectType(int rdb_type) {
@@ -319,13 +320,13 @@ OpResult<DbSlice::ItAndUpdater> RdbRestoreValue::Add(string_view key, string_vie
   return res;
 }
 
-[[nodiscard]] bool RestoreArgs::UpdateExpiration(int64_t now_msec) {
+[[nodiscard]] bool RestoreArgs::UpdateExpiration(int64_t now_msec, bool keep_passed) {
   if (HasExpiration()) {
     int64_t ttl = abs_time ? expiration.value - now_msec : expiration.value;
     if (ttl > kMaxExpireDeadlineMs)
       ttl = kMaxExpireDeadlineMs;
 
-    expiration.value = ttl < 0 ? -1 : ttl + now_msec;
+    expiration.value = ttl < 0 && !keep_passed ? -1 : ttl + now_msec;
   }
   return true;
 }
@@ -608,12 +609,14 @@ OpStatus Renamer::DeserializeDest(Transaction* t, EngineShard* shard) {
 
   OpArgs op_args = t->GetOpArgs(shard);
   RestoreArgs restore_args{serialized_value_->expire_ts, true, true};
+  auto& db_slice = t->GetDbSlice(shard->shard_id());
 
-  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms)) {
+  // Replicas and replay keep a passed deadline until the logged DEL.
+  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms,
+                                     !db_slice.AllowExpiredDeletions())) {
     return OpStatus::OUT_OF_RANGE;
   }
 
-  auto& db_slice = t->GetDbSlice(shard->shard_id());
   auto dest_res = db_slice.FindMutable(op_args.db_cntx, dest_key_);
 
   if (dest_found_) {
@@ -684,11 +687,14 @@ OpResult<std::string> OpDump(const OpArgs& op_args, string_view key) {
 
 OpStatus OpRestore(const OpArgs& op_args, std::string_view key, std::string_view payload,
                    RestoreArgs restore_args, RdbVersion rdb_version) {
-  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms)) {
+  auto& db_slice = op_args.GetDbSlice();
+
+  // Replicas and replay keep a passed deadline until the logged DEL.
+  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms,
+                                     !db_slice.AllowExpiredDeletions())) {
     return OpStatus::OUT_OF_RANGE;
   }
 
-  auto& db_slice = op_args.GetDbSlice();
   bool found_prev = false;
 
   // The redis impl (see cluster.c function restoreCommand), remove the old key if
@@ -3063,7 +3069,7 @@ void GenericFamily::Register(CommandRegistry* registry) {
       << CI{"RENAMENX", CO::RW | CO::NO_AUTOJOURNAL | CO::FAST, 3, 1, 2, acl::kRenamNX}.HFUNC(
              RenameNx)
       << CI{"SELECT", kSelectOpts, 2, 0, 0, acl::kSelect}.HFUNC(Select)
-      << CI{"SCAN", CO::READONLY | CO::LOADING, -2, 0, 0, acl::kScan}.HFUNC(Scan)
+      << CI{"SCAN", CO::READONLY, -2, 0, 0, acl::kScan}.HFUNC(Scan)
       << CI{"RM",
             CO::NO_KEY_TRANSACTIONAL | CO::NO_KEY_TX_SPAN_ALL | CO::JOURNALED | CO::NO_AUTOJOURNAL,
             -2,
