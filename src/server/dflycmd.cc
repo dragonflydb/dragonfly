@@ -40,6 +40,7 @@ using namespace std;
 ABSL_DECLARE_FLAG(bool, info_replication_valkey_compatible);
 ABSL_DECLARE_FLAG(uint32_t, replication_timeout);
 ABSL_DECLARE_FLAG(bool, experimental_cascaded_partial_sync);
+ABSL_DECLARE_FLAG(bool, aof);
 
 namespace dfly {
 
@@ -687,6 +688,10 @@ void DflyCmd::Load(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (parser.TakeError() || parser.HasNext() || filename.empty()) {
     return cmd_cntx->SendError(kSyntaxErr);
   }
+
+  // The loaded keys bypass the journal, so the AOF would lose them.
+  if (absl::GetFlag(FLAGS_aof))
+    return cmd_cntx->SendError("DFLY LOAD is not supported with --aof");
 
   if (!ServerState::IsMaster())
     return cmd_cntx->SendError("Replica cannot load data");

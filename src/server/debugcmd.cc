@@ -784,6 +784,10 @@ void DebugCmd::Reload(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
     return cmd_cntx->SendError("DEBUG RELOAD only supports the NOSAVE options.");
   }
 
+  // The reloaded keys bypass the journal, so the AOF would lose them.
+  if (absl::GetFlag(FLAGS_aof))
+    return cmd_cntx->SendError("DEBUG RELOAD is not supported with --aof");
+
   if (!no_save) {
     string err_details;
     VLOG(1) << "Performing save";
@@ -914,6 +918,10 @@ void DebugCmd::Populate(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
   // Its writes bypass the LOADING check; before the AOF streamers run they would not be logged.
   if (absl::GetFlag(FLAGS_aof) && ServerState::tlocal()->gstate() == GlobalState::LOADING)
     return cmd_cntx->SendError(kLoadingErr);
+
+  // Its writes skip dispatch, so the namespace check there does not see them.
+  if (absl::GetFlag(FLAGS_aof) && cntx_->ns != &namespaces->GetDefaultNamespace())
+    return cmd_cntx->SendError("Writes in a non-default namespace are not supported with --aof");
 
   optional<PopulateOptions> options = ParsePopulateArgs(parser, cmd_cntx);
   if (!options.has_value()) {
