@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import struct
+import time
 
 import async_timeout
 import pytest
@@ -44,9 +45,33 @@ async def test_replay_restores_data(df_factory: DflyInstanceFactory, tmp_path):
     assert await SeederV2.capture(client) == before
 
 
-# TODO: a test with TTLs: keys whose deadline passes during replay must survive until a later
-# record (PERSIST, PEXPIRE) changes them. Deadlines that passed while the server was down need the
-# time-based commands fix first, see docs/aof.md.
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2})
+async def test_replay_keeps_expired_keys(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+
+    # Before the deadline: k becomes 15 expiring at it, p loses its TTL and dst copies src.
+    deadline_ms = int(time.time() * 1000) + 1500
+    await client.execute_command(f"SET k 10 PXAT {deadline_ms}")
+    await client.incrby("k", 5)
+    await client.execute_command(f"SET p 1 PXAT {deadline_ms}")
+    await client.persist("p")
+    await client.sadd("src", "x")
+    await client.execute_command(f"PEXPIREAT src {deadline_ms}")
+    await client.execute_command("SUNIONSTORE dst src")
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    # Replayed past the deadline, each key still sees the others as they were.
+    await asyncio.sleep(max(0.0, deadline_ms / 1000 - time.time()) + 0.5)
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.get("k") is None
+    assert await client.get("p") == "1"
+    assert await client.ttl("p") == -1
+    assert await client.smembers("dst") == {"x"}
 
 
 @pytest.mark.exclude_epoll

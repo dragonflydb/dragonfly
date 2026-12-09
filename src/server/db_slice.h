@@ -494,7 +494,7 @@ class DbSlice {
   }
 
   enum class ExpireResult : uint8_t {
-    Valid,         // Not expired, or expired on a replica and looked up by a replicated write.
+    Valid,         // Not expired, or expired and looked up by a replicated or replayed write.
     ExpiryPaused,  // Expired, but expiry is paused. The caller decides whether to hide it.
     Deleted,       // Expired, journaled and deleted. 'it' is invalidated.
     Deferred,      // Expired, but its bucket is mid-serialization. Left as is; hide it from reads.
@@ -622,6 +622,10 @@ class DbSlice {
   void SetExpireAllowed(bool is_allowed) {
     expire_allowed_ = is_allowed;
   }
+
+  // Returns true if deletion of expired entries is allowed (i.e., expiry is not paused
+  // and this is not a replica that leaves expiry to its master)
+  bool AllowExpiredDeletions() const;
 
   // Track keys for the client represented by the the weak reference to its connection.
   // If the tracking table exceeds its limit, drops other tracked keys and invalidates them.
@@ -755,10 +759,6 @@ class DbSlice {
     kReadOnly,
     kMutable,
   };
-
-  // Returns true if deletion of expired entries is allowed (i.e., expiry is not paused
-  // and this is not a replica that leaves expiry to its master)
-  bool AllowExpiredDeletions() const;
 
   OpResult<PrimeIterator> FindInternal(const Context& cntx, std::string_view key,
                                        std::optional<unsigned> req_obj_type, LookupMode mode) const;
