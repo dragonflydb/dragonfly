@@ -64,9 +64,8 @@ bool IsDenseEncoding(const CompactObj& co) {
   return co.Encoding() == kEncodingStrMap2;
 }
 
-inline void UpdateSetTime(void* robj_ptr, uint64_t now_ms) {
-  uint32_t t = MemberTimeSeconds(now_ms);
-  VisitSet(robj_ptr, [t](auto* s) { s->set_time(t); });
+inline void UpdateSetTime(void* robj_ptr, const DbContext& db_cntx) {
+  VisitSet(robj_ptr, [&](auto* s) { s->set_time(db_cntx.MemberTime(), db_cntx.HideMembers()); });
 }
 
 intset* IntsetAddSafe(string_view val, intset* is, bool* success, bool* added) {
@@ -92,12 +91,12 @@ intset* IntsetAddSafe(string_view val, intset* is, bool* success, bool* added) {
 
 struct StringSetWrapper {
   StringSetWrapper(const CompactObj& obj, const DbContext& db_cntx)
-      : StringSetWrapper(obj.RObjPtr(), db_cntx.time_now_ms) {
+      : StringSetWrapper(obj.RObjPtr(), db_cntx) {
     DCHECK(IsDenseEncoding(obj));
   }
 
   StringSetWrapper(const SetType& st, const DbContext& db_cntx)
-      : StringSetWrapper(st.first, db_cntx.time_now_ms) {
+      : StringSetWrapper(st.first, db_cntx) {
     DCHECK_EQ(st.second, kEncodingStrMap2);
   }
 
@@ -130,6 +129,17 @@ struct StringSetWrapper {
     if (len)
       res += add_many(len);
     return res;
+  }
+
+  // Deletes `member` if it expired and returns true if it did.
+  bool EraseExpired(string_view member) const {
+    return VisitSet(obj_, [member](auto* s) {
+      if (s->Contains(member))
+        return false;
+      const size_t size = s->UpperBoundSize();
+      s->Erase(member);  // the write-path probe deletes an expired match
+      return s->UpperBoundSize() < size;
+    });
   }
 
   pair<unsigned, bool> Remove(const ParsedArgs& entries) const {
@@ -187,8 +197,8 @@ struct StringSetWrapper {
   }
 
  private:
-  StringSetWrapper(void* robj_ptr, uint64_t now_ms) : obj_(robj_ptr) {
-    UpdateSetTime(obj_, now_ms);
+  StringSetWrapper(void* robj_ptr, const DbContext& db_cntx) : obj_(robj_ptr) {
+    UpdateSetTime(obj_, db_cntx);
   }
 
   void* const obj_;
@@ -327,11 +337,33 @@ void RandMemberStrSet(const DbContext& db_context, const CompactObj& co, PicksGe
   StringSetWrapper strset{co, db_context};
 
   // If the set is small, extract entries with random sampling.
+  const bool unique = dynamic_cast<UniquePicksGenerator*>(&generator) != nullptr;
   if (picks_count * 5 < strset.UpperBoundSize()) {
-    if (bool unique = (dynamic_cast<UniquePicksGenerator*>(&generator) != nullptr); unique)
+    if (unique)
       return RandMemberUnique(strset, picks_count, dest);
     else
       return RandMemberRepeat(strset, picks_count, dest);
+  }
+
+  // Hidden members count in the size the picks were drawn from; pick among the visible ones.
+  if (co.HasMemberExpiration()) {
+    StringVec members;
+    strset.ForEach([&](string_view str) { members.emplace_back(str); });
+    if (members.empty())
+      return;
+
+    const uint32_t size = members.size();
+    auto push = [&](PicksGenerator&& picks, size_t count) {
+      for (size_t i = 0; i < count; ++i)
+        dest->PushArg(members[picks.Generate()]);
+    };
+    if (unique) {
+      const uint32_t count = std::min<size_t>(picks_count, size);
+      push(UniquePicksGenerator{count, size}, count);
+    } else {
+      push(NonUniquePicksGenerator{size}, picks_count);
+    }
+    return;
   }
 
   std::unordered_map<RandomPick, std::uint32_t> times_index_is_picked;
@@ -497,6 +529,37 @@ SvArray ToSvArray(const absl::flat_hash_set<std::string_view>& set) {
   return result;
 }
 
+// A replica still has members that expired here and would not re-add them. Delete them as the
+// heartbeat would, before the command journals its own effect.
+void DeleteExpiredTargets(const OpArgs& op_args, string_view key, const NewEntries& vals) {
+  auto& db_slice = op_args.GetDbSlice();
+  auto res = db_slice.FindMutable(op_args.db_cntx, key, OBJ_SET);
+  if (!res || !res->it->second.HasMemberExpiration())
+    return;
+
+  StringSetWrapper ss{res->it->second, op_args.db_cntx};
+  vector<string_view> deleted{key};
+  for (string_view member : EntriesRange(vals)) {
+    if (ss.EraseExpired(member))
+      deleted.push_back(member);
+  }
+  if (deleted.size() == 1)
+    return;
+
+  // Mutate fully before journaling, which may yield.
+  const bool empty = ss.Empty();
+  if (empty)
+    db_slice.DelMutable(op_args.db_cntx, std::move(*res));
+  else
+    res->post_updater.Run();
+  if (!op_args.shard->journal())
+    return;
+  if (empty)
+    RecordJournal(op_args, "DEL"sv, ArgSlice{key});
+  else
+    RecordJournal(op_args, "SREM"sv, deleted);
+}
+
 // if overwrite is true then OpAdd writes vals into the key and discards its previous value.
 OpResult<uint32_t> OpAdd(const OpArgs& op_args, std::string_view key, const NewEntries& vals,
                          bool overwrite, bool journal_update) {
@@ -519,6 +582,9 @@ OpResult<uint32_t> OpAdd(const OpArgs& op_args, std::string_view key, const NewE
     }
     return OpStatus::OK;
   }
+
+  if (!overwrite)
+    DeleteExpiredTargets(op_args, key, vals);
 
   // We can use std::nullopt here because we check the type later.
   // If the overwrite is true, we will call InitSet that calles SetMeta
@@ -610,6 +676,7 @@ OpResult<uint32_t> OpAdd(const OpArgs& op_args, std::string_view key, const NewE
 
 OpResult<uint32_t> OpAddEx(const OpArgs& op_args, string_view key, uint32_t ttl_sec,
                            const NewEntries& vals, bool keepttl) {
+  DeleteExpiredTargets(op_args, key, vals);
   auto& db_slice = op_args.GetDbSlice();
 
   auto op_res = db_slice.AddOrFind(op_args.db_cntx, key, OBJ_SET);
@@ -772,7 +839,7 @@ OpResult<StringVec> OpUnion(const OpArgs& op_args, ShardArgs::Iterator start,
     auto find_res = db_slice.FindReadOnly(op_args.db_cntx, *start, OBJ_SET);
     if (find_res) {
       const PrimeValue& pv = find_res.value()->second;
-      pv.SetMemberTime(MemberTimeSeconds(op_args.db_cntx.time_now_ms));
+      op_args.db_cntx.SetMemberClock(pv);
       container_utils::IterateSet(pv, [&uniques](container_utils::ContainerEntry ce) {
         uniques.emplace(ce.ToString());
         return true;
@@ -804,7 +871,7 @@ OpResult<StringVec> OpDiff(const OpArgs& op_args, ShardArgs::Iterator start,
 
   absl::flat_hash_set<string> uniques;
   const PrimeValue& pv = find_res.value()->second;
-  pv.SetMemberTime(MemberTimeSeconds(op_args.db_cntx.time_now_ms));
+  op_args.db_cntx.SetMemberClock(pv);
 
   container_utils::IterateSet(pv, [&uniques](container_utils::ContainerEntry ce) {
     uniques.emplace(ce.ToString());
@@ -865,7 +932,7 @@ OpResult<StringVec> OpInter(const Transaction* t, EngineShard* es, bool remove_f
       return find_res.status();
 
     const PrimeValue& pv = find_res.value()->second;
-    pv.SetMemberTime(MemberTimeSeconds(t->GetDbContext().time_now_ms));
+    t->GetDbContext().SetMemberClock(pv);
 
     result.reserve(pv.Size());
     container_utils::IterateSet(find_res.value()->second,
@@ -993,26 +1060,20 @@ OpStatus OpPop(const OpArgs& op_args, string_view key, unsigned count, cmn::Back
    * The number of requested elements is greater than or equal to
    * the number of elements inside the set: simply return the whole set. */
   if (count >= size) {
-    co.SetMemberTime(MemberTimeSeconds(op_args.db_cntx.time_now_ms));
+    op_args.db_cntx.SetMemberClock(co);
 
     container_utils::IterateSet(co, [dest](container_utils::ContainerEntry ce) {
       dest->PushArg(ce.ToString());
       return true;
     });
 
-    // Delete the set as it is now empty
+    // Delete the set as it is now empty, and replicate as DEL.
     db_slice.DelMutable(op_args.db_cntx, std::move(*find_res));
-
-    // All members may have expired during iteration (lazy expiry), leaving the result empty.
-    if (dest->empty()) {
-      return OpStatus::KEY_NOTFOUND;
-    }
-
-    // Replicate as DEL.
-    if (op_args.shard->journal()) {
+    if (op_args.shard->journal())
       RecordJournal(op_args, "DEL"sv, ArgSlice{key});
-    }
-    return OpStatus::OK;
+
+    // All members may have expired, leaving the result empty.
+    return dest->empty() ? OpStatus::KEY_NOTFOUND : OpStatus::OK;
   }
 
   /* CASE 2:
@@ -1773,8 +1834,12 @@ vector<long> SetFamily::SetFieldsExpireTime(const OpArgs& op_args, uint32_t ttl_
     pv->InitRobj(OBJ_SET, kEncodingStrMap2, ss);
   }
 
-  pv->SetMemberTime(MemberTimeSeconds(op_args.db_cntx.time_now_ms));
+  op_args.db_cntx.SetMemberClock(*pv);
   return VisitSet(pv->RObjPtr(), [&](auto* ss) { return ExpireElements(ss, values, ttl_sec); });
+}
+
+void SetFamily::DeleteExpiredMembers(const OpArgs& op_args, string_view key, CmdArgList members) {
+  DeleteExpiredTargets(op_args, key, members);
 }
 
 }  // namespace dfly

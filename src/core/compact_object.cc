@@ -883,8 +883,8 @@ template <typename Fn> auto DispatchSetOrMap(const CompactObj& obj, Fn&& fn) {
 }
 }  // namespace
 
-void CompactObj::SetMemberTime(uint32_t seconds) const {
-  DispatchSetOrMap(*this, [seconds](auto* s) { s->set_time(seconds); });
+void CompactObj::SetMemberTime(uint32_t seconds, bool hide_expired) const {
+  DispatchSetOrMap(*this, [=](auto* s) { s->set_time(seconds, hide_expired); });
 }
 
 uint32_t CompactObj::MemberTime() const {

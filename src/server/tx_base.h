@@ -15,6 +15,8 @@
 
 namespace dfly {
 
+class CompactObj;
+
 using cmn::ArgSlice;
 
 struct KeyLockArgs {
@@ -73,6 +75,15 @@ struct DbContext {
 
   // Convenience method.
   DbSlice& GetDbSlice(ShardId shard_id) const;
+
+  // Clock for hash fields and set members.
+  uint32_t MemberTime() const;
+
+  // False for replicated writes on a replica: they must see members the master has not deleted.
+  bool HideMembers() const;
+
+  // Applies the above to a hash or set.
+  void SetMemberClock(const CompactObj& obj) const;
 };
 
 struct OpArgs {

@@ -988,6 +988,9 @@ OpStatus OpExpire(OpArgs op_args, string_view key, const DbSlice::ExpireParams& 
 #ifdef WITH_COLLECTION_CMDS
 OpResult<vector<long>> OpFieldExpire(const OpArgs& op_args, string_view key, uint32_t ttl_sec,
                                      CmdArgList values) {
+  // Otherwise a replica would give them a fresh deadline.
+  SetFamily::DeleteExpiredMembers(op_args, key, values);
+
   auto& db_slice = op_args.GetDbSlice();
   auto [it, auto_updater, is_new, _] = db_slice.FindMutable(op_args.db_cntx, key);
 
@@ -1006,25 +1009,13 @@ OpResult<vector<long>> OpFieldExpire(const OpArgs& op_args, string_view key, uin
   if (pv->IsExternal() && !pv->IsCool())
     return OpStatus::CANCELLED;  // can't mutate offloaded values synchronously
 
-  // Only a TTL-carrying StringSet can hold lazily expired members needing compensation.
-  const bool had_member_expiry = pv->Encoding() == kEncodingStrMap2 && pv->HasMemberExpiration();
   auto result = SetFamily::SetFieldsExpireTime(op_args, ttl_sec, values, pv);
   // Finalize memory accounting before potential deletion.
   auto_updater.Run();
   bool key_deleted = DeleteCollectionIfEmpty(db_slice, op_args.db_cntx, key, *pv);
 
-  // Delete lazily expired members on lagging replicas so replay cannot revive them.
   // The cleanup above may journal DEL and yield; use only locals from here on.
   if (!key_deleted && op_args.shard->journal()) {
-    if (had_member_expiry) {
-      absl::InlinedVector<std::string_view, 4> missing{key};
-      for (size_t i = 0; i < values.size(); ++i) {
-        if (result[i] == -2)
-          missing.push_back(values[i]);
-      }
-      if (missing.size() > 1)
-        RecordJournal(op_args, "SREM"sv, missing);
-    }
     // FIELDEXPIRE is NO_AUTOJOURNAL because the hash branch above journals its own effect.
     string ttl = absl::StrCat(ttl_sec);
     absl::InlinedVector<std::string_view, 6> args{key, ttl};
@@ -1876,7 +1867,7 @@ OpResult<pair<vector<string>, CompactObjType>> OpFetchContainerElements(const Op
   // Enable lazy per-member expiry before iterating dense sets.  Without this,
   // IterateSet would skip expiry entirely and empty-set cleanup below would
   // depend on a prior command having set time_now_.
-  it->second.SetMemberTime(MemberTimeSeconds(op_args.db_cntx.time_now_ms));
+  op_args.db_cntx.SetMemberClock(it->second);
 
   Iterate(it->second, [&elements](const ContainerEntry& entry) {
     elements.emplace_back(entry.ToString());

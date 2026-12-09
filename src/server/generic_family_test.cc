@@ -2012,6 +2012,7 @@ TEST_F(GenericFamilyTest, IterateMapSetStaleTimeZombie) {
 
   Run({"DEBUG", "OBJHIST"});
 
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "hkey"}));
   EXPECT_EQ(0, CheckedInt({"EXISTS", "skey"}));
 }
@@ -2028,13 +2029,12 @@ TEST_F(GenericFamilyTest, DebugUniqStrsDeletesEmptyContainers) {
   Run({"SISMEMBER", "skey", "m0"});
   Run({"DEBUG", "UNIQ-STRS"});
 
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "hkey"}));
   EXPECT_EQ(0, CheckedInt({"EXISTS", "skey"}));
 }
 
-// Regression: TraverseAllEntries walks every DB but the callback used the
-// connection-selected DB for deletion.  A zombie in DB 1 could cause a
-// same-named non-empty key in DB 0 to be deleted incorrectly.
+// The sweep must delete the emptied hash in DB 1 and keep the same-named live hash in DB 0.
 TEST_F(GenericFamilyTest, DebugObjHistMultiDbCorrectDb) {
   // Live hash in DB 0 under the same key name as the zombie in DB 1.
   Run({"SELECT", "0"});
@@ -2047,8 +2047,9 @@ TEST_F(GenericFamilyTest, DebugObjHistMultiDbCorrectDb) {
 
   AdvanceTime(2000);
 
-  Run({"HGET", "shared", "f0"});  // enable lazy expiry on DB 1's hash
+  Run({"HGET", "shared", "f0"});
   Run({"DEBUG", "OBJHIST"});
+  RunExpirySweep();
 
   // Zombie in DB 1 must be deleted.
   EXPECT_EQ(0, CheckedInt({"EXISTS", "shared"}));
@@ -2121,10 +2122,10 @@ TEST_F(GenericFamilyTest, ZInterStoreDeletesEmptySet) {
 
   AdvanceTime(2000);
 
-  // ZINTERSTORE iterates skey via IterateSet (inside ScoreMapFromSet),
-  // triggering lazy expiry.  The empty set must be cleaned up.
+  // ZINTERSTORE only skips the expired members; the heartbeat deletes the set.
   Run({"ZINTERSTORE", "zdest", "2", "skey", "zkey"});
 
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "skey"}));
 }
 
@@ -2136,15 +2137,14 @@ TEST_F(GenericFamilyTest, ZUnionStoreDeletesEmptySet) {
 
   AdvanceTime(2000);
 
-  // ZUNIONSTORE iterates skey via IterateSet (inside ScoreMapFromSet),
-  // triggering lazy expiry.  The empty set must be cleaned up.
+  // ZUNIONSTORE only skips the expired members; the heartbeat deletes the set.
   Run({"ZUNIONSTORE", "zdest", "1", "skey"});
 
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "skey"}));
 }
 
-// Iterator invalidation: deleting one input set must not break iteration over
-// the remaining ones in UnionShardKeysWithScore.
+// Several inputs whose members all expired.
 TEST_F(GenericFamilyTest, ZUnionStoreMultipleEmptySets) {
   for (int i = 0; i < 20; ++i) {
     Run({"SADDEX", "s1", "1", absl::StrCat("a", i)});
@@ -2155,7 +2155,9 @@ TEST_F(GenericFamilyTest, ZUnionStoreMultipleEmptySets) {
   AdvanceTime(2000);
 
   Run({"ZUNIONSTORE", "zdest", "3", "s1", "s2", "s3"});
+  EXPECT_EQ(0, CheckedInt({"EXISTS", "zdest"}));
 
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "s1"}));
   EXPECT_EQ(0, CheckedInt({"EXISTS", "s2"}));
   EXPECT_EQ(0, CheckedInt({"EXISTS", "s3"}));
@@ -2169,18 +2171,14 @@ TEST_F(GenericFamilyTest, SortByPatternDeletesEmptySet) {
 
   AdvanceTime(2000);
 
-  // SORT BY nosort iterates the set, triggering lazy member expiry.
-  // The empty set must be cleaned up on its own — no prior command touching
-  // the set is needed.
-  Run({"SORT", "skey", "BY", "nosort"});
+  // SORT BY nosort only skips the expired members; the heartbeat deletes the set.
+  EXPECT_THAT(Run({"SORT", "skey", "BY", "nosort"}), ArrLen(0));
 
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "skey"}));
 }
 
-// Regression: OpFieldExpire for hashes calls SetFieldsExpireTime which triggers
-// lazy field expiry via StringMap::Find(), but does not call DeleteIfEmpty
-// afterward.  When all fields have expired, the hash remains in the DB with
-// Size()==0.  A subsequent SAVE hits the DFATAL in SaveEntry.
+// FIELDEXPIRE on an expired field must not revive it, and the sweep must delete the hash.
 TEST_F(GenericFamilyTest, FieldExpireHashDeletesEmptyHash) {
   // Create a hash with a short field-level TTL.
   Run({"HSETEX", "key", "1", "f1", "v1"});
@@ -2188,11 +2186,10 @@ TEST_F(GenericFamilyTest, FieldExpireHashDeletesEmptyHash) {
 
   AdvanceTime(2000);
 
-  // FIELDEXPIRE on the already-expired field triggers lazy expiry via Find()
-  // inside UpdateTTL.  Without the fix the hash remains as a zombie key.
-  Run({"FIELDEXPIRE", "key", "5", "f1"});
+  EXPECT_THAT(Run({"FIELDEXPIRE", "key", "5", "f1"}), RespElementsAre(IntArg(-2)));
+  EXPECT_THAT(Run({"HGET", "key", "f1"}), ArgType(RespExpr::NIL));
 
-  // The key must have been removed.
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "key"}));
 }
 
@@ -2206,8 +2203,7 @@ TEST_F(GenericFamilyTest, HeartbeatSweepsExpiredMembers) {
   EXPECT_EQ(0, CheckedInt({"EXISTS", "s", "h"}));
 }
 
-// SHRINK calls set_time() then DenseSet::Shrink() which expires entries during
-// bucket compaction.  If all entries expire, the key must be deleted.
+// SHRINK keeps expired entries; the sweep deletes them and the emptied keys.
 TEST_F(GenericFamilyTest, ShrinkDeletesEmptyContainer) {
   for (int i = 0; i < 128; ++i) {
     Run({"HSETEX", "hkey", "1", absl::StrCat("f", i), "v"});
@@ -2228,10 +2224,9 @@ TEST_F(GenericFamilyTest, ShrinkDeletesEmptyContainer) {
   Run({"SHRINK", "hkey"});
   Run({"SHRINK", "skey"});
 
-  // OAH containers already auto-shrank on HDEL/SREM, so SHRINK is a no-op; OAH's Shrink() also
-  // never expires members, so the key survives either way.
-  EXPECT_EQ(g_use_oah_map ? 1 : 0, CheckedInt({"EXISTS", "hkey"}));
-  EXPECT_EQ(g_use_oah_set ? 1 : 0, CheckedInt({"EXISTS", "skey"}));
+  RunExpirySweep();
+  EXPECT_EQ(0, CheckedInt({"EXISTS", "hkey"}));
+  EXPECT_EQ(0, CheckedInt({"EXISTS", "skey"}));
 }
 
 TEST_F(GenericFamilyTest, ExpireTime) {
@@ -2257,11 +2252,9 @@ TEST_F(GenericFamilyTest, SortDeletesEmptySet) {
   AdvanceTime(2000);
 
   Run({"SISMEMBER", "skey", "m0"});
-  // SISMEMBER must not delete the key by itself — SORT is the one that should clean up.
-  EXPECT_EQ(1, CheckedInt({"EXISTS", "skey"}));
+  EXPECT_THAT(Run({"SORT", "skey"}), ArrLen(0));
 
-  Run({"SORT", "skey"});
-
+  RunExpirySweep();
   EXPECT_EQ(0, CheckedInt({"EXISTS", "skey"}));
 }
 

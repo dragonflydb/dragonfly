@@ -1635,8 +1635,6 @@ auto DbSlice::TryExpire(const Context& cntx, PrimeIterator it) const -> ExpireRe
 
   // A replica keeps expired keys until the master's DEL arrives. Client reads must not see them,
   // and a replica only runs writes that the master replicated.
-  // TODO: replicas still expire hash fields and set members by their own clock; see
-  // test_replica_expires_hash_field_on_own_clock.
   if (!AllowExpiredDeletions())
     return expire_allowed_ && !cntx.hide_expired ? ExpireResult::Valid : ExpireResult::ExpiryPaused;
 

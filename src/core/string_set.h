@@ -36,7 +36,8 @@ class StringSet : public DenseSet {
   }
 
   bool Contains(std::string_view s1) const {
-    return FindInternal(&s1, Hash(&s1, 1), 1) != nullptr;
+    auto* self = const_cast<StringSet*>(this);
+    return self->Find(s1) != self->end();
   }
 
   class iterator : private IteratorBase {
@@ -99,8 +100,6 @@ class StringSet : public DenseSet {
 
   // See DenseSet::GetRandomIterator
   iterator GetRandomMember();
-
-  std::optional<std::string> Pop();
 
   uint32_t Scan(uint32_t, const std::function<void(sds)>&) const;
 

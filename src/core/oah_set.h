@@ -90,7 +90,7 @@ class OAHSet : public OAHTable<OAHEntry> {
 
     if (matched) {
       OAHEntry dup(*matched);
-      ExpireIfNeeded(dup);  // reap an already-expired duplicate so its cell can be reused
+      ReapIfHidden(dup);  // so its cell can be reused
       if (!dup.Empty()) {
         OAHEntry::Destroy(entry_tagged_ptr);  // live duplicate
         return false;

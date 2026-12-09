@@ -692,7 +692,8 @@ class DbSlice {
   void DefragTableSegments(DbIndex db_ind, PageUsage* page_usage);
 
  private:
-  // Deletes expired members of the hash or set at `it` and journals them, until the step deleted
+  // Deletes expired members of the hash or set at `it`, which reads only hide, and journals them,
+  // until the step deleted
   // `count` members. Deletes the key if it empties. Returns the cursor to resume at, 0 when done or
   // skipped.
   uint32_t SweepMembers(const Context& cntx, PrimeIterator it, uint32_t cursor, unsigned count,

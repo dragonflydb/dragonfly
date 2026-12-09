@@ -136,7 +136,8 @@ bool IsIndexedKeyType(const PrimeValue& pv);
 template <typename Container, typename Fields, typename BeforeUpdate = std::nullptr_t>
 inline std::vector<long> ExpireElements(Container* owner, const Fields& fields, uint32_t ttl_sec,
                                         ExpireFlags flags = ExpireFlags::EXPIRE_ALWAYS,
-                                        BeforeUpdate before_update = nullptr) {
+                                        BeforeUpdate before_update = nullptr,
+                                        bool erase_expired = true) {
   std::vector<long> res;
   res.reserve(fields.size());
 
@@ -162,7 +163,7 @@ inline std::vector<long> ExpireElements(Container* owner, const Fields& fields, 
       res.emplace_back(-2);
     } else if (!can_update(it)) {
       res.emplace_back(0);
-    } else if (ttl_sec == 0) {
+    } else if (ttl_sec == 0 && erase_expired) {
       owner->Erase(field);
       res.emplace_back(2);
     } else {

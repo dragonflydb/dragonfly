@@ -397,6 +397,9 @@ TEST_F(OAHMapTest, ExternalValueExpiryRebuild) {
 
   m_->set_time(9);
   EXPECT_FALSE(m_->Contains(key));
+  std::vector<std::string> deleted;
+  EXPECT_EQ(m_->SweepExpired(9, 0, m_->BucketCount(), &deleted), 0u);
+  EXPECT_EQ(deleted.size(), 1u);
   EXPECT_EQ(m_->UpperBoundSize(), 0u);
   EXPECT_EQ(m_->ObjMallocUsed(), 0u);
 }

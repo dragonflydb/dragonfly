@@ -92,7 +92,9 @@ uint32_t StringMap::ComputeTtl(string_view field, uint32_t ttl_sec, bool keepttl
   if (!HasTtl(prev))
     return ttl_sec;
 
-  return ObjExpireTime(prev) - time_now();
+  // An expired field is visible when hiding is off; keep it expired instead of wrapping around.
+  const uint32_t at = ObjExpireTime(prev);
+  return at > time_now() ? at - time_now() : 0;
 }
 
 bool StringMap::AddOrSkip(std::string_view field, std::string_view value, uint32_t ttl_sec) {
@@ -123,27 +125,19 @@ void StringMap::DeleteEntry(void* entry) {
 }
 
 bool StringMap::Contains(string_view field) const {
-  // 1 - means it's string_view. See ObjEqual for details.
-  uint64_t hashcode = Hash(&field, 1);
-  return FindInternal(&field, hashcode, 1) != nullptr;
+  auto* self = const_cast<StringMap*>(this);
+  return self->Find(field) != self->end();
 }
 
 optional<pair<sds, sds>> StringMap::RandomPair() {
-  // Iteration may remove elements, and so we need to loop if we happen to reach the end
-  while (true) {
-    auto it = begin();
+  // SizeSlow counts only visible fields, so the walk below stays in range.
+  const size_t size = SizeSlow();
+  if (size == 0)
+    return nullopt;
 
-    // It may be that begin() will invalidate all elements, getting us to an Empty() state
-    if (Empty()) {
-      break;
-    }
-
-    it += rand() % UpperBoundSize();
-    if (it != end()) {
-      return std::make_pair(it->first, it->second);
-    }
-  }
-  return nullopt;
+  auto it = begin();
+  it += rand() % size;
+  return std::make_pair(it->first, it->second);
 }
 
 void StringMap::RandomPairsUnique(unsigned int count, std::vector<sds>& keys,

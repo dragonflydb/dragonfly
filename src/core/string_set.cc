@@ -116,19 +116,6 @@ StringSet::iterator StringSet::GetRandomMember() {
   return iterator{DenseSet::GetRandomIterator()};
 }
 
-std::optional<std::string> StringSet::Pop() {
-  sds str = (sds)PopInternal();
-
-  if (str == nullptr) {
-    return std::nullopt;
-  }
-
-  std::string ret{str, sdslen(str)};
-  sdsfree(str);
-
-  return ret;
-}
-
 uint32_t StringSet::Scan(uint32_t cursor, const std::function<void(const sds)>& func) const {
   return DenseSet::Scan(cursor, [func](const void* ptr) { func((sds)ptr); });
 }
