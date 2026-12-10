@@ -33,7 +33,9 @@
 #include "server/namespaces.h"
 #include "server/test_utils.h"
 #include "server/tiered_storage.h"
+#include "util/fibers/epoll_socket.h"
 #include "util/fibers/fibers.h"
+#include "util/fibers/synchronization.h"
 
 extern "C" {
 #include "redis/crc16.h"
@@ -1892,15 +1894,20 @@ TEST_F(ClusterFamilyTest, DflyMigrateRealModeWithoutConfig) {
   EXPECT_THAT(Run({"DFLYMIGRATE", "FLOW", "src", "1"}), ErrArg("syncid not found"));
 }
 
-TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
+string IncomingMigrationConfig(string_view target, bool paused) {
   constexpr string_view kConfig = R"json([
     {"slot_ranges": [{"start": 0, "end": 16383}], "replicas": [],
      "master": {"id": "src", "ip": "10.0.0.1", "port": 7000},
      "migrations": [{"slot_ranges": [{"start": 0, "end": 16383}], "node_id": "$0",
-                     "ip": "10.0.0.2", "port": 7001}]},
+                     "ip": "10.0.0.2", "port": 7001, "paused": $1}]},
     {"slot_ranges": [], "replicas": [], "master": {"id": "$0", "ip": "10.0.0.2", "port": 7001}}
   ])json";
-  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", absl::Substitute(kConfig, GetMyId())}), "OK");
+  return absl::Substitute(kConfig, target, paused);
+}
+
+TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
+  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(GetMyId(), false)}),
+            "OK");
   ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
 
   // Paused flows do not read the socket; a test connection has no fd.
@@ -1913,12 +1920,185 @@ TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
   EXPECT_TRUE(
       pp_->at(0)->Await([&] { return GetConnection("flow")->cntx()->slot_migration_conn; }));
 
-  // A new INIT stops the flow.
+  // A new INIT must wait for the sleeping reader even when the ACK timeout expires first.
+  absl::FlagSaver flag_saver;
+  SetTestFlag("migration_finalization_timeout_ms", "1");
   EXPECT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
   flow.Join();
   for (string_view type : {"normal", "pubsub", "replica"})
     EXPECT_THAT(Run("flow", {"CLIENT", "KILL", "TYPE", type, "SKIPME", "no"}), IntArg(0)) << type;
   EXPECT_THAT(Run("flow", {"CLIENT", "KILL", "SKIPME", "no"}), IntArg(1));
+}
+
+TEST_F(ClusterFamilyTest, MigrationRetryDoesNotBlockInfo) {
+  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(GetMyId(), false)}),
+            "OK");
+  ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+
+  pp_->at(0)->Await([&] {
+    // An atomic script can call INFO while the retry's slot flush waits for its transaction.
+    TransactionSuspension script;
+    script.Start();
+    Fiber retry([&] {
+      EXPECT_EQ(Run("retry", {"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+    });
+    EXPECT_TRUE(WaitUntilCondition([] { return !EngineShard::tlocal()->txq()->Empty(); }, 1s));
+
+    util::fb2::Done done;
+    Fiber info([&] {
+      EXPECT_THAT(Run("metrics", {"INFO", "CLUSTER"}).GetString(),
+                  HasSubstr("migration_errors_total:0"));
+      done.Notify();
+    });
+    EXPECT_TRUE(done.WaitFor(1s));
+    script.Terminate();
+    retry.Join();
+    info.Join();
+  });
+}
+
+TEST_F(ClusterFamilyTest, StoppingIncomingMigrationDoesNotBlockInfo) {
+  struct ReplaySocket : util::fb2::EpollSocket {
+    base::IoBuf input;
+    util::fb2::Done shutdown;
+
+    io::Result<size_t> Recv(const io::MutableBytes& dest, int) override {
+      return io::BufSource(&input).ReadAtLeast(dest, 1);
+    }
+
+    error_code Shutdown(int) override {
+      shutdown.Notify();
+      return {};
+    }
+  };
+
+  auto* proactor = pp_->at(Shard("key", shard_set->size()));
+  proactor->Await([&] {
+    const auto id = GetMyId();
+    for (bool remove : {false, true}) {
+      SCOPED_TRACE(remove);
+      ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(id, false)}), "OK");
+      ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+
+      string_view name = remove ? "remove" : "pause";
+      Run(name, {"PING"});
+      auto* socket = new ReplaySocket;
+      GetConnection(name)->SetSocket(socket);
+      socket->SetProactor(proactor);
+      ASSERT_FALSE(socket->Create());
+      GetConnection(name)->cntx()->sync_dispatch = true;
+
+      // Queue a replayed SET behind the transaction of a script that will call INFO.
+      io::BufSink sink(&socket->input);
+      const string_view args[] = {"key", "value"};
+      JournalWriter(&sink).Write({1, journal::Op::COMMAND, 0, nullopt, {"SET", ArgSlice(args)}});
+      TransactionSuspension script;
+      script.Start();
+      Fiber flow(Launch::dispatch, [&] {
+        EXPECT_EQ(Run(name, {"DFLYMIGRATE", "FLOW", "src", "0"}), "OK");
+      });
+      EXPECT_TRUE(WaitUntilCondition([] { return !EngineShard::tlocal()->txq()->Empty(); }, 1s));
+
+      Fiber config([&] {
+        if (remove)
+          ConfigSingleNodeCluster(id);
+        else
+          EXPECT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(id, true)}),
+                    "OK");
+      });
+      EXPECT_TRUE(socket->shutdown.WaitFor(1s));
+
+      util::fb2::Done done;
+      Fiber retry;
+      Fiber info([&] {
+        EXPECT_THAT(Run("metrics", {"INFO", "CLUSTER"}).GetString(),
+                    HasSubstr("migration_errors_total:0"));
+
+        auto init = Run("retry", {"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"});
+        if (remove) {
+          EXPECT_EQ(init, "UNKNOWN_MIGRATION");
+        } else {
+          EXPECT_THAT(init, ErrArg("MIGRATION_PAUSED"));
+
+          // Resuming the job must not wait for the old reader either.
+          GetConnection("metrics")->SetPrivileged(true);
+          EXPECT_EQ(Run("metrics", {"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(id, false)}),
+                    "OK");
+          retry = Fiber(Launch::dispatch, [&] {
+            EXPECT_EQ(Run("retry", {"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+          });
+        }
+        done.Notify();
+      });
+      EXPECT_TRUE(done.WaitFor(1s));
+      script.Terminate();
+      flow.Join();
+      config.Join();
+      info.Join();
+      retry.JoinIfNeeded();
+      EXPECT_FALSE(socket->Close());
+
+      // The closing config keeps the write. A retry flushes it after the reader exits.
+      if (remove)
+        EXPECT_EQ(Run({"GET", "key"}), "value");
+      else
+        ExpectConditionWithinTimeout([&] { return CheckedInt({"DBSIZE"}) == 0; });
+    }
+  });
+}
+
+TEST_F(ClusterFamilyTest, PausedIncomingMigration) {
+  constexpr string_view kClosingConfig = R"json([
+    {"slot_ranges": [{"start": 8192, "end": 16383}], "replicas": [],
+     "master": {"id": "src", "ip": "10.0.0.1", "port": 7000}},
+    {"slot_ranges": [{"start": 0, "end": 8191}], "replicas": [],
+     "master": {"id": "$0", "ip": "10.0.0.2", "port": 7001}}
+  ])json";
+  auto set_paused = [&](bool paused) {
+    return RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(GetMyId(), paused)});
+  };
+  auto expect_state = [&](string_view state) {
+    EXPECT_THAT(RunPrivileged({"DFLYCLUSTER", "SLOT-MIGRATION-STATUS"}),
+                RespElementsAre(RespElementsAre("in", "src", state, _, "0", _)));
+  };
+
+  ASSERT_EQ(set_paused(false), "OK");
+  ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "10", "partial", "4"}), "OK");
+
+  // Pause must wake an ACK already waiting for the missing FLOW.
+  auto ack = pp_->at(0)->LaunchFiber(Launch::dispatch, [&] {
+    EXPECT_THAT(Run("ack", {"DFLYMIGRATE", "ACK", "src", "1"}), ErrArg("MIGRATION_PAUSED"));
+  });
+  EXPECT_EQ(set_paused(true), "OK");
+  ack.Join();
+  expect_state("PAUSED");
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "1"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "FLOW", "src", "0"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), ErrArg("MIGRATION_PAUSED"));
+  expect_state("PAUSED");
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 10);
+
+  // Only a fresh INIT can restart the migration and flush the partial copy.
+  ASSERT_EQ(set_paused(false), "OK");
+  expect_state("SYNC");
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "-1"}), ErrArg("Join timeout happened"));
+  expect_state("SYNC");
+  EXPECT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+  ExpectConditionWithinTimeout([&] { return CheckedInt({"DBSIZE"}) == 0; });
+
+  // Removal must honor the closing config even if ACK has not yet applied the new ownership.
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "50", "kept", "4", "SLOTS", "0", "8191"}), "OK");
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "50", "flushed", "4", "SLOTS", "8192", "16383"}), "OK");
+  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", absl::Substitute(kClosingConfig, GetMyId())}),
+            "OK");
+  ExpectConditionWithinTimeout([&] { return CheckedInt({"DBSIZE"}) == 50; });
+
+  // A flush of the assigned slots would have finished by now.
+  util::ThisFiber::SleepFor(50ms);
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 50);
 }
 
 static uint16_t RedisCrc16(string_view data) {

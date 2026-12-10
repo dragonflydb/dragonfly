@@ -504,6 +504,24 @@ TEST_F(ClusterConfigTest, ConfigSetMigrations) {
   EXPECT_TRUE(config1->GetNewIncomingMigrations(nullptr).empty());
   EXPECT_TRUE(config1->GetFinishedIncomingMigrations(nullptr).empty());
 
+  auto with_pause = [&](auto value) {
+    auto json = jsoncons::json::parse(config_str);
+    json[0]["migrations"][0]["paused"] = value;
+    return ClusterConfig::CreateFromConfig("id0", json.as_string());
+  };
+  EXPECT_EQ(with_pause(false)->GetConfig(), config1->GetConfig());
+  EXPECT_EQ(with_pause(jsoncons::null_type{})->GetConfig(), config1->GetConfig());
+  EXPECT_EQ(with_pause("true"), nullptr);
+
+  // Only the pause flag changed. Apply it to the running job without removing it.
+  auto paused = with_pause(true);
+  ASSERT_TRUE(paused);
+  EXPECT_NE(paused->GetConfig(), config1->GetConfig());
+  EXPECT_TRUE(paused->GetNewOutgoingMigrations(config1).at(0).paused);
+  EXPECT_FALSE(config1->GetNewOutgoingMigrations(paused).at(0).paused);
+  EXPECT_TRUE(paused->GetFinishedOutgoingMigrations(config1).empty());
+  EXPECT_TRUE(config1->GetFinishedOutgoingMigrations(paused).empty());
+
   auto config2 = ClusterConfig::CreateFromConfig("id1", config_str);
   EXPECT_EQ(
       config2->GetNewIncomingMigrations(nullptr),

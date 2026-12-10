@@ -118,8 +118,14 @@ struct ClusterExtendedNodeInfo : ClusterNodeInfo {
 struct MigrationInfo {
   SlotRanges slot_ranges;
   ClusterNodeInfo node_info;
+  bool paused = false;
 
   bool operator==(const MigrationInfo& r) const noexcept {
+    return IsSameMigration(r) && paused == r.paused;
+  }
+
+  // A pause changes the config but preserves the migration identity.
+  bool IsSameMigration(const MigrationInfo& r) const noexcept {
     return node_info == r.node_info && slot_ranges == r.slot_ranges;
   }
 
@@ -190,12 +196,19 @@ class ClusterShardInfos {
   std::vector<ClusterShardInfo> infos_;
 };
 
-// MigrationState constants are ordered in state changing order
-enum class MigrationState : uint8_t { C_CONNECTING, C_SYNC, C_ERROR, C_FINISHED, C_FATAL };
+enum class MigrationState : uint8_t {
+  C_CONNECTING,
+  C_SYNC,
+  C_ERROR,
+  C_FINISHED,
+  C_FATAL,
+  C_PAUSED
+};
 
 // Errors during slot migration
 static constexpr std::string_view kUnknownMigration = "UNKNOWN_MIGRATION";
 static constexpr std::string_view kIncomingMigrationOOM = "INCOMING_MIGRATION_OOM";
+static constexpr std::string_view kMigrationPaused = "MIGRATION_PAUSED";
 
 // return error message if slot doesn't belong to this node
 facade::ErrorReply SlotOwnershipError(SlotId slot_id);

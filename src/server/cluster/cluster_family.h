@@ -109,8 +109,10 @@ class ClusterFamily {
   std::shared_ptr<IncomingSlotMigration> GetIncomingMigration(std::string_view source_id)
       ABSL_LOCKS_EXCLUDED(migration_mu_);
 
-  void StartNewSlotMigrations(const ClusterConfig& new_config,
-                              const std::shared_ptr<ClusterConfig>& prev_config);
+  // Return paused jobs to drain after releasing the config and migration locks.
+  [[nodiscard]] std::vector<std::shared_ptr<IncomingSlotMigration>> StartNewSlotMigrations(
+      const ClusterConfig& new_config, const std::shared_ptr<ClusterConfig>& prev_config)
+      ABSL_LOCKS_EXCLUDED(migration_mu_);
 
   // must be destroyed excluded set_config_mu and migration_mu_ locks
   struct PreparedToRemoveOutgoingMigrations {
@@ -123,7 +125,7 @@ class ClusterFamily {
       std::shared_ptr<ClusterConfig> new_config, std::shared_ptr<ClusterConfig> old_config)
       ABSL_LOCKS_EXCLUDED(migration_mu_);
   // Returns non-owned slot ranges from removed migrations for the caller to flush.
-  SlotRanges RemoveIncomingMigrations(const std::vector<MigrationInfo>& migrations)
+  SlotRanges RemoveIncomingMigrations(const ClusterConfig& new_config)
       ABSL_LOCKS_EXCLUDED(migration_mu_);
 
   mutable util::fb2::Mutex migration_mu_;  // guard migrations operations

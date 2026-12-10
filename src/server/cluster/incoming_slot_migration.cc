@@ -100,11 +100,9 @@ class ClusterShardMigration {
           return;
         }
 
-        if (in_migration_->GetState() == MigrationState::C_FATAL) {
-          VLOG(1) << "Flow finalization " << source_shard_id_
-                  << " canceled due memory limit reached";
+        if (!cntx->IsRunning())
           return;
-        }
+
         if (!tx_data.command.empty()) {
           VLOG(1) << "Flow finalization failed " << source_shard_id_ << " by "
                   << tx_data.command.Front();
@@ -129,7 +127,7 @@ class ClusterShardMigration {
       if (throttle_us > 0) {
         // every 100us we do sleep for 20us to allow other commands to be processed
         if (base::CycleClock::Now() - last_sleep > sleep_interval_cycles) {
-          ThisFiber::SleepFor(std::chrono::microseconds(throttle_us));
+          cancelled_.WaitFor(std::chrono::microseconds(throttle_us));
           last_sleep = base::CycleClock::Now();
         }
       }
@@ -139,7 +137,8 @@ class ClusterShardMigration {
     bc_->Dec();  // we should provide ability to join the flow
   }
 
-  std::error_code Cancel() {
+  std::error_code Cancel() ABSL_LOCKS_EXCLUDED(mu_) {
+    cancelled_.Notify();
     util::fb2::LockGuard lk(mu_);
     if (socket_ != nullptr) {
       return socket_->proactor()->Await([s = socket_]() {
@@ -205,23 +204,39 @@ class ClusterShardMigration {
   util::fb2::BlockingCounter bc_;
   atomic_long last_attempt_{-1};
   atomic_bool pause_ = false;
+  fb2::Done cancelled_;
 };
 
-IncomingSlotMigration::IncomingSlotMigration(string source_id, Service* se, SlotRanges slots)
+IncomingSlotMigration::IncomingSlotMigration(string source_id, Service* se, SlotRanges slots,
+                                             bool paused)
     : source_id_(std::move(source_id)), service_(*se), slots_(std::move(slots)), bc_(0) {
+  if (paused)
+    state_ = MigrationState::C_PAUSED;
 }
 
 IncomingSlotMigration::~IncomingSlotMigration() {
 }
 
 void IncomingSlotMigration::Pause(bool pause) {
-  VLOG(1) << "Pausing migration " << pause;
+  util::fb2::LockGuard lk(state_mu_);
   for (auto& flow : shard_flows_) {
     flow->Pause(pause);
   }
 }
 
+bool IncomingSlotMigration::TryAddReader() {
+  util::fb2::LockGuard lk(state_mu_);
+  if (shard_flows_.empty() || !cntx_.IsRunning())
+    return false;
+  readers_.Add();
+  return true;
+}
+
 bool IncomingSlotMigration::Join(long attempt) {
+  if (!TryAddReader())
+    return false;
+  absl::Cleanup done([this] { RemoveReader(); });
+
   const absl::Time start = absl::Now();
   const absl::Duration timeout =
       absl::Milliseconds(absl::GetFlag(FLAGS_migration_finalization_timeout_ms));
@@ -237,11 +252,6 @@ bool IncomingSlotMigration::Join(long attempt) {
       return false;
     }
 
-    // If any of migration shards reported ERROR (OOM) we can return error
-    if (GetState() == MigrationState::C_FATAL) {
-      return false;
-    }
-
     // if data was sent after LSN, WaitFor() always returns false so to reduce wait time
     // we check current state and if WaitFor false but GetLastAttempt() == attempt
     // the Join is failed and we can return false
@@ -252,59 +262,107 @@ bool IncomingSlotMigration::Join(long attempt) {
         shard_flows_, [attempt](const auto& flow) { return flow->GetLastAttempt() == attempt; });
 
     auto wait_res = bc_->WaitFor(wait_time);
+    if (!cntx_.IsRunning())
+      return false;
+
     if (is_attempt_correct) {
       if (wait_res) {
+        auto keys = cluster::GetKeyCount(slots_);
         util::fb2::LockGuard lk(state_mu_);
+        if (!cntx_.IsRunning())
+          return false;
         state_ = MigrationState::C_FINISHED;
-        keys_number_ = cluster::GetKeyCount(slots_);
+        keys_number_ = keys;
       } else {
         LOG(WARNING) << "Can't join migration because of data after LSN for " << source_id_;
         ReportError(GenericError("Can't join migration in time"));
       }
       return wait_res;
     }
+
+    // A previous LSN opened the barrier. Let the reader process this attempt's LSN.
+    if (wait_res)
+      ThisFiber::SleepFor(1ms);
   }
 }
 
-void IncomingSlotMigration::Stop() {
-  util::fb2::LockGuard lk(state_mu_);
-  string_view log_state = state_ == MigrationState::C_FINISHED ? "Finishing" : "Cancelling";
-  LOG(INFO) << log_state << " incoming migration of slots " << slots_.ToString();
-  cntx_.Cancel();
-
+void IncomingSlotMigration::CancelFlows() {
+  bc_->Cancel();
   for (auto& flow : shard_flows_) {
     if (auto err = flow->Cancel(); err) {
       VLOG(1) << "Error during flow Stop: " << err;
     }
   }
-
-  // Don't wait if we reached FATAL state
-  if (state_ == MigrationState::C_FATAL) {
-    return;
-  }
-
-  // we need to Join the migration process to prevent data corruption
-  const absl::Time start = absl::Now();
-  const absl::Duration timeout =
-      absl::Milliseconds(absl::GetFlag(FLAGS_migration_finalization_timeout_ms));
-
-  while (true) {
-    const absl::Time now = absl::Now();
-    const absl::Duration passed = now - start;
-    VLOG(1) << "Checking whether to continue with stop " << passed << " vs " << timeout;
-
-    if (bc_->WaitFor(absl::ToInt64Milliseconds(timeout - passed) * 1ms)) {
-      return;
-    } else if (passed >= timeout) {
-      LOG(ERROR) << "Can't stop migration in time";
-      return;
-    }
-  }
 }
 
-void IncomingSlotMigration::Init(uint32_t shards_num) {
+void IncomingSlotMigration::Drain() {
+  // The LSN barrier can open while readers are still replaying commands.
+  CancelFlows();
+  readers_.Wait();
+}
+
+void IncomingSlotMigration::Stop() {
+  {
+    util::fb2::LockGuard lk(state_mu_);
+    removed_ = true;
+    cntx_.Cancel();
+  }
+  draining_.Wait();
+  Drain();
+}
+
+bool IncomingSlotMigration::SetPaused(bool paused) {
   util::fb2::LockGuard lk(state_mu_);
-  cntx_.Reset(nullptr);
+  if (paused && (state_ == MigrationState::C_CONNECTING || state_ == MigrationState::C_SYNC)) {
+    state_ = MigrationState::C_PAUSED;
+    cntx_.Cancel();
+    draining_.Add();
+    return true;
+  }
+  if (!paused && state_ == MigrationState::C_PAUSED)
+    state_ = MigrationState::C_SYNC;
+  return false;
+}
+
+void IncomingSlotMigration::FinishPause() {
+  Drain();
+  draining_.Dec();
+}
+
+MigrationState IncomingSlotMigration::Init(uint32_t shards_num, absl::FunctionRef<void()> flush) {
+  while (true) {
+    {
+      util::fb2::LockGuard lk(state_mu_);
+      if (removed_)
+        return MigrationState::C_ERROR;
+      if (state_ == MigrationState::C_PAUSED)
+        return state_;
+      if (state_ == MigrationState::C_CONNECTING)
+        return InitLocked(shards_num);
+      if (draining_.IsCompleted()) {
+        draining_.Add();
+        cntx_.Cancel();
+        break;
+      }
+    }
+    draining_.Wait();
+  }
+
+  Drain();
+  flush();
+
+  util::fb2::LockGuard lk(state_mu_);
+  draining_.Dec();
+  if (state_ == MigrationState::C_FATAL || state_ == MigrationState::C_PAUSED)
+    return state_;
+  if (removed_ || !draining_.IsCompleted())
+    return MigrationState::C_ERROR;
+  return InitLocked(shards_num);
+}
+
+MigrationState IncomingSlotMigration::InitLocked(uint32_t shards_num) {
+  if (!cntx_.IsRunning())
+    cntx_.Reset(nullptr);
   state_ = MigrationState::C_SYNC;
 
   bc_ = BlockingCounter(shards_num);
@@ -312,16 +370,13 @@ void IncomingSlotMigration::Init(uint32_t shards_num) {
   for (unsigned i = 0; i < shards_num; ++i) {
     shard_flows_[i].reset(new ClusterShardMigration(i, &service_, this, bc_));
   }
+  return state_;
 }
 
 void IncomingSlotMigration::StartFlow(uint32_t shard, util::FiberSocketBase* source) {
   shard_flows_[shard]->Start(&cntx_, source);
-  VLOG(1) << "Incoming flow " << shard
-          << (GetState() == MigrationState::C_FINISHED ? " finished " : " cancelled ") << "for "
-          << source_id_;
-  if (GetState() == MigrationState::C_FATAL) {
-    Stop();
-  }
+  if (cntx_.IsError() && GetState() == MigrationState::C_FATAL)
+    CancelFlows();
 }
 
 size_t IncomingSlotMigration::GetKeyCount() const {

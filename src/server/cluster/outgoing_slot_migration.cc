@@ -65,7 +65,13 @@ class OutgoingMigration::SliceSlotMigration : private ProtocolClient {
     // (OutgoingMigration::OnAttemptError), which ResetError() joins at every attempt boundary.
     // A forwarder that fires late (after the boundary) injects an error into the new attempt
     // and costs one spurious retry - it cannot touch flows or migration state.
-    exec_st_.SwitchErrorHandler([om](auto ge) { om->exec_st_.ReportError(std::move(ge)); });
+    exec_st_.SwitchErrorHandler([this, om](auto ge) {
+      // The target closes active streams on pause. Connection and FLOW setup can still fail.
+      if (flow_ready_ && om->paused_ && FiberSocketBase::IsConnClosed(ge))
+        om->exec_st_.ReportCancelError();
+      else
+        om->exec_st_.ReportError(std::move(ge));
+    });
   }
 
   ~SliceSlotMigration() {
@@ -103,9 +109,12 @@ class OutgoingMigration::SliceSlotMigration : private ProtocolClient {
       return;
     }
 
-    if (!IsSimpleReply(*reply, "OK")) {
+    if (IsSimpleReply(*reply, "OK")) {
+      flow_ready_ = true;
+    } else if (IsSimpleError(*reply, kMigrationPaused)) {
+      exec_st_.ReportCancelError();
+    } else {
       exec_st_.ReportError(absl::StrCat("Incorrect response for FLOW cmd: ", FormatReply(*reply)));
-      return;
     }
   }
 
@@ -151,6 +160,7 @@ class OutgoingMigration::SliceSlotMigration : private ProtocolClient {
  private:
   ExecutionState exec_st_;
   SlotMigrationStreamer streamer_;
+  bool flow_ready_ = false;
   bool cancel_started_ = false;
   BlockingCounter cancel_done_{1};
 };
@@ -161,6 +171,7 @@ OutgoingMigration::OutgoingMigration(MigrationInfo info, ClusterFamily* cf, Serv
       slot_migrations_(shard_set->size()),
       server_family_(sf),
       cf_(cf),
+      paused_(migration_info_.paused),
       tx_(new Transaction{sf->service().FindCmd("DFLYCLUSTER")}) {
   tx_->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
 }
@@ -169,6 +180,10 @@ OutgoingMigration::~OutgoingMigration() {
   main_sync_fb_.JoinIfNeeded();
 
   exec_st_.JoinErrorHandler();
+  CloseConnections();
+}
+
+void OutgoingMigration::CloseConnections() {
   // Destroy each flow in its dedicated thread, because we could be the last
   // owner of the db tables
   OnAllShards([](auto& migration) {
@@ -183,7 +198,7 @@ OutgoingMigration::~OutgoingMigration() {
 
 bool OutgoingMigration::ChangeState(MigrationState new_state) {
   util::fb2::LockGuard lk(state_mu_);
-  if (state_ == MigrationState::C_FINISHED) {
+  if (state_ == MigrationState::C_FINISHED || state_ == MigrationState::C_FATAL) {
     return false;
   }
 
@@ -217,11 +232,8 @@ void OutgoingMigration::Finish(const GenericError& error) {
       return;  // Already finished, nothing else to do
     }
     state_ = next_state;
-  }
-
-  if (next_state == MigrationState::C_FATAL) {
-    // Fatal state stops any further processing of migration so we need to update error here
-    SetLastError(error);
+    if (next_state == MigrationState::C_FATAL)
+      RecordErrorLocked(error);
   }
 
   // Tear down whatever flows exist. This may run concurrently with SyncFb building an attempt
@@ -238,21 +250,26 @@ void OutgoingMigration::Finish(const GenericError& error) {
   });
 
   ShutdownSocket();
+  SetPaused(false);
 }
 
 void OutgoingMigration::OnAttemptError(const GenericError& error) {
-  LOG(WARNING) << "Outgoing migration attempt error for " << cf_->MyID() << ": "
-               << migration_info_.node_info.id << ": " << error.Format();
+  LOG_IF(WARNING, !error.IsExplicitCancellation())
+      << "Outgoing migration attempt error for " << cf_->MyID() << ": "
+      << migration_info_.node_info.id << ": " << error.Format();
 
   {
     // Check-and-write in one critical section: never downgrade a terminal state. If Finish()
     // won the race, the migration is over and there is nothing to tear down that Finish()'s own
     // cancel does not already cover.
     util::fb2::LockGuard lk(state_mu_);
-    if (state_ == MigrationState::C_FINISHED || state_ == MigrationState::C_FATAL) {
+    if (state_ == MigrationState::C_FINISHED || state_ == MigrationState::C_FATAL ||
+        state_ == MigrationState::C_PAUSED) {
       return;
     }
     state_ = MigrationState::C_ERROR;
+    if (!error.IsExplicitCancellation())
+      RecordErrorLocked(error);
   }
 
   // Cancel this attempt's flows and shut down the control socket so SyncFb's blocking IO
@@ -280,14 +297,9 @@ void OutgoingMigration::SyncFb() {
   // Arm the attempt teardown handler. From here on, any error reported on exec_st_ - whether
   // forwarded by a flow or reported by this fiber's own IO failures - runs OnAttemptError()
   // exactly once per attempt; ResetError() joins it and re-arms at every attempt boundary.
-  exec_st_.Reset([this](const GenericError& ge) { OnAttemptError(ge); });
+  ResetError();
 
-  // we retry starting migration until "cancel" is happened
-  while (GetState() != MigrationState::C_FINISHED) {
-    if (!ChangeState(MigrationState::C_CONNECTING)) {
-      break;
-    }
-
+  while (ChangeState(MigrationState::C_CONNECTING)) {
     if (exec_st_.IsError()) {
       ResetError();
       ThisFiber::SleepFor(500ms);  // wait some time before next retry
@@ -319,6 +331,14 @@ void OutgoingMigration::SyncFb() {
     }
 
     if (!IsSimpleReply(*reply, "OK")) {
+      if (IsSimpleError(*reply, kMigrationPaused) && paused_) {
+        if (!ChangeState(MigrationState::C_PAUSED))
+          break;
+        CloseConnections();
+        resume_.await([this] { return !paused_; });
+        continue;
+      }
+
       // Break outgoing migration if INIT from incoming node responded with OOM. Usually this will
       // happen on second iteration after first failed with OOM. Sending second INIT is required to
       // cleanup slots on incoming slot migration node.
@@ -384,9 +404,8 @@ void OutgoingMigration::SyncFb() {
     long attempt = 0;
     // Attempts are spaced 500ms apart, so this is ~15s of failed finalize attempts.
     constexpr long kStalledFinalizeAttempts = 30;
-    while (GetState() != MigrationState::C_FINISHED && !FinalizeMigration(++attempt)) {
-      // Break loop and don't sleep in case of C_FATAL, or a reported error (e.g. OOM on ACK).
-      if (GetState() == MigrationState::C_FATAL || !exec_st_.IsRunning()) {
+    while (GetState() == MigrationState::C_SYNC && !FinalizeMigration(++attempt)) {
+      if (!exec_st_.IsRunning()) {
         break;
       }
       if (attempt >= kStalledFinalizeAttempts) {
@@ -500,6 +519,12 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
       return false;
     }
 
+    // Retry INIT so the source and target can agree on the pause.
+    if (IsSimpleError(*reply, kMigrationPaused)) {
+      exec_st_.ReportCancelError();
+      return false;
+    }
+
     auto ack_attempt = reply->As<int64_t>();
     if (!ack_attempt) {
       LOG(WARNING) << "Incorrect response type for " << cf_->MyID() << " : "
@@ -519,8 +544,8 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
   }
 
   if (!exec_st_.GetError()) {
-    Finish();
     keys_number_ = cluster::GetKeyCount(migration_info_.slot_ranges);
+    Finish();
     cf_->ApplyMigrationSlotRangeToConfig(migration_info_.node_info.id, migration_info_.slot_ranges,
                                          false);
   }

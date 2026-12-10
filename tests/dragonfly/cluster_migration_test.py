@@ -355,9 +355,8 @@ async def test_migration_preserves_database_ids(df_factory: DflyInstanceFactory)
         assert await client.execute_command("STICK", f"ttl{db}:0") == 0
 
 
-@dfly_args({"proactor_threads": 2, "cluster_mode": "yes"})
-async def test_migration_rejects_non_write_commands(df_factory: DflyInstanceFactory):
-    # Replayed commands skip ACL checks, so a fake source may only run write commands on the target.
+async def start_fake_migration(df_factory):
+    """Open a single migration flow from a fake source named src."""
     node = df_factory.create(port=next(next_port), admin_port=next(next_port))
     node.start()
     admin = node.admin_client()
@@ -387,6 +386,13 @@ async def test_migration_rejects_non_write_commands(df_factory: DflyInstanceFact
     reader, writer = await asyncio.open_connection("127.0.0.1", node.admin_port)
     writer.write(b"*4\r\n$11\r\nDFLYMIGRATE\r\n$4\r\nFLOW\r\n$3\r\nsrc\r\n$1\r\n0\r\n")
     assert await reader.readline() == b"+OK\r\n"
+    return admin, reader, writer
+
+
+@dfly_args({"proactor_threads": 2, "cluster_mode": "yes"})
+async def test_migration_rejects_non_write_commands(df_factory: DflyInstanceFactory):
+    # Replayed commands skip ACL checks, so a fake source may only run write commands on the target.
+    admin, reader, writer = await start_fake_migration(df_factory)
 
     # Journal entries with packed lengths below 64, which take one byte each.
     def entry(*args):
@@ -403,6 +409,28 @@ async def test_migration_rejects_non_write_commands(df_factory: DflyInstanceFact
 
     await check_migration_failed()
     assert await admin.execute_command("ACL", "GETUSER", "intruder") is None
+
+    # The target closes the flow's connection instead of parsing the rest of the stream as commands.
+    assert await asyncio.wait_for(reader.read(), timeout=5) == b""
+    writer.close()
+
+
+@dfly_args({"proactor_threads": 1, "cluster_mode": "yes"})
+async def test_migration_retried_ack_before_lsn(df_factory: DflyInstanceFactory):
+    # The ACK must yield so the FLOW on the same thread can read the new LSN.
+    admin, _, writer = await start_fake_migration(df_factory)
+
+    # LSN entries: the opcode and an attempt below 64, which takes one byte.
+    writer.write(bytes([15, 1]))
+    await writer.drain()
+    assert await admin.execute_command("DFLYMIGRATE", "ACK", "src", 1) == 1
+
+    ack = asyncio.create_task(admin.execute_command("DFLYMIGRATE", "ACK", "src", 2))
+    await asyncio.sleep(0.5)
+    writer.write(bytes([15, 2]))
+    await writer.drain()
+    assert await asyncio.wait_for(ack, timeout=5) == 2
+    writer.close()
 
 
 @dfly_args({"proactor_threads": 4, "cluster_mode": "yes"})

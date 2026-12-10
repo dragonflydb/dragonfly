@@ -33,6 +33,13 @@ class OutgoingMigration : private ProtocolClient {
   // with retry is not done here - it is owned by OnAttemptError(), the exec_st_ error handler.
   void Finish(const GenericError& error = {}) ABSL_LOCKS_EXCLUDED(state_mu_);
 
+  // A pause takes effect when the target refuses INIT.
+  void SetPaused(bool paused) {
+    paused_ = paused;
+    if (!paused)
+      resume_.notify();
+  }
+
   MigrationState GetState() const ABSL_LOCKS_EXCLUDED(state_mu_);
 
   const std::string& GetHostIp() const {
@@ -47,30 +54,22 @@ class OutgoingMigration : private ProtocolClient {
     return migration_info_.slot_ranges;
   }
 
-  const MigrationInfo GetMigrationInfo() const {
+  const MigrationInfo& GetMigrationInfo() const {
     return migration_info_;
   }
 
   void ResetError() {
-    if (exec_st_.IsError()) {
-      SetLastError(exec_st_.GetError());
-      // Attempt boundary barrier: Reset() joins the in-flight OnAttemptError() handler before
-      // returning, so no teardown from the previous attempt is still running when SyncFb builds
-      // the next one, and re-arms the handler for the new attempt.
-      exec_st_.Reset([this](const GenericError& ge) { OnAttemptError(ge); });
-    }
+    // Reset joins the previous attempt's error handler before we replace its flows.
+    exec_st_.Reset([this](const GenericError& ge) { OnAttemptError(ge); });
   }
 
-  void SetLastError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(error_mu_) {
-    if (!err)
-      return;
-    errors_count_.fetch_add(1, std::memory_order_relaxed);
-    util::fb2::LockGuard lk(error_mu_);
-    last_error_ = std::move(err);
+  void SetLastError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(state_mu_) {
+    util::fb2::LockGuard lk(state_mu_);
+    RecordErrorLocked(std::move(err));
   }
 
-  std::string GetErrorStr() const ABSL_LOCKS_EXCLUDED(error_mu_) {
-    util::fb2::LockGuard lk(error_mu_);
+  std::string GetErrorStr() const ABSL_LOCKS_EXCLUDED(state_mu_) {
+    util::fb2::LockGuard lk(state_mu_);
     return last_error_.Format();
   }
 
@@ -81,13 +80,17 @@ class OutgoingMigration : private ProtocolClient {
   size_t GetKeyCount() const ABSL_LOCKS_EXCLUDED(state_mu_);
 
  private:
-  MigrationState GetStateImpl() const;
+  void RecordErrorLocked(GenericError err) ABSL_EXCLUSIVE_LOCKS_REQUIRED(state_mu_) {
+    errors_count_.fetch_add(1, std::memory_order_relaxed);
+    last_error_ = std::move(err);
+  }
 
   // SliceSlotMigration manages state and data transferring for the corresponding shard
   class SliceSlotMigration;
 
   using UniqueSliceSlotMigration = std::unique_ptr<SliceSlotMigration>;
 
+  void CloseConnections();
   void SyncFb();
   // return true if migration is finalized even with C_ERROR state
   bool FinalizeMigration(long attempt);
@@ -108,14 +111,15 @@ class OutgoingMigration : private ProtocolClient {
   std::vector<std::unique_ptr<SliceSlotMigration>> slot_migrations_;
   ServerFamily* server_family_;
   ClusterFamily* cf_;
-  mutable util::fb2::Mutex error_mu_;
-  dfly::GenericError last_error_ ABSL_GUARDED_BY(error_mu_);
+  dfly::GenericError last_error_ ABSL_GUARDED_BY(state_mu_);
   std::atomic<size_t> errors_count_ = 0;
 
   util::fb2::Fiber main_sync_fb_;
 
   mutable util::fb2::Mutex state_mu_;
   MigrationState state_ ABSL_GUARDED_BY(state_mu_) = MigrationState::C_CONNECTING;
+  std::atomic_bool paused_;
+  util::fb2::EventCount resume_;
 
   boost::intrusive_ptr<Transaction> tx_;
 

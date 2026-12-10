@@ -3,6 +3,8 @@
 //
 #pragma once
 
+#include <absl/functional/function_ref.h>
+
 #include "helio/util/fiber_socket_base.h"
 #include "server/cluster/cluster_defs.h"
 #include "server/execution_state.h"
@@ -19,25 +21,36 @@ class ClusterShardMigration;
 // manage migration process state and data
 class IncomingSlotMigration {
  public:
-  IncomingSlotMigration(std::string source_id, Service* se, SlotRanges slots);
+  IncomingSlotMigration(std::string source_id, Service* se, SlotRanges slots, bool paused);
   ~IncomingSlotMigration();
+
+  // Keep this attempt alive while FLOW switches threads or ACK waits for the LSN.
+  [[nodiscard]] bool TryAddReader() ABSL_LOCKS_EXCLUDED(state_mu_);
+  void RemoveReader() {
+    readers_.Dec();
+  }
 
   // process data from FDLYMIGRATE FLOW cmd
   // executes until Stop called or connection closed
-  void StartFlow(uint32_t shard, util::FiberSocketBase* source);
+  void StartFlow(uint32_t shard, util::FiberSocketBase* source) ABSL_LOCKS_EXCLUDED(state_mu_);
 
   // Waits until all flows got FIN opcode.
   // returns true if we joined false if timeout is readed
   // After Join we still can get data due to error situation
-  [[nodiscard]] bool Join(long attempt);
+  [[nodiscard]] bool Join(long attempt) ABSL_LOCKS_EXCLUDED(state_mu_);
 
-  // Stop and join the migration, can be called even after migration is finished
-  void Stop();
+  // Removing a job also rejects INITs that already looked it up.
+  void Stop() ABSL_LOCKS_EXCLUDED(state_mu_);
 
-  // Init/Reinit migration
-  void Init(uint32_t shards_num);
+  // If true, call FinishPause outside the cluster locks to stop the readers.
+  [[nodiscard]] bool SetPaused(bool paused) ABSL_LOCKS_EXCLUDED(state_mu_);
+  void FinishPause() ABSL_LOCKS_EXCLUDED(state_mu_);
 
-  MigrationState GetState() const {
+  // A retry drains readers before flushing the partial copy.
+  [[nodiscard]] MigrationState Init(uint32_t shards_num, absl::FunctionRef<void()> flush)
+      ABSL_LOCKS_EXCLUDED(state_mu_);
+
+  MigrationState GetState() const ABSL_LOCKS_EXCLUDED(state_mu_) {
     util::fb2::LockGuard lk(state_mu_);
     return state_;
   }
@@ -55,23 +68,22 @@ class IncomingSlotMigration {
   }
 
   // Switch to  FATAL state and store error message
-  void ReportFatalError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(state_mu_, error_mu_) {
+  void ReportFatalError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(state_mu_) {
     errors_count_.fetch_add(1, std::memory_order_relaxed);
     util::fb2::LockGuard lk_state(state_mu_);
-    util::fb2::LockGuard lk_error(error_mu_);
     state_ = MigrationState::C_FATAL;
     last_error_ = std::move(err);
   }
 
-  void ReportError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(error_mu_) {
+  void ReportError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(state_mu_) {
     errors_count_.fetch_add(1, std::memory_order_relaxed);
-    util::fb2::LockGuard lk(error_mu_);
-    if (GetState() != MigrationState::C_FATAL)
+    util::fb2::LockGuard lk(state_mu_);
+    if (state_ != MigrationState::C_FATAL)
       last_error_ = std::move(err);
   }
 
-  std::string GetErrorStr() const ABSL_LOCKS_EXCLUDED(error_mu_) {
-    util::fb2::LockGuard lk(error_mu_);
+  std::string GetErrorStr() const ABSL_LOCKS_EXCLUDED(state_mu_) {
+    util::fb2::LockGuard lk(state_mu_);
     return last_error_.Format();
   }
 
@@ -79,19 +91,22 @@ class IncomingSlotMigration {
     return errors_count_.load(std::memory_order_relaxed);
   }
 
-  size_t GetKeyCount() const;
+  size_t GetKeyCount() const ABSL_LOCKS_EXCLUDED(state_mu_);
 
-  void Pause(bool pause);
+  void Pause(bool pause) ABSL_LOCKS_EXCLUDED(state_mu_);
 
  private:
+  void CancelFlows();
+  void Drain() ABSL_LOCKS_EXCLUDED(state_mu_);
+  MigrationState InitLocked(uint32_t shards_num) ABSL_EXCLUSIVE_LOCKS_REQUIRED(state_mu_);
+
   std::string source_id_;
   Service& service_;
   std::vector<std::unique_ptr<ClusterShardMigration>> shard_flows_;
   SlotRanges slots_;
   ExecutionState cntx_;
 
-  mutable util::fb2::Mutex error_mu_;
-  dfly::GenericError last_error_ ABSL_GUARDED_BY(error_mu_);
+  dfly::GenericError last_error_ ABSL_GUARDED_BY(state_mu_);
   std::atomic<size_t> errors_count_ = 0;
 
   mutable util::fb2::Mutex state_mu_;
@@ -99,9 +114,14 @@ class IncomingSlotMigration {
 
   // when migration is finished we need to store number of migrated keys
   // because new request can add or remove keys and we get incorrect statistic
-  size_t keys_number_ = 0;
+  size_t keys_number_ ABSL_GUARDED_BY(state_mu_) = 0;
 
   util::fb2::BlockingCounter bc_;
+  util::fb2::EmbeddedBlockingCounter readers_;
+
+  // A retry cannot reuse shard_flows_ until earlier pauses or retries have drained it.
+  util::fb2::EmbeddedBlockingCounter draining_;
+  bool removed_ ABSL_GUARDED_BY(state_mu_) = false;
 };
 
 }  // namespace dfly::cluster
