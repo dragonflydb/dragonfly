@@ -33,6 +33,13 @@ class OutgoingMigration : private ProtocolClient {
   // with retry is not done here - it is owned by OnAttemptError(), the exec_st_ error handler.
   void Finish(const GenericError& error = {}) ABSL_LOCKS_EXCLUDED(state_mu_);
 
+  // Applies the "paused" flag of the cluster config. Pausing stops an unfinished migration, as
+  // FATAL does, keeping the slots on this node. Once FINALIZE was sent the target may have
+  // finished, so the migration keeps finalizing until the target confirms either outcome.
+  // Unpausing restarts the migration from the beginning.
+  void SetPaused(bool paused) ABSL_LOCKS_EXCLUDED(state_mu_);
+
+  // Returns C_PAUSED while the migration is paused.
   MigrationState GetState() const ABSL_LOCKS_EXCLUDED(state_mu_);
 
   const std::string& GetHostIp() const {
@@ -53,7 +60,11 @@ class OutgoingMigration : private ProtocolClient {
 
   void ResetError() {
     if (exec_st_.IsError()) {
-      SetLastError(exec_st_.GetError());
+      // An explicit cancellation stops an attempt of a paused migration, so it isn't an error.
+      if (GenericError err = exec_st_.GetError(); !err.IsExplicitCancellation()) {
+        SetLastError(std::move(err));
+      }
+
       // Attempt boundary barrier: Reset() joins the in-flight OnAttemptError() handler before
       // returning, so no teardown from the previous attempt is still running when SyncFb builds
       // the next one, and re-arms the handler for the new attempt.
@@ -100,6 +111,17 @@ class OutgoingMigration : private ProtocolClient {
 
   bool ChangeState(MigrationState new_state) ABSL_LOCKS_EXCLUDED(state_mu_);
 
+  // True if the migration is paused and the target can't finish it.
+  bool IsPausedLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(state_mu_);
+
+  // If the migration is paused, tears down the stopped attempt and returns true, so SyncFb exits.
+  // Only SetPaused(false) restarts it.
+  bool StopIfPaused() ABSL_LOCKS_EXCLUDED(state_mu_);
+
+  // Called when the target confirms that it didn't finish the migration. If the migration is
+  // paused, stops the attempt and returns true.
+  bool OnTargetUnfinished() ABSL_LOCKS_EXCLUDED(state_mu_);
+
   void OnAllShards(std::function<void(UniqueSliceSlotMigration&)>);
 
   ExecutionState exec_st_;
@@ -116,6 +138,14 @@ class OutgoingMigration : private ProtocolClient {
 
   mutable util::fb2::Mutex state_mu_;
   MigrationState state_ ABSL_GUARDED_BY(state_mu_) = MigrationState::C_CONNECTING;
+  bool paused_ ABSL_GUARDED_BY(state_mu_);  // initialized from migration_info_
+
+  // Set when FINALIZE is sent and cleared when the target confirms that it didn't finish the
+  // migration. While it's set the target may own the slots, so pausing can't keep them here.
+  bool finalize_unresolved_ ABSL_GUARDED_BY(state_mu_) = false;
+
+  // Set when SyncFb exits because the migration is paused, so unpausing restarts it.
+  bool sync_stopped_ ABSL_GUARDED_BY(state_mu_) = false;
 
   boost::intrusive_ptr<Transaction> tx_;
 

@@ -161,6 +161,7 @@ OutgoingMigration::OutgoingMigration(MigrationInfo info, ClusterFamily* cf, Serv
       slot_migrations_(shard_set->size()),
       server_family_(sf),
       cf_(cf),
+      paused_(migration_info_.paused),
       tx_(new Transaction{sf->service().FindCmd("DFLYCLUSTER")}) {
   tx_->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
 }
@@ -240,9 +241,78 @@ void OutgoingMigration::Finish(const GenericError& error) {
   ShutdownSocket();
 }
 
+void OutgoingMigration::SetPaused(bool paused) {
+  bool restart = false;
+  {
+    util::fb2::LockGuard lk(state_mu_);
+    if (paused_ == paused) {
+      return;
+    }
+    paused_ = paused;
+
+    // Fail the attempt, so it's never finalized, even if the migration is resumed before SyncFb
+    // notices the pause. OnAttemptError() tears it down.
+    if (IsPausedLocked()) {
+      exec_st_.ReportCancelError();
+    }
+    restart = !paused && std::exchange(sync_stopped_, false);
+  }
+
+  LOG(INFO) << (paused ? "Pausing" : "Resuming") << " outgoing migration for " << cf_->MyID()
+            << ": " << migration_info_.node_info.id << " of slots "
+            << migration_info_.slot_ranges.ToString();
+
+  // SyncFb exited because of the pause. The new one re-arms exec_st_, so the error of the stopped
+  // attempt isn't recorded.
+  if (restart) {
+    main_sync_fb_.JoinIfNeeded();
+    main_sync_fb_ = fb2::Fiber("outgoing_migration", &OutgoingMigration::SyncFb, this);
+  }
+}
+
+bool OutgoingMigration::IsPausedLocked() const {
+  return paused_ && !finalize_unresolved_ && state_ != MigrationState::C_FINISHED &&
+         state_ != MigrationState::C_FATAL;
+}
+
+bool OutgoingMigration::StopIfPaused() {
+  {
+    util::fb2::LockGuard lk(state_mu_);
+    if (!IsPausedLocked()) {
+      return false;
+    }
+    sync_stopped_ = true;
+  }
+
+  LOG(INFO) << "Outgoing migration for " << cf_->MyID() << ": " << migration_info_.node_info.id
+            << " is paused";
+
+  // Also cancel the flows created after OnAttemptError() ran, so no flow holds the journal or a
+  // connection to the target while the migration is paused.
+  OnAllShards([](auto& migration) {
+    if (migration) {
+      migration->Cancel();
+    }
+  });
+  CloseSocket();
+  return true;
+}
+
+bool OutgoingMigration::OnTargetUnfinished() {
+  util::fb2::LockGuard lk(state_mu_);
+  finalize_unresolved_ = false;
+  if (!IsPausedLocked()) {
+    return false;
+  }
+  exec_st_.ReportCancelError();
+  return true;
+}
+
 void OutgoingMigration::OnAttemptError(const GenericError& error) {
-  LOG(WARNING) << "Outgoing migration attempt error for " << cf_->MyID() << ": "
-               << migration_info_.node_info.id << ": " << error.Format();
+  // An explicit cancellation stops a paused migration, it isn't a failure.
+  LOG_IF(WARNING, !error.IsExplicitCancellation())
+      << "Outgoing migration attempt error for " << cf_->MyID() << ": "
+      << migration_info_.node_info.id << ": " << error.Format();
 
   {
     // Check-and-write in one critical section: never downgrade a terminal state. If Finish()
@@ -269,7 +339,7 @@ void OutgoingMigration::OnAttemptError(const GenericError& error) {
 
 MigrationState OutgoingMigration::GetState() const {
   util::fb2::LockGuard lk(state_mu_);
-  return state_;
+  return IsPausedLocked() ? MigrationState::C_PAUSED : state_;
 }
 
 void OutgoingMigration::SyncFb() {
@@ -284,13 +354,19 @@ void OutgoingMigration::SyncFb() {
 
   // we retry starting migration until "cancel" is happened
   while (GetState() != MigrationState::C_FINISHED) {
-    if (!ChangeState(MigrationState::C_CONNECTING)) {
+    if (StopIfPaused() || !ChangeState(MigrationState::C_CONNECTING)) {
       break;
     }
 
     if (exec_st_.IsError()) {
-      ResetError();
       ThisFiber::SleepFor(500ms);  // wait some time before next retry
+
+      // The target stops the attempt if it gets the paused config first. If this node got it
+      // meanwhile, the migration stops without recording the error.
+      if (GetState() == MigrationState::C_PAUSED) {
+        continue;
+      }
+      ResetError();
     }
 
     VLOG(1) << "Connecting to target node";
@@ -327,6 +403,10 @@ void OutgoingMigration::SyncFb() {
                             std::string(kIncomingMigrationOOM)});
         break;
       }
+      // A paused migration refuses INIT on the target, so the target didn't finish it.
+      if (IsSimpleError(*reply, kMigrationPaused) && OnTargetUnfinished()) {
+        continue;
+      }
       if (IsSimpleReply(*reply, kUnknownMigration)) {
         const absl::Duration passed = absl::Now() - start_time;
         // we provide 30 seconds to distribute the config to all nodes to avoid extra errors
@@ -339,6 +419,11 @@ void OutgoingMigration::SyncFb() {
       } else {
         exec_st_.ReportError(GenericError(FormatReply(*reply)));
       }
+      continue;
+    }
+
+    // The target has reset the migration, so it didn't finish it.
+    if (OnTargetUnfinished()) {
       continue;
     }
 
@@ -454,6 +539,17 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
     }
   });
 
+  {
+    // The target may finish the migration once it reads FINALIZE, so from now on a pause takes
+    // effect only after the target confirms that it didn't. A stopped attempt, e.g. a paused one,
+    // mustn't finalize its cancelled flows.
+    util::fb2::LockGuard lk(state_mu_);
+    if (IsPausedLocked() || !exec_st_.IsRunning()) {
+      return false;
+    }
+    finalize_unresolved_ = true;
+  }
+
   LOG(INFO) << "FINALIZE flows for " << cf_->MyID() << " : " << migration_info_.node_info.id;
   OnAllShards([attempt](auto& migration) { migration->Finalize(attempt); });
 
@@ -497,6 +593,14 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
     if (IsSimpleError(*reply, kIncomingMigrationOOM)) {
       exec_st_.ReportError(GenericError(std::make_error_code(errc::not_enough_memory),
                                         std::string(kIncomingMigrationOOM)));
+      return false;
+    }
+
+    // The target refused to finish the paused migration.
+    if (IsSimpleError(*reply, kMigrationPaused)) {
+      if (!OnTargetUnfinished()) {
+        exec_st_.ReportError(GenericError(std::string(kMigrationPaused)));
+      }
       return false;
     }
 

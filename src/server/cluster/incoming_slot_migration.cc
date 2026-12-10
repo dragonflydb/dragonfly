@@ -237,8 +237,9 @@ bool IncomingSlotMigration::Join(long attempt) {
       return false;
     }
 
-    // If any of migration shards reported ERROR (OOM) we can return error
-    if (GetState() == MigrationState::C_FATAL) {
+    // If any of migration shards reported ERROR (OOM) or it's paused we can return error
+    if (const MigrationState state = GetState();
+        state == MigrationState::C_FATAL || state == MigrationState::C_PAUSED) {
       return false;
     }
 
@@ -255,6 +256,13 @@ bool IncomingSlotMigration::Join(long attempt) {
     if (is_attempt_correct) {
       if (wait_res) {
         util::fb2::LockGuard lk(state_mu_);
+
+        // A paused migration can't become finished, and neither can an attempt whose flows stopped,
+        // e.g. by a pause or an error: data the source sends after the LSN can't fail the barrier
+        // anymore, so only a new INIT can finish it. A finished one still confirms repeated ACKs.
+        if (state_ != MigrationState::C_FINISHED && (paused_ || !cntx_.IsRunning())) {
+          return false;
+        }
         state_ = MigrationState::C_FINISHED;
         keys_number_ = cluster::GetKeyCount(slots_);
       } else {
@@ -311,6 +319,25 @@ void IncomingSlotMigration::Init(uint32_t shards_num) {
   shard_flows_.resize(shards_num);
   for (unsigned i = 0; i < shards_num; ++i) {
     shard_flows_[i].reset(new ClusterShardMigration(i, &service_, this, bc_));
+  }
+}
+
+void IncomingSlotMigration::SetPaused(bool paused) {
+  bool stop_flows = false;
+  {
+    util::fb2::LockGuard lk(state_mu_);
+    if (paused_ == paused) {
+      return;
+    }
+    paused_ = paused;
+    stop_flows = paused && state_ == MigrationState::C_SYNC;
+  }
+
+  LOG(INFO) << (paused ? "Pausing" : "Resuming") << " incoming migration from " << source_id_
+            << " of slots " << slots_.ToString();
+
+  if (stop_flows) {
+    Stop();
   }
 }
 

@@ -404,6 +404,10 @@ async def test_migration_rejects_non_write_commands(df_factory: DflyInstanceFact
     await check_migration_failed()
     assert await admin.execute_command("ACL", "GETUSER", "intruder") is None
 
+    # The target closes the flow's connection instead of parsing the rest of the stream as commands.
+    assert await asyncio.wait_for(reader.read(), timeout=5) == b""
+    writer.close()
+
 
 @dfly_args({"proactor_threads": 4, "cluster_mode": "yes"})
 async def test_cluster_replication_migration(

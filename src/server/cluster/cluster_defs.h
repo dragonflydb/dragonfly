@@ -119,7 +119,17 @@ struct MigrationInfo {
   SlotRanges slot_ranges;
   ClusterNodeInfo node_info;
 
+  // Set by the cluster manager to freeze the migration: an unfinished migration stops and keeps
+  // the slots on the source, a finished one keeps them on the target. Not part of the migration
+  // identity - see IsSameMigration().
+  bool paused = false;
+
   bool operator==(const MigrationInfo& r) const noexcept {
+    return IsSameMigration(r) && paused == r.paused;
+  }
+
+  // True if both describe the same migration, possibly with different pause flags.
+  bool IsSameMigration(const MigrationInfo& r) const noexcept {
     return node_info == r.node_info && slot_ranges == r.slot_ranges;
   }
 
@@ -190,12 +200,22 @@ class ClusterShardInfos {
   std::vector<ClusterShardInfo> infos_;
 };
 
-// MigrationState constants are ordered in state changing order
-enum class MigrationState : uint8_t { C_CONNECTING, C_SYNC, C_ERROR, C_FINISHED, C_FATAL };
+// MigrationState constants are ordered in state changing order, except C_PAUSED that GetState()
+// reports instead of the state while an unfinished migration is paused.
+enum class MigrationState : uint8_t {
+  C_CONNECTING,
+  C_SYNC,
+  C_ERROR,
+  C_FINISHED,
+  C_FATAL,
+  C_PAUSED
+};
 
 // Errors during slot migration
 static constexpr std::string_view kUnknownMigration = "UNKNOWN_MIGRATION";
 static constexpr std::string_view kIncomingMigrationOOM = "INCOMING_MIGRATION_OOM";
+// Target replies with it when the migration is paused in its config and wasn't finished.
+static constexpr std::string_view kMigrationPaused = "MIGRATION_PAUSED";
 
 // return error message if slot doesn't belong to this node
 facade::ErrorReply SlotOwnershipError(SlotId slot_id);

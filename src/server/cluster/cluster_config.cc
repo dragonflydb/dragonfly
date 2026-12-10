@@ -299,8 +299,10 @@ optional<std::vector<MigrationInfo>> ParseMigrations(const TmpJson& json) {
     auto ip = element.at_or_null("ip");
     auto port = ReadNumeric<uint16_t>(element.at_or_null("port"));
     auto slots = GetClusterSlotRanges(element.at_or_null("slot_ranges"));
+    auto paused = element.at_or_null("paused");
 
-    if (!node_id.is_string() || !ip.is_string() || !port || !slots) {
+    if (!node_id.is_string() || !ip.is_string() || !port || !slots ||
+        !(paused.is_null() || paused.is_bool())) {
       LOG(ERROR) << kInvalidConfigPrefix << "invalid migration json " << json;
       return nullopt;
     }
@@ -308,7 +310,8 @@ optional<std::vector<MigrationInfo>> ParseMigrations(const TmpJson& json) {
     res.emplace_back(MigrationInfo{
         .slot_ranges = std::move(*slots),
         .node_info =
-            ClusterNodeInfo{.id = node_id.as_string(), .ip = ip.as_string(), .port = *port}});
+            ClusterNodeInfo{.id = node_id.as_string(), .ip = ip.as_string(), .port = *port},
+        .paused = paused.is_bool() && paused.as_bool()});
   }
   return res;
 }
@@ -450,7 +453,9 @@ static std::vector<MigrationInfo> GetMissingMigrations(const std::vector<Migrati
                                                        const std::vector<MigrationInfo>& needle) {
   std::vector<MigrationInfo> res;
   for (const auto& h : haystack) {
-    if (find(needle.begin(), needle.end(), h) == needle.end()) {
+    // A changed pause flag neither adds nor removes a migration.
+    auto same = [&h](const MigrationInfo& n) { return h.IsSameMigration(n); };
+    if (none_of(needle.begin(), needle.end(), same)) {
       res.push_back(h);
     }
   }

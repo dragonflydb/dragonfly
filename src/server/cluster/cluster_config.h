@@ -66,6 +66,10 @@ class ClusterConfig {
     return my_incoming_migrations_;
   }
 
+  const std::vector<MigrationInfo>& GetOutgoingMigrations() const {
+    return my_outgoing_migrations_;
+  }
+
   // Returns a thread-local pointer.
   static std::shared_ptr<ClusterConfig> Current();
 

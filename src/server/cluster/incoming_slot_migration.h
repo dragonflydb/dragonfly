@@ -27,7 +27,8 @@ class IncomingSlotMigration {
   void StartFlow(uint32_t shard, util::FiberSocketBase* source);
 
   // Waits until all flows got FIN opcode.
-  // returns true if we joined false if timeout is readed
+  // returns true if we joined false if timeout is readed, the migration is paused or its flows
+  // were stopped
   // After Join we still can get data due to error situation
   [[nodiscard]] bool Join(long attempt);
 
@@ -37,8 +38,17 @@ class IncomingSlotMigration {
   // Init/Reinit migration
   void Init(uint32_t shards_num);
 
+  // Applies the "paused" flag of the cluster config. Pausing stops the flows and keeps the
+  // received data. A paused migration that isn't finished can't finish until it's resumed and
+  // restarted by a new INIT.
+  void SetPaused(bool paused) ABSL_LOCKS_EXCLUDED(state_mu_);
+
+  // Returns C_PAUSED while the migration is paused and isn't finished.
   MigrationState GetState() const {
     util::fb2::LockGuard lk(state_mu_);
+    if (paused_ && state_ != MigrationState::C_FINISHED && state_ != MigrationState::C_FATAL) {
+      return MigrationState::C_PAUSED;
+    }
     return state_;
   }
 
@@ -96,6 +106,7 @@ class IncomingSlotMigration {
 
   mutable util::fb2::Mutex state_mu_;
   MigrationState state_ ABSL_GUARDED_BY(state_mu_) = MigrationState::C_CONNECTING;
+  bool paused_ ABSL_GUARDED_BY(state_mu_) = false;
 
   // when migration is finished we need to store number of migrated keys
   // because new request can add or remove keys and we get incorrect statistic

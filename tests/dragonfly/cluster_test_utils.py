@@ -36,6 +36,7 @@ class MigrationInfo:
     port: int
     slots: list
     node_id: str
+    paused: bool = False
 
 
 @dataclass
@@ -91,6 +92,8 @@ def generate_config(nodes):
                     "node_id": m.node_id,
                     "ip": m.ip,
                     "port": m.port,
+                    # Omitted unless set, so configs without paused migrations don't change.
+                    **({"paused": True} if m.paused else {}),
                 }
                 for m in node.migrations
             ],
