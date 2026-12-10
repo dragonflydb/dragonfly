@@ -1898,6 +1898,10 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
             }
             AllowExpiryOnAllShards(true);
           }
+          if (base.rebasing) {
+            shard_set->pool()->AwaitBrief(
+                [](unsigned, auto*) { ServerState::tlocal()->aof_rebasing = true; });
+          }
           aof_checkpoint_fb_ = service_.proactor_pool().GetNextProactor()->LaunchFiber(
               "aof_checkpoint", [this] { AofCheckpointScheduling(); });
           service_.RemoveLoadingState();
@@ -2250,6 +2254,10 @@ void ServerFamily::AofCheckpointScheduling() {
         if (data->aof_rebase_epoch == epoch)
           data->aof_rebase = AofRebase::kNone;
       });
+
+      // Writes are accepted again once a base covers them.
+      shard_set->pool()->AwaitBrief(
+          [](unsigned, auto*) { ServerState::tlocal()->aof_rebasing = false; });
       continue;
     }
 

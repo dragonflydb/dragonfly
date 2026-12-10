@@ -141,6 +141,10 @@ GenericError ReplicaManager::TakeOver(int timeout_sec, bool save_flag) {
     return GenericError("Full sync not done");
   }
 
+  // The master hands over its data: a crash before the new base commits would restart us empty.
+  if (service_->server_family().GetLastSaveInfo().aof_rebase != AofRebase::kNone)
+    return GenericError("AOF is rebasing: retry once the new base commits (aof_state)");
+
   std::error_code res = replica_->TakeOver(timeout_sec, save_flag);
   if (res) {
     LOG(WARNING) << "Takeover failed with error: " << res << " - " << res.message();
