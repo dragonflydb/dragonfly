@@ -27,6 +27,7 @@
 #include "util/fibers/fibers.h"
 
 ABSL_DECLARE_FLAG(uint32_t, maxclients);
+ABSL_DECLARE_FLAG(bool, aof);
 
 namespace dfly {
 
@@ -365,6 +366,15 @@ void Metrics::Print(uint64_t uptime, const CommandRegistry* registry, DflyCmd* d
       m.coordinator_stats.rdb_save_count, MetricType::COUNTER, &resp->body());
   AppendMetricWithoutLabels("save_in_progress", "1 if a snapshot save is in progress, 0 otherwise",
                             m.save_in_progress ? 1 : 0, MetricType::GAUGE, &resp->body());
+
+  // AOF metrics, only with --aof.
+  if (GetFlag(FLAGS_aof)) {
+    AppendMetricWithoutLabels("aof_write_failures_total",
+                              "AOF segments whose write or fdatasync failed",
+                              m.aof_stats.write_failures, MetricType::COUNTER, &resp->body());
+    AppendMetricWithoutLabels("aof_checkpoint_failures_total", "Failed AOF checkpoints",
+                              m.aof_checkpoint_failures, MetricType::COUNTER, &resp->body());
+  }
 
   // Net metrics
   AppendMetricWithoutLabels("net_input_recv_total", "", conn_stats.io_read_cnt, MetricType::COUNTER,
@@ -859,18 +869,18 @@ void Metrics::Merge(const Metrics& src) {
   // implementations. If this fires, a field was added/removed - update Merge() and
   // InitFromThread().
   static_assert(
-      sizeof(Metrics) ==
-          sizeof(SliceEvents) + sizeof(std::vector<DbStats>) + sizeof(EngineShard::Stats) +
-              sizeof(facade::FacadeStats) + sizeof(TieredStats) + sizeof(SearchStats) +
-              sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
-              sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
-              sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
-              sizeof(absl::flat_hash_map<std::string, uint64_t>) +
-              sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
-              sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
-              sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
-              sizeof(TypeAttributedMemory) + sizeof(std::vector<std::pair<ShardId, AofStats>>) +
-              192,  // 22 scalar fields + 4-byte alignment padding
+      sizeof(Metrics) == sizeof(SliceEvents) + sizeof(std::vector<DbStats>) +
+                             sizeof(EngineShard::Stats) + sizeof(facade::FacadeStats) +
+                             sizeof(TieredStats) + sizeof(SearchStats) +
+                             sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
+                             sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
+                             sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
+                             sizeof(absl::flat_hash_map<std::string, uint64_t>) +
+                             sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
+                             sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
+                             sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
+                             sizeof(TypeAttributedMemory) + sizeof(AofStats) +
+                             192,  // 22 scalar fields + 4-byte alignment padding
       "Metrics size changed - update Merge() and InitFromThread()");
 
   // Per-db stats / events / small_string_bytes are merged element-wise.
@@ -923,8 +933,8 @@ void Metrics::Merge(const Metrics& src) {
   for (const auto& [k, v] : src.connections_lib_name_ver_map)
     connections_lib_name_ver_map[k] += v;
 
-  // Each thread holds at most its own shard's AOF stats.
-  aof_stats.insert(aof_stats.end(), src.aof_stats.begin(), src.aof_stats.end());
+  // Each thread holds at most its own shard's AOF stats; summed over shards.
+  aof_stats += src.aof_stats;
 
   if (src.cmd_call_stats.size() > cmd_call_stats.size())
     cmd_call_stats.resize(src.cmd_call_stats.size());
@@ -938,18 +948,18 @@ void Metrics::InitFromThread(Namespace* ns, const CommandRegistry* registry,
                              unsigned proactor_index, const MetricsCollectOpts& opts,
                              DflyCmd* dfly_cmd) {
   static_assert(
-      sizeof(Metrics) ==
-          sizeof(SliceEvents) + sizeof(std::vector<DbStats>) + sizeof(EngineShard::Stats) +
-              sizeof(facade::FacadeStats) + sizeof(TieredStats) + sizeof(SearchStats) +
-              sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
-              sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
-              sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
-              sizeof(absl::flat_hash_map<std::string, uint64_t>) +
-              sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
-              sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
-              sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
-              sizeof(TypeAttributedMemory) + sizeof(std::vector<std::pair<ShardId, AofStats>>) +
-              192,  // 22 scalar fields + 4-byte alignment padding
+      sizeof(Metrics) == sizeof(SliceEvents) + sizeof(std::vector<DbStats>) +
+                             sizeof(EngineShard::Stats) + sizeof(facade::FacadeStats) +
+                             sizeof(TieredStats) + sizeof(SearchStats) +
+                             sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
+                             sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
+                             sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
+                             sizeof(absl::flat_hash_map<std::string, uint64_t>) +
+                             sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
+                             sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
+                             sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
+                             sizeof(TypeAttributedMemory) + sizeof(AofStats) +
+                             192,  // 22 scalar fields + 4-byte alignment padding
       "Metrics size changed - update Merge() and InitFromThread()");
   EngineShard* shard = EngineShard::tlocal();
   ServerState* ss = ServerState::tlocal();
@@ -1000,7 +1010,7 @@ void Metrics::InitFromThread(Namespace* ns, const CommandRegistry* registry,
     }
 
     if (AofStreamer* streamer = shard->aof_streamer(); streamer)
-      aof_stats.emplace_back(shard->shard_id(), streamer->GetStats());
+      aof_stats = streamer->GetStats();
 
     if (opts.replication_memory)
       replication_stats = dfly_cmd->GetReplicationMemoryStats(shard);

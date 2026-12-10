@@ -310,13 +310,12 @@ async def test_deleted_base_refuses_start(df_factory: DflyInstanceFactory, tmp_p
 
 
 async def wait_log_written(client):
-    # So a kill loses nothing: every record is sealed and written. The buffered bytes, listed per
-    # shard, include the open block. redis-py parses one shard's value as an int, several as a list.
+    # So a kill loses nothing: every record is sealed and written. The buffered bytes, summed over
+    # shards, include the open block.
     async with async_timeout.timeout(10):
         while True:
             info = await client.info("persistence")
-            buffered = info["aof_buffered_bytes"]
-            if all(v == 0 for v in (buffered if isinstance(buffered, list) else [buffered])):
+            if info["aof_buffered_bytes"] == 0:
                 return
             await asyncio.sleep(0.05)
 
