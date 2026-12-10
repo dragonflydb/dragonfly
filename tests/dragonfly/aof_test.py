@@ -686,6 +686,10 @@ async def test_restart_while_rebasing_starts_empty(df_factory: DflyInstanceFacto
     assert (await client.info("persistence"))["aof_state"] == "rebasing"
     assert all((tmp_path / name).exists() for name in old_files)
 
+    # Appending is paused, so a write would be lost on the next restart: it is rejected.
+    with pytest.raises(redis.exceptions.ResponseError, match="AOF is rebasing"):
+        await client.set("lost", 1)
+
     # A full sync gives the node its base; only then do the old files go.
     master = df_factory.create(proactor_threads=2)
     await start_and_wait_available_async(master)
@@ -695,6 +699,10 @@ async def test_restart_while_rebasing_starts_empty(df_factory: DflyInstanceFacto
     assert "base dfs owned appendonly-base-1-summary.dfs\n" in read_manifest(tmp_path)
     assert not any((tmp_path / name).exists() for name in old_files)
     assert await client.get("new") == "1"
+
+    # The base committed, so a promoted node logs writes again.
+    await client.execute_command("REPLICAOF NO ONE")
+    assert await client.set("after", 1)
 
 
 # Release builds replay too fast to observe -LOADING.
