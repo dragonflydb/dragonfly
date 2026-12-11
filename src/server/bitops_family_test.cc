@@ -803,6 +803,30 @@ TEST_F(BitOpsFamilyTest, BitFieldOverflowUnderflow) {
               RespArray(ElementsAre(ArgType(RespExpr::NIL), ArgType(RespExpr::NIL))));
 }
 
+TEST_F(BitOpsFamilyTest, BitFieldUnsignedSatUnderflow) {
+  ASSERT_THAT(Run({"bitfield", "bf_underflow", "overflow", "sat", "incrby", "u16", "0", "-1"}),
+              RespElementsAre(IntArg(0)));
+  ASSERT_THAT(Run({"bitfield", "bf_underflow", "get", "u16", "0"}),
+              RespElementsAre(IntArg(0)));
+
+  Run({"bitfield", "bf_underflow", "set", "u8", "0", "5"});
+  ASSERT_THAT(Run({"bitfield", "bf_underflow", "overflow", "sat", "incrby", "u8", "0", "-10"}),
+              RespElementsAre(IntArg(0)));
+  ASSERT_THAT(Run({"bitfield", "bf_underflow", "get", "u8", "0"}),
+              RespElementsAre(IntArg(0)));
+
+  Run({"bitfield", "bf_underflow", "set", "u32", "0", "3"});
+  ASSERT_THAT(Run({"bitfield", "bf_underflow", "overflow", "sat", "incrby", "u32", "0", "-4"}),
+              RespElementsAre(IntArg(0)));
+  ASSERT_THAT(Run({"bitfield", "bf_underflow", "incrby", "u32", "0", "1"}),
+              RespElementsAre(IntArg(1)));
+
+  Run({"bitfield", "bf_wrap_underflow", "set", "u8", "0", "5"});
+  ASSERT_THAT(
+      Run({"bitfield", "bf_wrap_underflow", "overflow", "wrap", "incrby", "u8", "0", "-10"}),
+      RespElementsAre(IntArg(251)));
+}
+
 TEST_F(BitOpsFamilyTest, BitFieldOperations) {
   // alligned offset reads/writes unsigned
   Run({"bitfield", "foo", "set", "u32", "0", "0"});

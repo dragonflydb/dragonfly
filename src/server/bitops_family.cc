@@ -637,14 +637,16 @@ bool Overflow::UIntOverflow(int64_t incr, size_t total_bits, int64_t* value) con
   const uint64_t max = (1UL << total_bits) - 1;
 
   uint64_t incr_value = incr;
-  if (incr_value + *value > max) {
+  uint64_t result = incr_value + *value;
+  bool underflow = incr < 0 && incr < -*value;
+  if (underflow || result > max) {
     switch (type) {
       case Overflow::WRAP:
         // safe to do, won't overflow, both incr and value are <= than 2^63 - 1
-        *value = (incr_value + *value) & max;
+        *value = result & max;
         break;
       case Overflow::SAT:
-        *value = max;
+        *value = underflow ? 0 : max;
         break;
       case Overflow::FAIL:
         *value = 0;
@@ -653,7 +655,7 @@ bool Overflow::UIntOverflow(int64_t incr, size_t total_bits, int64_t* value) con
     return true;
   }
 
-  *value = incr_value + *value;
+  *value = result;
   return true;
 }
 
