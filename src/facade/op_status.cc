@@ -59,6 +59,8 @@ std::string_view StatusToMsg(OpStatus status) {
       return kTieredIoError;
     case OpStatus::BLOOM_FILTER_LOAD_IN_PROGRESS:
       return kBloomFilterLoadInProgress;
+    case OpStatus::BLOOM_FILTER_FULL:
+      return kBloomFilterFull;
     case OpStatus::CUCKOO_FILTER_FULL:
       return kCuckooFilterFull;
     case OpStatus::CUCKOO_FILTER_MAX_EXPANSIONS:
