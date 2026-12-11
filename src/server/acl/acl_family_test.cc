@@ -59,6 +59,27 @@ class AclFamilyTest : public BaseFamilyTest {
 
 TEST_F(AclFamilyTest, AclSetUser) {
   TestInitAclFam();
+  ASSERT_THAT(Run({"ACL", "SETUSER", "", "on"}), ErrArg("Usernames can't be empty"));
+  const std::pair<std::string_view, std::string_view> operands[] = {
+      {"", "Usernames"}, {"~", "key patterns"}, {"&", "channel patterns"}};
+  for (char byte : {' ', '\n', '\r', '\0'}) {
+    const std::string value = absl::StrCat("app:x", std::string(1, byte), "nopass");
+    for (const auto& [prefix, kind] : operands) {
+      ASSERT_THAT(
+          Run({"ACL", "SETUSER", prefix.empty() ? value : "worker",
+               prefix.empty() ? "on" : absl::StrCat(prefix, value)}),
+          ErrArg(absl::StrCat(kind, " can't contain spaces, line breaks or null characters")));
+      EXPECT_THAT(Run("ACL USERS").GetVec(), ElementsAre("default"));
+    }
+  }
+
+  ASSERT_EQ(Run("ACL SETUSER worker off %R~good &good +get"), "OK");
+  EXPECT_THAT(Run({"ACL", "SETUSER", "worker", "on", "nopass", "+@all", "~bad\npattern"}),
+              ErrArg("key patterns can't contain spaces, line breaks or null characters"));
+  EXPECT_THAT(Run("ACL LIST").GetVec(),
+              Contains("user worker off %R~good resetchannels &good -@all +get $all"));
+  ASSERT_THAT(Run("ACL DELUSER worker"), IntArg(1));
+
   auto resp = Run("ACL SETUSER");
   EXPECT_THAT(resp, ErrArg("ERR wrong number of arguments for 'acl setuser' command"));
 
@@ -1279,8 +1300,12 @@ TEST_F(AclFamilyTest, AclFileWhitespaceIsData) {
   EXPECT_THAT(Run("ACL LIST").GetVec(), Contains("user u on nopass ~f\t resetchannels +@all $all"));
 
   // ACL SAVE writes values verbatim: a tab inside one argument must not become a rule separator.
-  EXPECT_EQ(Run({"ACL", "SETUSER", "t", "on", ">MKPASS1", "+@all", "~a\tnopass", "~b\t~*"}), "OK");
-  const std::string rules = "user t on #5c2098a292be913 ~a\tnopass ~b\t~* resetchannels +@all $all";
+  EXPECT_EQ(Run({"ACL", "SETUSER", "t\t\"\\", "on", ">MKPASS1", "+@all", "~a\tnopass", "~b\t~*",
+                 "~quote\"\\", "&channel\t\"\\"}),
+            "OK");
+  const std::string rules =
+      "user t\t\"\\ on #5c2098a292be913 ~a\tnopass ~b\t~* ~quote\"\\ resetchannels &channel\t\"\\ "
+      "+@all $all";
   EXPECT_THAT(Run("ACL LIST").GetVec(), Contains(rules));
   EXPECT_EQ(Run("ACL SAVE"), "OK");
   EXPECT_EQ(Run("ACL LOAD"), "OK");
@@ -1295,6 +1320,11 @@ TEST_F(AclFamilyTest, AclLoadErrorNamesLine) {
   const std::pair<std::string, std::string> cases[] = {
       {"user ok on nopass +@all\n\nuser bad on nopass +@nope\n", "line 3: Unrecognized parameter"},
       {"user ok on nopass +@all\nnot a user line\n", "line 2: expected USER <name> <rule>"},
+      {"user ok on nopass +@all\nuser bad\rname on nopass\n",
+       "line 2: Usernames can't contain spaces, line breaks or null characters"},
+      {"user ok on nopass +@all\nuser bad on ~app:x" + std::string(1, '\0') + "nopass +get\n",
+       "line 2: Error in ACL SETUSER modifier: key patterns can't contain spaces, line breaks or "
+       "null characters"},
       {"user u on #abc +@all\n", bad_hash},
       {"user u on #abcd +@all\n", bad_hash},
       {"user u on #" + std::string(64, 'x') + " +@all\n", bad_hash},
@@ -1366,6 +1396,9 @@ TEST_F(AclFamilyTest, InitExitsOnBrokenAclFile) {
   WriteAclFile("user u on nopass +@nope\n");
   EXPECT_EXIT(TestInitAclFam(), ExitedWithCode(1),
               "Could not load the acl file .* line 1: Unrecognized parameter");
+  WriteAclFile("user u on ~app:x\rnopass +get\n");
+  EXPECT_EXIT(TestInitAclFam(), ExitedWithCode(1),
+              "Could not load the acl file .* line 1: Error in ACL SETUSER modifier: key patterns");
 }
 
 }  // namespace dfly
