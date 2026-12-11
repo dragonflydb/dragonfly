@@ -18,8 +18,8 @@ maintainers = [
 
 [tool.poetry.dependencies]
 python = "^3.10"
-redis = ">=5"
-fakeredis = { version = "^2.26.1", extras = ["json", "bf", "cf", "lua"] }
+redis = ">=8.1"
+fakeredis = { version = "^2.41.0", extras = ["json", "bf", "cf", "lua", "probabilistic", "valkey"] }
 hypothesis = "^6.111"
 pytest = "^9.0.3"
 pytest-timeout = "^2.3.1"
@@ -32,13 +32,17 @@ pytest-html = "^4.1"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
-    "fake: run tests only with fake redis",
-    "real: run tests with a locally running real Redis server",
+    "fake: select the fakeredis fixture variants",
+    "fake_only: restrict a single test to the fakeredis fixture variants, skipping its real-server params",
+    "real: select the real-server fixture variants (requires a server on localhost:6380)",
     "disconnected",
-    "min_server",
-    "max_server",
+    "supported_server_versions",
     "decode_responses",
     "unsupported_server_types",
+    "resp2_only: run tests only with RESP2",
+    "resp3_only: run tests only with RESP3",
+    "load_lua_modules: run tests that load Lua modules",
+    "tcp_server: run tests against a TCP server",
 ]
 asyncio_mode = "strict"
 generate_report_on_test = true
@@ -46,4 +50,7 @@ render_collapsed = "failed,error"
 addopts = [
     "--self-contained-html",
     "--import-mode=importlib",
+    # Not under test/: Ubuntu's Python ships a stdlib `test` package, which hides ours when pytest
+    # loads a -p plugin, before it collects anything.
+    "-p", "dragonfly_skips",
 ]

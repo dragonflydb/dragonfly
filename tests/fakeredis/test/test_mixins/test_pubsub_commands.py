@@ -3,24 +3,27 @@ import time
 import uuid
 from queue import Queue
 from time import sleep
-from typing import Optional, Dict, Any
+from typing import Any
 
 import pytest
 import redis
+import valkey
 from redis.client import PubSub
 
+import fakeredis
+from fakeredis._typing import ClientType
+
 from .. import testtools
+from ..testtools import resp_conversion
 
 
 def wait_for_message(
-    pubsub: PubSub, timeout=0.5, ignore_subscribe_messages=False
-) -> Optional[Dict[str, Any]]:
+    pubsub: PubSub, timeout: float = 0.5, ignore_subscribe_messages: bool = False
+) -> dict[str, Any] | None:
     now = time.time()
     timeout = now + timeout
     while now < timeout:
-        message = pubsub.get_message(
-            ignore_subscribe_messages=ignore_subscribe_messages
-        )
+        message = pubsub.get_message(ignore_subscribe_messages=ignore_subscribe_messages)
         if message is not None:
             return message
         time.sleep(0.01)
@@ -28,7 +31,7 @@ def wait_for_message(
     return None
 
 
-def make_message(_type, channel, data, pattern=None):
+def make_message(_type: str, channel: str | None, data: Any, pattern: str | None = None):
     return {
         "type": _type,
         "pattern": pattern and pattern.encode("utf-8") or None,
@@ -37,27 +40,22 @@ def make_message(_type, channel, data, pattern=None):
     }
 
 
-def test_ping_pubsub(r: redis.Redis):
+def test_ping_pubsub(r: ClientType):
     p = r.pubsub()
     p.subscribe("channel")
     p.parse_response()  # Consume the subscribe command reply
     p.ping()
-    assert p.parse_response() == [b"pong", b""]
+    assert p.parse_response() == resp_conversion(r, b"PONG", [b"pong", b""])
     p.ping("test")
-    assert p.parse_response() == [b"pong", b"test"]
+    assert p.parse_response() == resp_conversion(r, b"test", [b"pong", b"test"])
 
 
 @pytest.mark.slow
-def test_pubsub_subscribe(r: redis.Redis):
+def test_pubsub_subscribe(r: ClientType):
     pubsub = r.pubsub()
     pubsub.subscribe("channel")
     sleep(1)
-    expected_message = {
-        "type": "subscribe",
-        "pattern": None,
-        "channel": b"channel",
-        "data": 1,
-    }
+    expected_message = {"type": "subscribe", "pattern": None, "channel": b"channel", "data": 1}
     message = pubsub.get_message()
     keys = list(pubsub.channels.keys())
 
@@ -70,7 +68,7 @@ def test_pubsub_subscribe(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_numpat(r: redis.Redis):
+def test_pubsub_numpat(r: ClientType):
     p = r.pubsub()
     p.psubscribe("*oo", "*ar", "b*z")
     for i in range(3):
@@ -79,16 +77,11 @@ def test_pubsub_numpat(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_psubscribe(r: redis.Redis):
+def test_pubsub_psubscribe(r: ClientType):
     pubsub = r.pubsub()
     pubsub.psubscribe("channel.*")
     sleep(1)
-    expected_message = {
-        "type": "psubscribe",
-        "pattern": None,
-        "channel": b"channel.*",
-        "data": 1,
-    }
+    expected_message = {"type": "psubscribe", "pattern": None, "channel": b"channel.*", "data": 1}
 
     message = pubsub.get_message()
     keys = list(pubsub.patterns.keys())
@@ -97,16 +90,11 @@ def test_pubsub_psubscribe(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_unsubscribe(r: redis.Redis):
+def test_pubsub_unsubscribe(r: ClientType):
     pubsub = r.pubsub()
     pubsub.subscribe("channel-1", "channel-2", "channel-3")
     sleep(1)
-    expected_message = {
-        "type": "unsubscribe",
-        "pattern": None,
-        "channel": b"channel-1",
-        "data": 2,
-    }
+    expected_message = {"type": "unsubscribe", "pattern": None, "channel": b"channel-1", "data": 2}
     pubsub.get_message()
     pubsub.get_message()
     pubsub.get_message()
@@ -130,7 +118,7 @@ def test_pubsub_unsubscribe(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_punsubscribe(r: redis.Redis):
+def test_pubsub_punsubscribe(r: ClientType):
     pubsub = r.pubsub()
     pubsub.psubscribe("channel-1.*", "channel-2.*", "channel-3.*")
     sleep(1)
@@ -162,12 +150,10 @@ def test_pubsub_punsubscribe(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_listen(r: redis.Redis):
-    def _listen(pubsub, q):
-        count = 0
-        for message in pubsub.listen():
+def test_pubsub_listen(r: ClientType):
+    def _listen(pubsub: PubSub, q: Queue):
+        for count, message in enumerate(pubsub.listen(), start=1):
             q.put(message)
-            count += 1
             if count == 4:
                 pubsub.close()
 
@@ -200,8 +186,8 @@ def test_pubsub_listen(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_listen_handler(r: redis.Redis):
-    def _handler(message):
+def test_pubsub_listen_handler(r: ClientType):
+    def _handler(message: dict[str, Any]):
         calls.append(message)
 
     channel = "ch1"
@@ -226,22 +212,15 @@ def test_pubsub_listen_handler(r: redis.Redis):
     calls.sort(key=lambda call: call["type"])
     assert calls == [
         {"pattern": None, "channel": b"ch1", "data": b"hello world", "type": "message"},
-        {
-            "pattern": b"ch?",
-            "channel": b"ch1",
-            "data": b"hello world",
-            "type": "pmessage",
-        },
+        {"pattern": b"ch?", "channel": b"ch1", "data": b"hello world", "type": "pmessage"},
     ]
 
 
 @pytest.mark.slow
-def test_pubsub_ignore_sub_messages_listen(r: redis.Redis):
-    def _listen(pubsub, q):
-        count = 0
-        for message in pubsub.listen():
+def test_pubsub_ignore_sub_messages_listen(r: ClientType):
+    def _listen(pubsub: PubSub, q: Queue):
+        for count, message in enumerate(pubsub.listen(), start=1):
             q.put(message)
-            count += 1
             if count == 4:
                 pubsub.close()
 
@@ -278,8 +257,8 @@ def test_pubsub_ignore_sub_messages_listen(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_binary(r: redis.Redis):
-    def _listen(pubsub, q):
+def test_pubsub_binary(r: ClientType):
+    def _listen(pubsub: PubSub, q: Queue):
         for message in pubsub.listen():
             q.put(message)
             pubsub.close()
@@ -300,7 +279,7 @@ def test_pubsub_binary(r: redis.Redis):
 
 
 @pytest.mark.slow
-def test_pubsub_run_in_thread(r: redis.Redis):
+def test_pubsub_run_in_thread(r: ClientType):
     q = Queue()
 
     pubsub = r.pubsub()
@@ -322,22 +301,24 @@ def test_pubsub_run_in_thread(r: redis.Redis):
     assert not pubsub_thread.is_alive()
 
     pubsub.subscribe(channel=None)
-    with pytest.raises(redis.exceptions.PubSubError):
+    with pytest.raises(Exception) as ctx:
         pubsub_thread = pubsub.run_in_thread()
 
+    assert isinstance(ctx.value, (redis.exceptions.PubSubError, valkey.PubSubError))
     pubsub.unsubscribe("channel")
 
     pubsub.psubscribe(channel=None)
-    with pytest.raises(redis.exceptions.PubSubError):
+    with pytest.raises(Exception) as ctx:
         pubsub_thread = pubsub.run_in_thread()
+
+    assert isinstance(ctx.value, (redis.exceptions.PubSubError, valkey.PubSubError))
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize(
-    "timeout_value",
-    [1, pytest.param(None, marks=testtools.run_test_if_redispy_ver("gte", "3.2"))],
+    "timeout_value", [1, pytest.param(None, marks=testtools.run_test_if_redispy_ver("gte", "3.2"))]
 )
-def test_pubsub_timeout(r, timeout_value):
+def test_pubsub_timeout(r: ClientType, timeout_value: int | None):
     def publish():
         sleep(0.1)
         r.publish("channel", "hello")
@@ -348,12 +329,7 @@ def test_pubsub_timeout(r, timeout_value):
     publish_thread = threading.Thread(target=publish)
     publish_thread.start()
     message = p.get_message(timeout=timeout_value)
-    assert message == {
-        "type": "message",
-        "pattern": None,
-        "channel": b"channel",
-        "data": b"hello",
-    }
+    assert message == {"type": "message", "pattern": None, "channel": b"channel", "data": b"hello"}
     publish_thread.join()
 
     if timeout_value is not None:
@@ -362,14 +338,25 @@ def test_pubsub_timeout(r, timeout_value):
         assert message is None
 
 
-def test_pubsub_channels(r: redis.Redis):
+@pytest.mark.fake
+def test_socket_cleanup_pubsub(fake_server: fakeredis.FakeServer):
+    r1 = fakeredis.FakeStrictRedis(server=fake_server)
+    r2 = fakeredis.FakeStrictRedis(server=fake_server)
+    ps = r1.pubsub()
+    with ps:
+        ps.subscribe("test")
+        ps.psubscribe("test*")
+    r2.publish("test", "foo")
+
+
+def test_pubsub_channels(r: ClientType):
     p = r.pubsub()
     p.subscribe("foo", "bar", "baz", "test")
     expected = {b"foo", b"bar", b"baz", b"test"}
     assert set(r.pubsub_channels()) == expected
 
 
-def test_pubsub_channels_pattern(r: redis.Redis):
+def test_pubsub_channels_pattern(r: ClientType):
     p = r.pubsub()
     p.subscribe("foo", "bar", "baz", "test")
     assert set(r.pubsub_channels("b*")) == {
@@ -378,59 +365,35 @@ def test_pubsub_channels_pattern(r: redis.Redis):
     }
 
 
-def test_pubsub_no_subcommands(r: redis.Redis):
-    with pytest.raises(redis.ResponseError):
+def test_pubsub_no_subcommands(r: ClientType):
+    with pytest.raises(Exception) as ctx:
         testtools.raw_command(r, "PUBSUB")
 
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
 
-@pytest.mark.min_server("7")
-@pytest.mark.max_server("7")
-def test_pubsub_help_redis7(r: redis.Redis):
+
+@pytest.mark.supported_server_versions(min_redis_ver="7.1")
+@pytest.mark.unsupported_server_types("dragonfly")  # dragonfly ships its own help text
+def test_pubsub_help_redis71(r: ClientType):
     assert testtools.raw_command(r, "PUBSUB HELP") == [
         b"PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         b"CHANNELS [<pattern>]",
-        b"    Return the currently active channels matching a <pattern> (default: '*')"
-        b".",
+        b"    Return the currently active channels matching a <pattern> (default: '*').",
         b"NUMPAT",
         b"    Return number of subscriptions to patterns.",
         b"NUMSUB [<channel> ...]",
         b"    Return the number of subscribers for the specified channels, excluding",
         b"    pattern subscriptions(default: no channels).",
         b"SHARDCHANNELS [<pattern>]",
-        b"    Return the currently active shard level channels matching a <pattern> (d"
-        b"efault: '*').",
+        b"    Return the currently active shard level channels matching a <pattern> (default: '*').",
         b"SHARDNUMSUB [<shardchannel> ...]",
-        b"    Return the number of subscribers for the specified shard level channel(s"
-        b")",
-        b"HELP",
-        b"    Prints this help.",
-    ]
-
-
-@pytest.mark.min_server("7.1")
-def test_pubsub_help_redis71(r: redis.Redis):
-    assert testtools.raw_command(r, "PUBSUB HELP") == [
-        b"PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        b"CHANNELS [<pattern>]",
-        b"    Return the currently active channels matching a <pattern> (default: '*')"
-        b".",
-        b"NUMPAT",
-        b"    Return number of subscriptions to patterns.",
-        b"NUMSUB [<channel> ...]",
-        b"    Return the number of subscribers for the specified channels, excluding",
-        b"    pattern subscriptions(default: no channels).",
-        b"SHARDCHANNELS [<pattern>]",
-        b"    Return the currently active shard level channels matching a <pattern> (d"
-        b"efault: '*').",
-        b"SHARDNUMSUB [<shardchannel> ...]",
-        b"    Return the number of subscribers for the specified shard level channel(s"
-        b")",
+        b"    Return the number of subscribers for the specified shard level channel(s)",
         b"HELP",
         b"    Print this help.",
     ]
 
 
-def test_pubsub_numsub(r: redis.Redis):
+def test_pubsub_numsub(r: ClientType):
     a = uuid.uuid4().hex
     b = uuid.uuid4().hex
     c = uuid.uuid4().hex
@@ -449,24 +412,31 @@ def test_pubsub_numsub(r: redis.Redis):
     assert r.pubsub_numsub(a, "non-existing") == [(a.encode(), 2), (b"non-existing", 0)]
 
 
-@pytest.mark.min_server("7")
+@pytest.mark.supported_server_versions(min_redis_ver="7")
 @testtools.run_test_if_redispy_ver("gte", "5.0.0rc2")
-@pytest.mark.unsupported_server_types("dragonfly")
-def test_published_message_to_shard_channel(r: redis.Redis):
+def test_published_message_to_shard_channel(r: ClientType):
+    # A unique channel, and an explicit close: dragonfly serves shard and plain channels from one namespace, so any
+    # subscriber another test left on a shared name would be counted by SPUBLISH here.
+    channel = f"shard-{uuid.uuid4().hex}"
     p = r.pubsub()
-    p.ssubscribe("foo")
-    assert wait_for_message(p) == make_message("ssubscribe", "foo", 1)
-    assert r.spublish("foo", "test message") == 1
+    try:
+        p.ssubscribe(channel)
+        assert wait_for_message(p) == make_message("ssubscribe", channel, 1)
+        assert r.spublish(channel, "test message") == 1
 
-    message = wait_for_message(p)
-    assert isinstance(message, dict)
-    assert message == make_message("smessage", "foo", "test message")
+        message = wait_for_message(p)
+        assert isinstance(message, dict)
+        assert message == make_message("smessage", channel, "test message")
+    finally:
+        p.close()
 
 
-@pytest.mark.min_server("7")
-@testtools.run_test_if_redispy_ver("gte", "5.0.0")
+# Dragonfly confirms SUNSUBSCRIBE with a plain "unsubscribe", so redis-py never clears its shard_channels bookkeeping
+# and `subscribed` stays True. See test_dragonfly for that behaviour.
 @pytest.mark.unsupported_server_types("dragonfly")
-def test_subscribe_property_with_shard_channels_cluster(r: redis.Redis):
+@pytest.mark.supported_server_versions(min_redis_ver="7")
+@testtools.run_test_if_redispy_ver("gte", "5.0.0rc2")
+def test_subscribe_property_with_shard_channels_cluster(r: ClientType):
     p = r.pubsub()
     keys = ["foo", "bar", "uni" + chr(4456) + "code"]
     assert p.subscribed is False
@@ -510,10 +480,10 @@ def test_subscribe_property_with_shard_channels_cluster(r: redis.Redis):
     assert p.subscribed is False
 
 
-@pytest.mark.min_server("7")
+@pytest.mark.unsupported_server_types("dragonfly")  # PUBSUB SHARD* needs cluster mode
+@pytest.mark.supported_server_versions(min_redis_ver="7")
 @testtools.run_test_if_redispy_ver("gte", "5.0.0")
-@pytest.mark.unsupported_server_types("dragonfly")
-def test_pubsub_shardnumsub(r: redis.Redis):
+def test_pubsub_shardnumsub(r: ClientType):
     channels = {b"foo", b"bar", b"baz"}
     p1 = r.pubsub()
     p1.ssubscribe(*channels)
@@ -531,13 +501,13 @@ def test_pubsub_shardnumsub(r: redis.Redis):
     assert r.pubsub_shardnumsub("foo", "bar", "baz", target_nodes="all") == channels
 
 
-@pytest.mark.min_server("7")
+@pytest.mark.unsupported_server_types("dragonfly")  # PUBSUB SHARD* needs cluster mode
+@pytest.mark.supported_server_versions(min_redis_ver="7")
 @testtools.run_test_if_redispy_ver("gte", "5.0.0rc2")
-@pytest.mark.unsupported_server_types("dragonfly")
-def test_pubsub_shardchannels(r: redis.Redis):
+def test_pubsub_shardchannels(r: ClientType):
     p = r.pubsub()
     p.ssubscribe("foo", "bar", "baz", "quux")
     for i in range(4):
         assert wait_for_message(p)["type"] == "ssubscribe"
     expected = [b"bar", b"baz", b"foo", b"quux"]
-    assert all([channel in r.pubsub_shardchannels() for channel in expected])
+    assert all(channel in r.pubsub_shardchannels() for channel in expected)
