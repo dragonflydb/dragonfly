@@ -286,6 +286,251 @@ async def test_cluster_migration_cancel(df_factory: DflyInstanceFactory):
         assert str(i) == await nodes[1].client.get(f"{{key50}}:{i}")
 
 
+MIGRATION_VMODULE = "outgoing_slot_migration=2,cluster_family=2,incoming_slot_migration=2"
+
+
+async def get_migration_states(admin_client, node_id):
+    states = await admin_client.execute_command("DFLYCLUSTER", "SLOT-MIGRATION-STATUS", node_id)
+    return [state[2] for state in states]
+
+
+async def assert_migration_states(nodes, state):
+    """Check the state of the migration from nodes[0] to nodes[1] on both nodes."""
+    assert [state] == await get_migration_states(nodes[0].admin_client, nodes[1].id)
+    assert [state] == await get_migration_states(nodes[1].admin_client, nodes[0].id)
+
+
+async def populate_slot_6686(nodes, size):
+    """Give nodes[0] the slots 0-8000 and fill slot 6686 with `size` keys."""
+    nodes[0].slots = [(0, 8000)]
+    nodes[1].slots = [(8001, 16383)]
+    await apply_config(nodes)
+    await nodes[0].client.execute_command("DEBUG", "POPULATE", size, "{key50}", 10)
+    assert [size, 0] == [await node.client.dbsize() for node in nodes]
+
+
+@dfly_args({"proactor_threads": 4, "cluster_mode": "yes"})
+async def test_migration_created_paused(df_factory: DflyInstanceFactory):
+    """A migration created paused moves nothing until it's resumed, and pausing a finished
+    migration keeps it finished, so its slots can still be moved to the target."""
+    instances, nodes = await create_cluster(df_factory, 2, vmodule=MIGRATION_VMODULE)
+    SIZE = 10_000
+    await populate_slot_6686(nodes, SIZE)
+    capture = await DebugPopulateSeeder.capture(nodes[0].client)
+
+    nodes[0].migrations = [
+        MigrationInfo(
+            "127.0.0.1", instances[1].admin_port, [(6000, 8000)], nodes[1].id, paused=True
+        )
+    ]
+    await apply_config(nodes)
+    await wait_for_status(nodes[0].admin_client, nodes[1].id, "PAUSED")
+    await wait_for_status(nodes[1].admin_client, nodes[0].id, "PAUSED")
+
+    await asyncio.sleep(1)
+    await assert_migration_states(nodes, "PAUSED")
+    assert [SIZE, 0] == [await node.client.dbsize() for node in nodes]
+
+    logging.debug("Resuming migration")
+    nodes[0].migrations[0].paused = False
+    await apply_config(nodes)
+    await wait_for_status(nodes[0].admin_client, nodes[1].id, "FINISHED")
+    await wait_for_status(nodes[1].admin_client, nodes[0].id, "FINISHED")
+
+    logging.debug("Pausing finished migration")
+    nodes[0].migrations[0].paused = True
+    await apply_config(nodes)
+    await assert_migration_states(nodes, "FINISHED")
+
+    await finalize_migration(nodes, 0, 1, [(0, 5999)], [(6000, 16383)])
+    assert capture == await DebugPopulateSeeder.capture(nodes[1].client)
+
+    @assert_eventually
+    async def source_flushed():
+        assert 0 == await nodes[0].client.dbsize()
+
+    await source_flushed()
+
+
+@pytest.mark.parametrize("target_first", [False, True], ids=["source_first", "target_first"])
+@dfly_args(
+    {
+        "proactor_threads": 4,
+        "cluster_mode": "yes",
+        # Sleep after every serialized bucket to keep the migration in the snapshot phase.
+        "migration_buckets_serialization_threshold": 1,
+        "migration_buckets_sleep_usec": 10_000,
+    }
+)
+async def test_migration_pause_during_sync(df_factory: DflyInstanceFactory, target_first):
+    """Cancel a migration in progress without moving the data back: pause it on all nodes, wait
+    until it reports PAUSED and remove it. The nodes may get the config in any order, and either
+    of them tells the outcome. The source keeps all keys, and the target keeps the partially
+    received ones until the migration is removed."""
+    instances, nodes = await create_cluster(df_factory, 2, vmodule=MIGRATION_VMODULE)
+    SIZE = 5000
+    await populate_slot_6686(nodes, SIZE)
+
+    nodes[0].migrations = [
+        MigrationInfo("127.0.0.1", instances[1].admin_port, [(6000, 8000)], nodes[1].id)
+    ]
+    await apply_config(nodes)
+
+    @assert_eventually
+    async def target_got_data():
+        assert 0 < await nodes[1].client.dbsize()
+
+    await target_got_data()
+    await assert_migration_states(nodes, "SYNC")
+
+    logging.debug("Pausing migration")
+    nodes[0].migrations[0].paused = True
+    config = json.dumps(generate_config(nodes))
+    # Push the config to one node after the other to control the order, and poll the first one.
+    first, second = (nodes[1], nodes[0]) if target_first else nodes
+    await push_config(config, [first.admin_client])
+    if target_first:
+        # The paused target stops the attempt, and the source waits to retry it.
+        await wait_for_status(nodes[0].admin_client, nodes[1].id, "CONNECTING")
+    await push_config(config, [second.admin_client])
+    await wait_for_status(first.admin_client, second.id, "PAUSED")
+    await assert_migration_states(nodes, "PAUSED")
+
+    # The migration is frozen: the source still owns the slots and the paused target refuses to
+    # restart it, so it keeps the received data.
+    partial_size = await nodes[1].client.dbsize()
+    assert 0 < partial_size < SIZE
+    await asyncio.sleep(1)
+    await assert_migration_states(nodes, "PAUSED")
+    assert partial_size == await nodes[1].client.dbsize()
+    assert await nodes[0].client.set("{key50}:new", "new")
+    # The source paused before it retried, so it didn't record the attempt the target stopped.
+    for node in nodes:
+        assert 0 == (await node.client.info("CLUSTER"))["migration_errors_total"]
+
+    logging.debug("Cancelling migration")
+    nodes[0].migrations = []
+    await apply_config(nodes)
+
+    @assert_eventually
+    async def target_flushed():
+        assert 0 == await nodes[1].client.dbsize()
+
+    await target_flushed()
+    await check_for_no_state_status([node.admin_client for node in nodes])
+    assert SIZE + 1 == await nodes[0].client.dbsize()
+    assert "new" == await nodes[0].client.get("{key50}:new")
+
+
+@dfly_args({"proactor_threads": 4, "cluster_mode": "yes"})
+async def test_migration_pause_during_finalization(df_factory: DflyInstanceFactory):
+    """The target may finish a migration once the source starts finalizing it, so the source
+    reports PAUSED only after the target refuses to finish. A resumed migration restarts and
+    moves also the keys written while it was paused."""
+    instances, nodes = await create_cluster(df_factory, 2, vmodule=MIGRATION_VMODULE)
+    SIZE = 1000
+    await populate_slot_6686(nodes, SIZE)
+
+    # The data fits into the socket buffers, so the source sends all of it at once and waits in
+    # the finalization for the target, which applies the data very slowly.
+    await nodes[1].admin_client.config_set("slot_migration_throttle_us", 1_000_000)
+    nodes[0].migrations = [
+        MigrationInfo("127.0.0.1", instances[1].admin_port, [(6000, 8000)], nodes[1].id)
+    ]
+    await apply_config(nodes)
+    await wait_for_status(nodes[1].admin_client, nodes[0].id, "SYNC")
+    await asyncio.sleep(1)
+
+    logging.debug("Pausing migration")
+    nodes[0].migrations[0].paused = True
+    config = json.dumps(generate_config(nodes))
+    # The config reaches the source before the target, which could still finish the migration.
+    await push_config(config, [nodes[0].admin_client])
+    await asyncio.sleep(0.5)
+    await assert_migration_states(nodes, "SYNC")
+
+    await push_config(config, [nodes[1].admin_client])
+    await wait_for_status(nodes[1].admin_client, nodes[0].id, "PAUSED")
+    await wait_for_status(nodes[0].admin_client, nodes[1].id, "PAUSED")
+    for node in nodes:
+        assert 0 == (await node.client.info("CLUSTER"))["migration_errors_total"]
+    assert await nodes[0].client.set("{key50}:new", "new")
+    capture = await DebugPopulateSeeder.capture(nodes[0].client)
+
+    logging.debug("Resuming migration")
+    await nodes[1].admin_client.config_set("slot_migration_throttle_us", 0)
+    nodes[0].migrations[0].paused = False
+    await apply_config(nodes)
+    await wait_for_status(nodes[0].admin_client, nodes[1].id, "FINISHED")
+    await wait_for_status(nodes[1].admin_client, nodes[0].id, "FINISHED")
+
+    await finalize_migration(nodes, 0, 1, [(0, 5999)], [(6000, 16383)])
+    assert SIZE + 1 == await nodes[1].client.dbsize()
+    assert capture == await DebugPopulateSeeder.capture(nodes[1].client)
+
+
+@dfly_args(
+    {
+        "proactor_threads": 4,
+        "cluster_mode": "yes",
+        # Wait for the running commands as long as the test holds them.
+        "pause_wait_timeout": 60,
+    }
+)
+async def test_migration_pause_resume_before_finalization(df_factory: DflyInstanceFactory):
+    """A migration paused and resumed while the source pauses the writes to finalize it must
+    restart, because finalizing the stopped attempt never succeeds and keeps the writes paused."""
+    instances, nodes = await create_cluster(df_factory, 2, vmodule=MIGRATION_VMODULE)
+    SIZE = 1000
+    await populate_slot_6686(nodes, SIZE)
+    capture = await DebugPopulateSeeder.capture(nodes[0].client)
+
+    # The finalization pauses the writes and waits for the running commands. A GET of a big value
+    # whose reply isn't read keeps running, so it holds the finalization there.
+    await nodes[0].client.execute_command("DEBUG", "POPULATE", 1, "big", 64 << 20, "SLOTS", 0, 0)
+    [big_key] = await nodes[0].client.keys("big*")
+    reader, writer = await asyncio.open_connection("127.0.0.1", instances[0].port)
+    writer.write(f"GET {big_key}\r\n".encode())
+    await writer.drain()
+    await reader.readexactly(1024)
+
+    nodes[0].migrations = [
+        MigrationInfo("127.0.0.1", instances[1].admin_port, [(6000, 8000)], nodes[1].id)
+    ]
+    await apply_config(nodes)
+
+    @assert_eventually(timeout=30)
+    async def writes_paused():
+        probe = instances[0].client()
+        try:
+            # The key belongs to a slot that isn't migrated.
+            await asyncio.wait_for(probe.set("probe", "1"), 1)
+        except asyncio.TimeoutError:
+            return
+        finally:
+            await probe.aclose()
+        assert False, "the writes aren't paused yet"
+
+    await writes_paused()
+
+    # Only the source is updated, because the race is there: the migration is resumed before the
+    # finalization notices that it was paused.
+    logging.debug("Pausing and resuming migration")
+    nodes[0].migrations[0].paused = True
+    await push_config(json.dumps(generate_config(nodes)), [nodes[0].admin_client])
+    assert ["PAUSED"] == await get_migration_states(nodes[0].admin_client, nodes[1].id)
+    nodes[0].migrations[0].paused = False
+    await push_config(json.dumps(generate_config(nodes)), [nodes[0].admin_client])
+
+    writer.close()
+    await wait_for_status(nodes[0].admin_client, nodes[1].id, "FINISHED", timeout=20)
+    await wait_for_status(nodes[1].admin_client, nodes[0].id, "FINISHED")
+    assert 0 == (await nodes[0].client.info("CLUSTER"))["migration_errors_total"]
+
+    await finalize_migration(nodes, 0, 1, [(0, 5999)], [(6000, 16383)])
+    assert capture == await DebugPopulateSeeder.capture(nodes[1].client)
+
+
 @dfly_args({"proactor_threads": 2, "cluster_mode": "yes"})
 @pytest.mark.opt_only
 @pytest.mark.exclude_epoll

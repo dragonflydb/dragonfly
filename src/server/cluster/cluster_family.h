@@ -122,8 +122,10 @@ class ClusterFamily {
   [[nodiscard]] PreparedToRemoveOutgoingMigrations TakeOutOutgoingMigrations(
       std::shared_ptr<ClusterConfig> new_config, std::shared_ptr<ClusterConfig> old_config)
       ABSL_LOCKS_EXCLUDED(migration_mu_);
-  // Returns non-owned slot ranges from removed migrations for the caller to flush.
-  SlotRanges RemoveIncomingMigrations(const std::vector<MigrationInfo>& migrations)
+  // Returns the slot ranges of removed migrations that `owned_slots` lacks, for the caller to
+  // flush.
+  SlotRanges RemoveIncomingMigrations(const std::vector<MigrationInfo>& migrations,
+                                      const SlotSet& owned_slots)
       ABSL_LOCKS_EXCLUDED(migration_mu_);
 
   mutable util::fb2::Mutex migration_mu_;  // guard migrations operations

@@ -8,6 +8,7 @@
 
 #include <jsoncons/json.hpp>
 
+#include "absl/strings/substitute.h"
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "server/test_utils.h"
@@ -552,6 +553,52 @@ TEST_F(ClusterConfigTest, ConfigSetMigrations) {
   EXPECT_TRUE(config5->GetNewIncomingMigrations(config2).empty());
   EXPECT_TRUE(config5->GetFinishedOutgoingMigrations(config2).empty());
   EXPECT_TRUE(config5->GetNewOutgoingMigrations(config2).empty());
+}
+
+TEST_F(ClusterConfigTest, ConfigPausedMigrations) {
+  constexpr string_view kConfig = R"json(
+  [
+    {
+      "slot_ranges": [ { "start": 0, "end": 8000 } ],
+      "master": { "id": "id0", "ip": "localhost", "port": 3000 },
+      "replicas": [],
+      "migrations": [{ "slot_ranges": [ { "start": 7000, "end": 8000 } ]
+                     , "ip": "127.0.0.1", "port" : 9001, "node_id": "id1" $0 }]
+    },
+    {
+      "slot_ranges": [ { "start": 8001, "end": 16383 } ],
+      "master": { "id": "id1", "ip": "localhost", "port": 3001 },
+      "replicas": []
+    }
+  ])json";
+  auto create = [&](string_view my_id, string_view paused_field) {
+    return ClusterConfig::CreateFromConfig(my_id, absl::Substitute(kConfig, paused_field));
+  };
+
+  // The flag is optional, so configs without it keep migrations running.
+  auto running_src = create("id0", "");
+  auto running_dst = create("id1", "");
+  ASSERT_TRUE(running_src && running_dst);
+  EXPECT_FALSE(running_src->GetOutgoingMigrations().at(0).paused);
+  EXPECT_FALSE(running_dst->GetIncomingMigrations().at(0).paused);
+  EXPECT_EQ(create("id0", R"(, "paused": false)")->GetConfig(), running_src->GetConfig());
+  EXPECT_EQ(create("id0", R"(, "paused": null)")->GetConfig(), running_src->GetConfig());
+
+  auto paused_src = create("id0", R"(, "paused": true)");
+  auto paused_dst = create("id1", R"(, "paused": true)");
+  ASSERT_TRUE(paused_src && paused_dst);
+  EXPECT_TRUE(paused_src->GetOutgoingMigrations().at(0).paused);
+  EXPECT_TRUE(paused_dst->GetIncomingMigrations().at(0).paused);
+
+  // Pausing changes the config but neither starts nor removes a migration.
+  EXPECT_NE(paused_src->GetConfig(), running_src->GetConfig());
+  EXPECT_TRUE(paused_src->GetNewOutgoingMigrations(running_src).empty());
+  EXPECT_TRUE(paused_src->GetFinishedOutgoingMigrations(running_src).empty());
+  EXPECT_TRUE(paused_dst->GetNewIncomingMigrations(running_dst).empty());
+  EXPECT_TRUE(paused_dst->GetFinishedIncomingMigrations(running_dst).empty());
+
+  EXPECT_EQ(create("id0", R"(, "paused": "true")"), nullptr);
+  EXPECT_EQ(create("id0", R"(, "paused": 1)"), nullptr);
 }
 
 TEST_F(ClusterConfigTest, InvalidConfigMigrationsWithoutIP) {
