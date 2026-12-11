@@ -170,15 +170,6 @@ class AofStreamer : public journal::JournalConsumerInterface {
   }
 };
 
-// No-ops: checkpoints need --aof, rejected at startup.
-inline std::error_code AofSyncDir(const std::string& dir) {
-  return {};
-}
-
-inline std::error_code AofSyncFile(const std::string& path) {
-  return {};
-}
-
 #endif  // __linux__
 
 }  // namespace dfly

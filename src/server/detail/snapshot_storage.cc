@@ -9,6 +9,8 @@
 #include <absl/strings/str_replace.h>
 #include <absl/strings/str_split.h>
 #include <absl/strings/strip.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <functional>
@@ -26,6 +28,10 @@
 #include "util/fibers/fiber_file.h"
 #include "util/fibers/fiberqueue_threadpool.h"
 #include "util/fibers/uring_file.h"
+
+#ifdef __linux__
+#include "server/journal/aof_segment_writer.h"
+#endif
 
 #ifdef WITH_GCP
 #include "util/cloud/gcp/gcp_creds_provider.h"
@@ -628,6 +634,32 @@ io::ReadonlyFileOrError FileSnapshotStorage::OpenReadFile(const string& path) {
     return fb2::OpenRead(path);
 #endif
   return OpenFiberReadFile(path, fq_threadpool_);
+}
+
+error_code FileSnapshotStorage::SyncFile(const string& path) {
+  return SyncPath(path, false);
+}
+
+error_code FileSnapshotStorage::SyncDir(const string& dir) {
+  return SyncPath(dir, true);
+}
+
+error_code FileSnapshotStorage::SyncPath(const string& path, bool is_dir) {
+#ifdef __linux__
+  if (!fq_threadpool_)
+    return is_dir ? AofSyncDir(path) : AofSyncFile(path);
+#endif
+
+  // epoll has no async file I/O: the blocking calls run on the file thread pool.
+  return fq_threadpool_->Await([&]() -> error_code {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+      return {errno, system_category()};
+
+    error_code ec = fsync(fd) ? error_code{errno, system_category()} : error_code{};
+    close(fd);
+    return ec;
+  });
 }
 
 io::Result<string, GenericError> FileSnapshotStorage::LoadPath(string_view dir,
