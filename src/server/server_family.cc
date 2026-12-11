@@ -1506,45 +1506,27 @@ void AppendAofInfo(const SaveInfoData& save_info, const Metrics& m, string* info
   if (!aof_enabled)
     return;
 
-  // Collected by GetMetrics() in its pass over the shards, sorted by shard id.
-  vector<AofStats> per_shard;
-  for (const auto& [sid, st] : m.aof_stats)
-    per_shard.push_back(st);
-
-  // The log size is summed; the write status is ok only if every shard's is.
-  bool write_ok = true;
-  uint64_t log_size = 0;
-  for (const AofStats& st : per_shard) {
-    write_ok &= st.write_ok;
-    log_size += st.log_size;
-  }
-
-  // Listed in shard order, so a shard that falls behind can be found.
-  auto per_shard_list = [&](auto get) {
-    return absl::StrJoin(per_shard, ",",
-                         [get](string* out, const AofStats& st) { absl::StrAppend(out, get(st)); });
-  };
+  const AofStats& st = m.aof_stats;
 
   // rebasing: no committed base covers the data in memory yet (a replica's full sync).
   append("aof_state", save_info.aof_rebase == AofRebase::kNone ? "active" : "rebasing");
   append("aof_rewrite_in_progress", static_cast<int>(save_info.aof_checkpoint_in_progress));
   append("aof_last_bgrewrite_status", save_info.aof_last_checkpoint_ok ? "ok" : "err");
-  append("aof_last_write_status", write_ok ? "ok" : "err");
-  append("aof_current_size", log_size);
+  append("aof_last_write_status", st.write_ok ? "ok" : "err");
+  append("aof_current_size", st.log_size);
   append("aof_base_size", save_info.aof_base_size);
   append("aof_base_file", save_info.aof_base_file);
   append("aof_rewrite_trigger_size", AofRewriteThreshold(save_info.aof_base_size));
   append("aof_checkpoint_failures", save_info.aof_checkpoint_failures);
-  append("aof_buffered_bytes",
-         per_shard_list([](const AofStats& st) { return st.buffered_bytes; }));
-  append("aof_unsynced_bytes",
-         per_shard_list([](const AofStats& st) { return st.unsynced_bytes; }));
-  append("aof_throttle_usec", per_shard_list([](const AofStats& st) { return st.throttle_usec; }));
+  append("aof_write_failures", st.write_failures);
+  append("aof_buffered_bytes", st.buffered_bytes);
+  append("aof_unsynced_bytes", st.unsynced_bytes);
+  append("aof_throttle_usec", st.throttle_usec);
 
   // Cumulative, so a scraper sees every sync: rate(usec) / rate(count) is the mean latency.
-  append("aof_fsync_count", per_shard_list([](const AofStats& st) { return st.fsync.count; }));
-  append("aof_fsync_usec_total", per_shard_list([](const AofStats& st) { return st.fsync.usec; }));
-  append("aof_delayed_fsync", per_shard_list([](const AofStats& st) { return st.fsync.delayed; }));
+  append("aof_fsync_count", st.fsync.count);
+  append("aof_fsync_usec_total", st.fsync.usec);
+  append("aof_delayed_fsync", st.fsync.delayed);
 }
 
 }  // namespace
@@ -2639,7 +2621,7 @@ GenericError ServerFamily::WaitUntilSaveFinished(Transaction* trans, bool ignore
     data->aof_checkpoint_in_progress = false;
     if (aof_checkpoint) {
       data->aof_last_checkpoint_ok = aof_base_size.has_value();
-      data->aof_checkpoint_failures = aof_base_size ? 0 : data->aof_checkpoint_failures + 1;
+      data->aof_checkpoint_failures += aof_base_size ? 0 : 1;
     }
     if (aof_base_size) {
       data->aof_base_file = filesystem::path(save_info.file_name).filename().string();
@@ -3342,7 +3324,6 @@ Metrics ServerFamily::GetMetrics(Namespace* ns, const MetricsCollectOpts& opts) 
   // Fold per-thread partials into the aggregate result on this thread.
   for (const Metrics& partial : partials)
     result.Merge(partial);
-  rng::sort(result.aof_stats, {}, &pair<ShardId, AofStats>::first);
 
   // The per-thread deltas are read at slightly different moments, so the sum can transiently
   // dip below zero; a large negative value however means an accounting leak.
@@ -3378,7 +3359,9 @@ Metrics ServerFamily::GetMetrics(Namespace* ns, const MetricsCollectOpts& opts) 
     result.loading_stats = loading_stats_;
   }
 
-  result.save_in_progress = thread_safe_save_info_.Get().save_in_progress;
+  SaveInfoData save_info = thread_safe_save_info_.Get();
+  result.save_in_progress = save_info.save_in_progress;
+  result.aof_checkpoint_failures = save_info.aof_checkpoint_failures;
 
   result.migration_errors_total = service_.cluster_family().MigrationsErrorsCount();
   result.acl_stats = service_.user_registry().GetAclStats();

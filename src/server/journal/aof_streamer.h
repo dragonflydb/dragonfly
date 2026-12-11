@@ -113,6 +113,9 @@ class AofStreamer : public journal::JournalConsumerInterface {
   // fdatasyncs of the writers already retired, so the counters never go back.
   AofFsyncStats prev_fsync_;
 
+  // Retired writers whose write or fdatasync failed.
+  uint32_t prev_write_failures_ = 0;
+
   // Total time the shard was blocked by backpressure.
   uint64_t throttle_usec_ = 0;
 
