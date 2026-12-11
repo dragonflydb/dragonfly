@@ -28,6 +28,7 @@ else()
     search/doc_accessors.cc
     search/doc_index.cc
     search/search_family.cc
+    search/search_plan.cc
     search/index_join.cc
     search/global_hnsw_index.cc
     search/index_builder.cc
