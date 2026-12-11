@@ -118,7 +118,7 @@ struct SaveInfoData {
   // True if the last checkpoint wrote its dump and then the manifest naming it as the base.
   bool aof_last_checkpoint_ok = true;
 
-  // Checkpoints failed in a row; a committed one resets it.
+  // Checkpoints failed since startup.
   uint32_t aof_checkpoint_failures = 0;
 
   // The base's summary file name, empty without a base.

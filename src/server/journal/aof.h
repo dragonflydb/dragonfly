@@ -135,7 +135,7 @@ struct AofFsyncStats {
   }
 };
 
-// One shard's AOF stats, for INFO persistence.
+// AOF stats for INFO persistence and /metrics: one shard's, or the sum over shards.
 struct AofStats {
   size_t log_size = 0;
   size_t buffered_bytes = 0;
@@ -145,6 +145,20 @@ struct AofStats {
 
   // False once a write or fdatasync failed, until a checkpoint supersedes the failed segment.
   bool write_ok = true;
+
+  // Segments whose write or fdatasync failed, since startup.
+  uint32_t write_failures = 0;
+
+  AofStats& operator+=(const AofStats& other) {
+    log_size += other.log_size;
+    buffered_bytes += other.buffered_bytes;
+    unsynced_bytes += other.unsynced_bytes;
+    throttle_usec += other.throttle_usec;
+    fsync += other.fsync;
+    write_ok &= other.write_ok;
+    write_failures += other.write_failures;
+    return *this;
+  }
 };
 
 }  // namespace dfly
