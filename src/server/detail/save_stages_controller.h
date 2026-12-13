@@ -142,15 +142,15 @@ struct SaveStagesController : public SaveStagesInputs {
   // Remove .tmp extension or delete files in case of error
   GenericError FinalizeFileMovement();
 
+  // Syncs the local snapshot files, so they are durable before the renames publish them.
+  std::error_code SyncSnapshotFiles();
+
   // The AOF checkpoint steps; no-ops for other saves.
   // Waits for every shard's AOF spare and checks that the save cannot rename over the base.
   GenericError PrepareAofCheckpoint();
 
   // Rotates the shard's AOF at the snapshot's start; never yields.
   void TakeAofCut(EngineShard* shard);
-
-  // fdatasyncs the snapshot files, so the base is durable before the renames.
-  std::error_code SyncAofBaseFiles();
 
   // Build full path: get dir, try creating dirs, get filename with placeholder
   GenericError BuildFullPath();

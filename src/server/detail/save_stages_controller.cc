@@ -73,6 +73,19 @@ error_code CloseCloudFile(io::WriteFile* file, ExecutionState* cntx) {
   return ec;
 }
 
+// Returns `ec`, the result of syncing `path`, or no error if the filesystem doesn't support the
+// sync (EINVAL, EBADF, ENOTSUP) and this is a plain save: like Redis, it goes on without the sync.
+// An AOF checkpoint fails instead, since its manifest must name a durable base.
+error_code TolerateUnsupportedSync(error_code ec, const string& path, bool aof_checkpoint) {
+  bool unsupported =
+      ec == errc::invalid_argument || ec == errc::bad_file_descriptor || ec == errc::not_supported;
+  if (!unsupported || aof_checkpoint)
+    return ec;
+  LOG_EVERY_T(WARNING, 60) << "Can't sync " << path
+                           << ", so the snapshot may not survive a power loss: " << ec.message();
+  return {};
+}
+
 }  // namespace
 
 GenericError ValidateFilename(const fs::path& filename, bool new_version) {
@@ -399,12 +412,13 @@ void SaveStagesController::TakeAofCut(EngineShard* shard) {
     cntx_.ReportError(GenericError("cannot checkpoint: no AOF spare segment"));
 }
 
-error_code SaveStagesController::SyncAofBaseFiles() {
-  if (!aof_checkpoint_)
-    return {};
+error_code SaveStagesController::SyncSnapshotFiles() {
   for (const auto& [_, filename] : snapshots_) {
-    if (error_code ec = AofSyncFile(filename.string()); ec) {
-      cntx_.ReportError(GenericError(ec, StrCat("Failed to sync ", filename.string())));
+    const string path = filename.string();
+    error_code ec =
+        TolerateUnsupportedSync(snapshot_storage_->SyncFile(path), path, aof_checkpoint_);
+    if (ec) {
+      cntx_.ReportError(GenericError(ec, StrCat("Failed to sync ", path)));
       return ec;
     }
   }
@@ -478,8 +492,9 @@ GenericError SaveStagesController::FinalizeFileMovement() {
 
   bool has_error = bool(cntx_.GetError());
 
-  // A base must be durable: a failed fsync fails the save before any rename.
-  if (!has_error && SyncAofBaseFiles())
+  // The files must be durable before the renames publish them. A failed sync fails the save,
+  // unless TolerateUnsupportedSync() lets a plain save go on without it.
+  if (!has_error && SyncSnapshotFiles())
     has_error = true;
 
   std::error_code ec;
@@ -492,11 +507,20 @@ GenericError SaveStagesController::FinalizeFileMovement() {
     if (ec)
       break;
   }
-  // The renames must be durable before the manifest names the base.
-  if (aof_checkpoint_ && !has_error && !ec)
-    ec = AofSyncDir(full_path_.has_parent_path() ? full_path_.parent_path().string() : ".");
+  GenericError result(ec);
+
+  // The renames must be durable before the save replies, and before an AOF manifest names the
+  // base. A failure is handled as above, but the renamed files stay in place.
+  if (!has_error && !ec) {
+    const string dir =
+        full_path_.has_parent_path() ? full_path_.parent_path().string() : string{"."};
+    error_code dir_ec =
+        TolerateUnsupportedSync(snapshot_storage_->SyncDir(dir), dir, aof_checkpoint_);
+    if (dir_ec)
+      result = GenericError(dir_ec, StrCat("Failed to sync directory ", dir));
+  }
   DVLOG(1) << "FinalizeFileMovement end";
-  return GenericError(ec);
+  return result;
 }
 
 // Build full path: get dir, try creating dirs, get filename with placeholder

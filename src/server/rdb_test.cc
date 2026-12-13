@@ -69,6 +69,9 @@ ABSL_DECLARE_FLAG(std::string, dbfilename);
 ABSL_DECLARE_FLAG(bool, df_snapshot_format);
 ABSL_DECLARE_FLAG(uint32_t, max_rdb_save_serialize_buffer_capacity);
 ABSL_DECLARE_FLAG(uint32_t, dbnum);
+ABSL_DECLARE_FLAG(bool, aof);
+ABSL_DECLARE_FLAG(std::string, dir);
+ABSL_DECLARE_FLAG(bool, force_epoll);
 
 namespace {
 
@@ -852,6 +855,152 @@ TEST_F(RdbTest, FailedCloudSaveAbortsUploads) {
       EXPECT_EQ(storage->aborted, storage->opened);
     }
   }
+}
+
+namespace {
+
+// Local storage that counts its syncs. A sync fails with `file_ec` or `dir_ec` when it is set.
+class SyncCountingStorage : public detail::FileSnapshotStorage {
+ public:
+  SyncCountingStorage(fb2::FiberQueueThreadPool* fq_threadpool, error_code file_ec,
+                      error_code dir_ec)
+      : FileSnapshotStorage(fq_threadpool), file_ec_(file_ec), dir_ec_(dir_ec) {
+  }
+
+  error_code SyncFile(const string& path) override {
+    ++synced_files;
+    return file_ec_ ? file_ec_ : FileSnapshotStorage::SyncFile(path);
+  }
+
+  error_code SyncDir(const string& dir) override {
+    ++synced_dirs;
+    return dir_ec_ ? dir_ec_ : FileSnapshotStorage::SyncDir(dir);
+  }
+
+  atomic_uint synced_files = 0, synced_dirs = 0;
+
+ private:
+  error_code file_ec_, dir_ec_;
+};
+
+// Runs a DFS save through `storage` on `proactor` and returns its error.
+GenericError RunDfsSave(ProactorBase* proactor, Service* service,
+                        shared_ptr<detail::SnapshotStorage> storage, string_view basename,
+                        bool aof_checkpoint) {
+  GenericError error;
+  proactor->Await([&] {
+    boost::intrusive_ptr<Transaction> trans(new Transaction{service->FindCmd("SAVE")});
+    trans->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
+    detail::SaveStagesController controller(
+        {true, {}, basename, trans.get(), service, storage, false, aof_checkpoint});
+    ASSERT_FALSE(controller.Init());
+    controller.Start();
+    controller.WaitAllSnapshots();
+    error = controller.Finalize().error;
+  });
+  return error;
+}
+
+}  // namespace
+
+// A local save syncs each file before the renames and the directory after them, so SAVE replies
+// only once the snapshot survives a power loss. A failed file sync fails the save and publishes
+// nothing. A failed directory sync fails the save after the renames, so the files stay. A sync the
+// filesystem doesn't support only logs a warning.
+TEST_F(RdbTest, LocalSaveSyncsFiles) {
+  Run({"debug", "populate", "1000"});
+  const error_code kIoError = make_error_code(errc::io_error);
+  const error_code kNotSupported = make_error_code(errc::not_supported);
+  const pair<error_code, error_code> sync_errors[] = {
+      {{}, {}}, {kIoError, {}}, {{}, kIoError}, {kNotSupported, kNotSupported}};
+
+  // Covers both FileSnapshotStorage paths: io_uring, and the thread pool used under epoll.
+  fb2::FiberQueueThreadPool fq_threadpool(2);
+  vector<fb2::FiberQueueThreadPool*> pools = {&fq_threadpool};
+  if (pp_->at(0)->GetKind() == ProactorBase::IOURING)
+    pools.push_back(nullptr);
+
+  unsigned save_id = 0;
+  for (fb2::FiberQueueThreadPool* pool : pools) {
+    for (const auto& [file_ec, dir_ec] : sync_errors) {
+      SCOPED_TRACE(StrCat("thread pool: ", pool != nullptr, ", file sync: ", file_ec.message(),
+                          ", dir sync: ", dir_ec.message()));
+      auto storage = make_shared<SyncCountingStorage>(pool, file_ec, dir_ec);
+      const string basename = StrCat(absl::GetFlag(FLAGS_dbfilename), "_sync", save_id++);
+      GenericError error = RunDfsSave(pp_->at(0), service_.get(), storage, basename, false);
+
+      auto files = io::StatFiles(StrCat(basename, "*"));
+      ASSERT_TRUE(files);
+      if (file_ec == kIoError) {
+        EXPECT_TRUE(error);
+        EXPECT_EQ(storage->synced_files, 1u);
+        EXPECT_EQ(storage->synced_dirs, 0u);
+        EXPECT_TRUE(files->empty());
+        continue;
+      }
+
+      if (dir_ec == kIoError)
+        EXPECT_THAT(error.Format(), HasSubstr("Failed to sync directory"));
+      else
+        EXPECT_FALSE(error) << error.Format();
+      EXPECT_EQ(storage->synced_files, shard_set->size() + 1);
+      EXPECT_EQ(storage->synced_dirs, 1u);
+      EXPECT_EQ(files->size(), shard_set->size() + 1);
+      for (const auto& file : *files)
+        EXPECT_TRUE(absl::EndsWith(file.name, ".dfs")) << file.name;
+    }
+  }
+}
+
+// Runs with --aof, so a save can be an AOF checkpoint. Not an RdbTest: --aof needs {timestamp} in
+// --dbfilename, which RdbTest sets without one.
+class RdbAofTest : public BaseFamilyTest {
+ protected:
+  void SetUp() override {
+    if (absl::GetFlag(FLAGS_force_epoll))
+      GTEST_SKIP() << "--aof needs io_uring";
+    dir_ = base::GetTestTempPath("rdb_aof");
+    filesystem::remove_all(dir_);
+    filesystem::create_directories(dir_);
+    SetFlag(&FLAGS_aof, true);
+    SetFlag(&FLAGS_dir, dir_);
+    BaseFamilyTest::SetUp();
+
+    // The AOF is restored in the background; the server stays LOADING until the streamers run.
+    ASSERT_TRUE(WaitUntilCondition(
+        [&] {
+          return pp_->at(0)->Await(
+              [] { return ServerState::tlocal()->gstate() == GlobalState::ACTIVE; });
+        },
+        chrono::seconds(10)));
+  }
+
+  void TearDown() override {
+    // A skipped SetUp never started the service.
+    if (shard_set)
+      BaseFamilyTest::TearDown();
+  }
+
+  absl::FlagSaver saver_;
+  string dir_;
+};
+
+// Unlike a plain save, an AOF checkpoint fails on a sync the filesystem doesn't support, since its
+// manifest must name a durable base.
+TEST_F(RdbAofTest, CheckpointFailsOnUnsupportedSync) {
+  Run({"set", "a", "1"});
+  const error_code kNotSupported = make_error_code(errc::not_supported);
+
+  auto storage = make_shared<SyncCountingStorage>(nullptr, kNotSupported, error_code{});
+  GenericError error = RunDfsSave(pp_->at(0), service_.get(), storage, "file_sync", true);
+  EXPECT_THAT(error.Format(), AllOf(HasSubstr("Failed to sync"), Not(HasSubstr("directory"))));
+  EXPECT_EQ(storage->synced_files, 1u);
+  EXPECT_EQ(storage->synced_dirs, 0u);
+
+  storage = make_shared<SyncCountingStorage>(nullptr, error_code{}, kNotSupported);
+  error = RunDfsSave(pp_->at(0), service_.get(), storage, "dir_sync", true);
+  EXPECT_THAT(error.Format(), HasSubstr("Failed to sync directory"));
+  EXPECT_EQ(storage->synced_dirs, 1u);
 }
 
 TEST_F(RdbTest, SaveManyDbs) {

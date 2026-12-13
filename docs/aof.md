@@ -498,8 +498,8 @@ Segments use page-cache I/O (`O_WRONLY | O_CLOEXEC`, no `O_DIRECT`).
   and the pages are dropped after it completes. It is not a durability flag. If a write returns
   `-EOPNOTSUPP`, retry it without the flag, disable the flag for later writes, and after each sync
   use `sync_file_range` followed by `fadvise(DONTNEED)` on the synced range.
-- **Base files** keep the existing O_DIRECT snapshot path, plus a final `FSync()` before the
-  rename. Snapshot files are not fsynced today.
+- **Base files** keep the existing O_DIRECT snapshot path. Like every local snapshot, each file is
+  synced before its rename and the directory after the renames.
 
 ### Buffered writes in io_uring
 
@@ -555,7 +555,9 @@ A save becomes the checkpoint depending only on where its output lives:
   collection deletes an AOF-owned base once a newer checkpoint commits.
 - **Plain saves leave the AOF alone.** No cut, no rotation, no manifest commit, and no reset of
   the automatic trigger.
-- **Fsync.** A qualifying save fsyncs its files, since a base must be durable.
+- **Fsync.** Every local save syncs its files and directory before it replies. Where the
+  filesystem doesn't support the sync, a plain save goes on with a warning, but a qualifying save
+  fails, since a base must be durable.
 - **Formats.** DFS and RDB both work as a base.
 - **One save at a time** (the existing `SaveStagesController` rule). An automatic checkpoint that
   comes due during a qualifying save is dropped; the running save becomes the checkpoint.
