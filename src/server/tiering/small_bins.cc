@@ -55,7 +55,7 @@ std::optional<SmallBins::FilledBin> SmallBins::Stash(DbIndex dbid, std::string_v
   size_t value_bytes = StashedValueSize(value);
 
   std::optional<FilledBin> filled_bin;
-  if (2 /* num entries */ + current_bin_.bytes_ + value_bytes >= kPageSize) {
+  if (2 /* num entries */ + current_bin_.bytes_ + value_bytes > kPageSize) {
     filled_bin = exchange(current_bin_, FilledBin{++last_bin_id_});
   }
 
