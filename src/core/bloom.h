@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <nonstd/expected.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -117,7 +118,7 @@ class SBF {
 
   uint8_t* AllocateFilter(size_t alloc_size, unsigned hash_cnt);
 
-  bool Add(std::string_view str);
+  std::optional<bool> Add(std::string_view str);
   bool Exists(std::string_view str) const;
 
   size_t current_size() const {

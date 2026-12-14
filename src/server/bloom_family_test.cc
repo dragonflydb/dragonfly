@@ -283,4 +283,26 @@ TEST_F(BloomFamilyTest, RestoreRejectsBadGrowFactor) {
   EXPECT_THAT(Run({"restore", "bad", "0", dump}), ErrArg("Bad data format"));
 }
 
+TEST_F(BloomFamilyTest, ReserveExpansion) {
+  EXPECT_EQ(Run({"bf.reserve", "b1", "0.01", "1000", "EXPANSION", "4"}), "OK");
+  EXPECT_THAT(Run({"bf.info", "b1", "expansion"}), RespElementsAre(IntArg(4)));
+  EXPECT_THAT(Run({"bf.reserve", "b2", "0.01", "1000", "EXPANSION", "0"}), ErrArg("expansion"));
+  EXPECT_THAT(Run({"bf.reserve", "b2", "0.01", "1000", "EXPANSION", "2", "NONSCALING"}),
+              ErrArg("NONSCALING filters cannot expand"));
+  EXPECT_THAT(Run({"bf.reserve", "b2", "0.01", "1000", "BOGUS"}), ErrArg("syntax"));
+}
+
+TEST_F(BloomFamilyTest, ReserveNonScaling) {
+  EXPECT_EQ(Run({"bf.reserve", "b1", "0.01", "10", "NONSCALING"}), "OK");
+  EXPECT_THAT(Run({"bf.info", "b1", "expansion"}), RespElementsAre(IntArg(0)));
+  for (int i = 0; i < 1000; ++i)
+    Run({"bf.add", "b1", absl::StrCat("item", i)});
+  EXPECT_THAT(Run({"bf.info", "b1", "filters"}), RespElementsAre(IntArg(1)));
+  EXPECT_THAT(Run({"bf.add", "b1", "one-more"}), ErrArg("non scaling filter is full"));
+  EXPECT_THAT(Run({"bf.add", "b1", "item0"}), IntArg(0));
+  EXPECT_THAT(Run({"copy", "b1", "b2"}), IntArg(1));
+  EXPECT_THAT(Run({"bf.exists", "b2", "item0"}), IntArg(1));
+  EXPECT_THAT(Run({"bf.add", "b2", "one-more"}), ErrArg("non scaling filter is full"));
+}
+
 }  // namespace dfly
