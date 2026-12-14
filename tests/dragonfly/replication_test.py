@@ -1835,3 +1835,56 @@ async def test_replica_expires_key_on_own_clock(df_factory: DflyInstanceFactory)
     replica_capture = await SeederBase.capture(c_replica, types=["STRING"])
     master_capture = await SeederBase.capture(c_master, types=["STRING"])
     assert master_capture == replica_capture
+
+
+async def test_replica_full_sync_drops_extended_keys(df_factory: DflyInstanceFactory):
+    """
+    Reproduces data loss: a replica's full sync drops keys whose deadline passed by the time it
+    loads them, although the master persisted them before the deadline, so they survive only on
+    the master.
+    """
+    master = df_factory.create(proactor_threads=2)
+    replica = df_factory.create(proactor_threads=2)
+    df_factory.start_all([master, replica])
+    c_master, c_replica = master.client(), replica.client()
+
+    # Makes the full sync last a few seconds.
+    await c_master.execute_command("DEBUG POPULATE 1000000 key 100")
+
+    # Deadlines spread over the full sync.
+    count, spread_ms = 20000, 8000
+    base = int(time.time() * 1000) + 1500
+    deadlines = [base + i * spread_ms // count for i in range(count)]
+    pipe = c_master.pipeline(transaction=False)
+    for i, deadline in enumerate(deadlines):
+        pipe.execute_command(f"SET t:{i} v PXAT {deadline}")
+    await pipe.execute()
+
+    # Sliding expiration: each key is persisted 20ms before its deadline.
+    persisted = []
+
+    async def persist():
+        i = 0
+        while i < count:
+            now = int(time.time() * 1000)
+            batch = []
+            while i < count and deadlines[i] - 20 <= now:
+                if deadlines[i] > now:
+                    batch.append(i)
+                i += 1
+            if batch:
+                pipe = c_master.pipeline(transaction=False)
+                for j in batch:
+                    pipe.execute_command(f"PERSIST t:{j}")
+                persisted.extend(j for j, ok in zip(batch, await pipe.execute()) if ok == 1)
+            await asyncio.sleep(0.001)
+
+    persist_task = asyncio.create_task(persist())
+    await c_replica.execute_command(f"REPLICAOF localhost {master.port}")
+    await persist_task
+    await wait_available_async(c_replica)
+    await check_all_replicas_finished([c_replica], c_master)
+
+    assert len(persisted) > count // 2
+    missing = [j for j in persisted if not await c_replica.exists(f"t:{j}")]
+    assert missing == []
