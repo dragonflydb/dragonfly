@@ -118,6 +118,7 @@ class SetCmd {
 
   struct SetParams {
     uint16_t flags = SET_ALWAYS;
+    TieringHint tiering_hint = TieringHint::kDefault;
     uint32_t memcache_flags = 0;
     uint64_t expire_at_ms = 0;                   // Absolute deadline. 0 means no expiration.
     optional<StringResult>* prev_val = nullptr;  // if set, previous value will be stored if found
@@ -1122,6 +1123,7 @@ void SetCmd::PostEdit(const SetParams& params, std::string_view key, std::string
   // If we are beyond the offloading threshold, StashPrimeValue may populate a backpressure future
   // via the provided out-parameter.
   if (auto* ts = shard->tiered_storage(); ts) {
+    pv->SetTieringHint(params.tiering_hint);
     StashPrimeValue(op_args_.db_cntx.db_index, key, *pk, pv, ts, params.backpressure);
   }
 
@@ -1158,6 +1160,7 @@ void SetCmd::RecordJournal(const SetParams& params, string_view key, string_view
 
   // Skip NX/XX because SET operation was executed.
   // Skip GET, because its not important on replica.
+  // TH is a local placement hint, not part of the replicated data.
 
   dfly::RecordJournal(op_args_, "SET", ArgSlice{cmds});
 }
@@ -1193,6 +1196,7 @@ OpStatus SetCmd::CachePrevIfNeeded(const SetCmd::SetParams& params, DbSlice::Ite
 struct SetOpts {
   ExpiryOption expiry;
   uint16_t flags = SetCmd::SET_ALWAYS;
+  TieringHint tiering_hint = TieringHint::kDefault;
   uint32_t memcache_flags = 0;
 };
 
@@ -1202,6 +1206,8 @@ std::variant<SetCmd::SetParams, facade::ErrorReply> ParseSetParams(CmdArgParser 
       Into(&SetOpts::expiry, ExpiryOneOf()),
       Flags(&SetOpts::flags, "GET", SetCmd::SET_GET, "STICK", SetCmd::SET_STICK, "KEEPTTL",
             SetCmd::SET_KEEP_EXPIRE, "XX", SetCmd::SET_IF_EXISTS, "NX", SetCmd::SET_IF_NOTEXIST),
+      OneOf("", Choice("TH", &SetOpts::tiering_hint, "COLD", TieringHint::kCold, "COOL",
+                       TieringHint::kCool)),
       Field("_MCFLAGS", &SetOpts::memcache_flags)));
 
   SetOpts opts;
@@ -1212,6 +1218,7 @@ std::variant<SetCmd::SetParams, facade::ErrorReply> ParseSetParams(CmdArgParser 
 
   SetCmd::SetParams sparams;
   sparams.flags = opts.flags;
+  sparams.tiering_hint = opts.tiering_hint;
   sparams.memcache_flags = opts.memcache_flags;
 
   optional<DbSlice::ExpireParams> expiry;

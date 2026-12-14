@@ -238,6 +238,38 @@ TEST_P(LatentCoolingTSTest, SimpleGetSet) {
   EXPECT_EQ(metrics.db_stats[0].tiered_used_bytes, 0);
 }
 
+TEST_F(TieredStorageTest, SetTieringHintSizeLimits) {
+  SetTestFlag("tiered_min_value_size", "1024");
+  UpdateFromFlags();
+
+  // Use binary strings so ASCII packing doesn't change the serialized size.
+  const string value(64, '\xff');
+  ASSERT_EQ(Run({"SET", "tiny", value.substr(1), "TH", "COOL"}), "OK");
+  ASSERT_EQ(Run({"SET", "key", value, "TH", "COLD"}), "OK");
+  EXPECT_EQ(GetMetrics().tiered_stats.small_bins_filling_entries_cnt, 1u);
+
+  // An ordinary overwrite cancels the pending stash and restores the configured minimum.
+  ASSERT_EQ(Run({"SET", "key", value}), "OK");
+  EXPECT_EQ(GetMetrics().tiered_stats.small_bins_filling_entries_cnt, 0u);
+}
+
+TEST_P(LatentCoolingTSTest, SetTieringHint) {
+  SetTestFlag("tiered_min_value_size", "4096");
+  UpdateFromFlags();
+
+  // Both values share a disk page but have different cooling policies.
+  const string value(1500, '\xff');
+  ASSERT_EQ(Run({"SET", "cold", value, "TH", "COLD"}), "OK");
+  ASSERT_EQ(Run({"SET", "cool", value, "TH", "COOL"}), "OK");
+  ASSERT_EQ(Run({"SET", "flush", value, "TH", "COLD"}), "OK");
+  ExpectConditionWithinTimeout([&] { return GetMetrics().db_stats[0].tiered_entries == 2; });
+
+  EXPECT_EQ(Run({"GET", "cold"}), value);
+  EXPECT_EQ(GetMetrics().events.ram_misses, 1u);
+  EXPECT_EQ(Run({"GET", "cool"}), value);
+  EXPECT_EQ(GetMetrics().events.ram_cool_hits, 1u);
+}
+
 TEST_P(LatentCoolingTSTest, StrLen) {
   absl::FlagSaver saver;
   SetFlag(&FLAGS_tiered_offload_threshold, 1.0f);  // force offloading

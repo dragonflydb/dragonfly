@@ -32,6 +32,7 @@ class FragmentRef {
   struct SerializationDescr {
     std::variant<std::array<std::string_view, 2>, uint8_t*> blob;
     CompactObj::ExternalRep rep = CompactObj::ExternalRep::STRING;
+    TieringHint hint = TieringHint::kDefault;
   };
 
   FragmentRef(CompactValue& pv) : val_(&pv) {  // NOLINT

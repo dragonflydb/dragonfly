@@ -160,7 +160,7 @@ class TieredStorage : public TieredStorageBase {
                     tiering::ReadOptions options = {});
 
   // Whether newly offloaded values should be cooled (added to cool queue) now
-  bool ShouldCool() const;
+  bool ShouldCool(TieringHint hint) const;
 
   // Moves pv contents to the cool storage and updates pv to point to it.
   void CoolDown(DbIndex db_ind, std::string_view str, const tiering::DiskSegment& segment,

@@ -194,6 +194,9 @@ TEST_F(StringFamilyTest, SetOptionsSyntaxError) {
 
   EXPECT_THAT(Run({"set", "key", "val", "NX", "XX"}), ErrArg("ERR syntax error"));
   EXPECT_THAT(Run({"set", "key", "val", "XX", "NX"}), ErrArg("ERR syntax error"));
+  EXPECT_THAT(Run({"set", "key", "val", "TH"}), ErrArg("ERR syntax error"));
+  EXPECT_THAT(Run({"set", "key", "val", "TH", "HOT"}), ErrArg("ERR syntax error"));
+  EXPECT_THAT(Run({"set", "key", "val", "TH", "COOL", "TH", "COLD"}), ErrArg("ERR syntax error"));
 
   EXPECT_THAT(Run({"set", "key", "val", "PX", "9223372036854775800"}),
               ErrArg("invalid expire time"));
@@ -982,6 +985,8 @@ TEST_F(StringFamilyTest, OverrideOther) {
 TEST_F(StringFamilyTest, SetWithGetParam) {
   EXPECT_THAT(Run({"set", "key1", "val1", "get"}), ArgType(RespExpr::NIL));
   EXPECT_EQ(Run({"set", "key1", "val2", "get"}), "val1");
+  EXPECT_EQ(Run({"set", "key1", "val3", "th", "Cool", "xx", "get"}), "val2");
+  EXPECT_EQ(Run({"get", "key1"}), "val3");
 
   EXPECT_THAT(Run({"set", "key2", "val2", "nx", "get"}), ArgType(RespExpr::NIL));
   EXPECT_THAT(Run({"set", "key2", "not used", "nx", "get"}), "val2");
