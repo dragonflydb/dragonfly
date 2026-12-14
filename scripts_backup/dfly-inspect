@@ -60,7 +60,6 @@ AGENT_CACHE_DIR = Path("/tmp/dfly-inspect")
 HISTORY_DIR = Path.home() / ".local/state/dfly-inspect/history"
 HISTORY_INDEX_PATH = HISTORY_DIR / "index.json"
 AI_CACHE_DIR = HISTORY_DIR / "ai-cache"
-DEPLOYMENT_SSH_CONNECTION_PATH = HISTORY_DIR / "deployment-ssh-connection.json"
 TRANSCRIPT_DIR = HISTORY_DIR.parent / "transcripts"
 TRANSCRIPT_INDEX_PATH = TRANSCRIPT_DIR / "index.json"
 MAX_HISTORY_ENTRIES = 20
@@ -105,6 +104,14 @@ DEFAULT_CONTROL_PLANE_TIMEOUT_SECONDS = 120
 MAX_LOKI_ENTRIES_PER_QUERY = 5000
 CONFIG_SOURCES = ("launch", "runtime", "file", "custom")
 GCX_CONTEXTS = {"prod": "dragonfly-prod", "staging": "dragonfly-staging"}
+PROD_BASTION = "bastion-vm"
+PROD_BASTION_ZONE = "us-central1-b"
+PROD_BASTION_PROJECT = "dragonflydb"
+DFADMIN_CREDENTIALS_PATH = Path.home() / ".dfcloud-credentials"
+DFADMIN_LOGIN_ENVIRONMENTS = {
+    "https://account.dragonflydb.cloud/oauth2/token": "prod",
+    "https://account.dev.dragonflydb.cloud/oauth2/token": "staging",
+}
 TARGETS_HELP = "Customer (cus_...), datastore (dst_...), shard (shard_...), or node (node_...)"
 # Each command declares every remote backend it needs before dispatch.
 COMMAND_BACKENDS: dict[str, frozenset[str]] = {
@@ -117,6 +124,7 @@ COMMAND_BACKENDS: dict[str, frozenset[str]] = {
     "dashboard-viewer": frozenset(),
     "diff-config": frozenset({"dfadmin"}),
     "discover": frozenset({"dfadmin"}),
+    "doctor": frozenset({"dfadmin", "gcx", "ssh", "github"}),
     "explain": frozenset(),
     "health": frozenset({"dfadmin", "ssh"}),
     "log-archiver": frozenset({"dfadmin", "gcx"}),
@@ -154,6 +162,14 @@ _deployment_ssh_connection_command: str | None = None
 
 class AgentUnavailable(RuntimeError):
     """The selected named agent CLI is not installed locally."""
+
+
+class DfadminAccessError(Exception):
+    """An access failure, rather than a failure specific to the selected resource."""
+
+    def __init__(self, detail: str, *, login_required: bool = True) -> None:
+        super().__init__(detail)
+        self.login_required = login_required
 
 
 class TrafficArchiveTransferError(RuntimeError):
@@ -195,47 +211,73 @@ def print_note(message: str) -> None:
 
 def deployment_ssh_configuration_message() -> str:
     return (
-        "deployment SSH is not configured. This command needs the exact "
-        "'gcloud compute ssh' command used to connect to the production deployment access_server.\n"
-        f"{color_message(ANSI_BOLD + ANSI_BLUE, 'HINT:', sys.stderr)} Run this command once:\n"
-        "  dfly-inspect <command> <target> --deployment-ssh-conn-command "
-        '\'gcloud compute ssh --zone "ZONE" "ACCESS_SERVER_INSTANCE" --project "PROJECT_ID"\'\n'
-        "Replace ZONE, ACCESS_SERVER_INSTANCE, and PROJECT_ID with the values from your approved "
-        "deployment SSH command. The command is verified and cached for future use."
+        "No bastion SSH command is configured for this environment.\n"
+        f"   {color_message(ANSI_YELLOW, 'HINT:', sys.stderr)} "
+        "Pass the approved command for this environment as "
+        "--ssh='gcloud compute ssh --zone ZONE BASTION --project PROJECT'."
     )
 
 
-def load_deployment_ssh_connection() -> str | None:
+def deployment_ssh_connection_path(environment: str) -> Path:
+    return HISTORY_DIR / f"deployment-ssh-connection-{environment}.json"
+
+
+def load_deployment_ssh_connection(environment: str) -> str | None:
+    path = deployment_ssh_connection_path(environment)
     try:
-        value = json.loads(DEPLOYMENT_SSH_CONNECTION_PATH.read_text())
-    except (OSError, json.JSONDecodeError):
+        value = json.loads(path.read_text())
+    except FileNotFoundError:
         return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(
+            f"Cannot read saved bastion settings at {path}. Pass --ssh to replace them."
+        ) from error
     command = value.get("command") if isinstance(value, dict) else None
-    return command if isinstance(command, str) and command.strip() else None
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError(f"Invalid saved bastion settings at {path}. Pass --ssh to replace them.")
+    return command
 
 
-def save_deployment_ssh_connection(command: str) -> None:
+def save_deployment_ssh_connection(environment: str, command: str) -> None:
+    path = deployment_ssh_connection_path(environment)
     HISTORY_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_json(DEPLOYMENT_SSH_CONNECTION_PATH, {"command": command})
-    DEPLOYMENT_SSH_CONNECTION_PATH.chmod(0o600)
+    write_json(path, {"command": command})
+    path.chmod(0o600)
+    print(f"Saved bastion SSH command for --env {environment}: {path}", file=sys.stderr)
 
 
-def clear_deployment_ssh_connection() -> None:
-    with contextlib.suppress(OSError):
-        DEPLOYMENT_SSH_CONNECTION_PATH.unlink()
-
-
-def set_deployment_ssh_connection(command: str | None) -> bool:
+def set_deployment_ssh_connection(environment: str, command: str | None) -> None:
     global _deployment_ssh_connection_command
-    _deployment_ssh_connection_command = command or load_deployment_ssh_connection()
-    return command is None and _deployment_ssh_connection_command is not None
+    _deployment_ssh_connection_command = command
+    if command is not None:
+        return
+    _deployment_ssh_connection_command = load_deployment_ssh_connection(environment)
+    if _deployment_ssh_connection_command is None and environment == "prod":
+        _deployment_ssh_connection_command = shlex.join(
+            [
+                "gcloud",
+                "compute",
+                "ssh",
+                "--zone",
+                PROD_BASTION_ZONE,
+                PROD_BASTION,
+                "--project",
+                PROD_BASTION_PROJECT,
+            ]
+        )
+        print(
+            f"Using the default production bastion: {PROD_BASTION} "
+            f"({PROD_BASTION_ZONE}, project {PROD_BASTION_PROJECT}).\n"
+            "To use a different bastion, pass --ssh='<approved gcloud compute ssh command>'.",
+            file=sys.stderr,
+        )
 
 
 def deployment_ssh_command(_access_server: str | None, remote_command: list[str]) -> list[str]:
-    if _deployment_ssh_connection_command:
+    if _deployment_ssh_connection_command is not None:
         command = shlex.split(_deployment_ssh_connection_command)
         if command[:3] != ["gcloud", "compute", "ssh"]:
-            raise ValueError("--deployment-ssh-conn-command must start with 'gcloud compute ssh'")
+            raise ValueError("--ssh must start with 'gcloud compute ssh'")
         quiet = [] if "--quiet" in command else ["--quiet"]
         return [
             *command,
@@ -248,126 +290,151 @@ def deployment_ssh_command(_access_server: str | None, remote_command: list[str]
     raise ValueError(deployment_ssh_configuration_message())
 
 
-def dfadmin_failure_message(environment: str, detail: str) -> str:
-    normalized_detail = detail.lower()
-    if "oauth2:" in normalized_detail and "invalid_grant" in normalized_detail:
-        return (
-            f"dfadmin authentication for --env {environment} is invalid or expired; "
-            "the OAuth refresh token was rejected. This is unrelated to access_server connectivity.\n"
-            f"{color_message(ANSI_BOLD + ANSI_BLUE, 'HINT:', sys.stderr)} "
-            f"Log in again using 'dfadmin auth login --env {environment}', then retry the command.\n"
-            f"Details: {detail}"
+def access_failure_detail(detail: str, hint: str) -> str:
+    return (
+        f"{redact_persisted_output(detail)}\n"
+        f"   {color_message(ANSI_YELLOW, 'HINT:', sys.stderr)} {hint}"
+    )
+
+
+def dfadmin_access_failure(environment: str, error: Exception) -> tuple[str, str]:
+    hint = (
+        f"Log in outside dfly-inspect: dfadmin auth login --env {environment}"
+        if isinstance(error, DfadminAccessError) and error.login_required
+        else None
+    )
+    detail = str(error)
+    if hint:
+        detail = access_failure_detail(detail, hint)
+    else:
+        detail = redact_persisted_output(detail)
+    return f"dfadmin control-plane access (--env {environment})", detail
+
+
+def check_dfadmin_login_environment(environment: str) -> None:
+    try:
+        credentials = json.loads(DFADMIN_CREDENTIALS_PATH.read_text())
+    except FileNotFoundError as error:
+        raise DfadminAccessError("No saved dfadmin login was found.") from error
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise DfadminAccessError("The saved dfadmin login is unreadable.") from error
+    except OSError as error:
+        raise DfadminAccessError(
+            f"Cannot read the saved dfadmin login: {error.strerror or type(error).__name__}.",
+            login_required=False,
+        ) from error
+    if not isinstance(credentials, dict):
+        raise DfadminAccessError("The saved dfadmin login has an invalid format.")
+    endpoints = credentials.get("access_endpoints")
+    token_url = endpoints.get("kinde_token_url") if isinstance(endpoints, dict) else None
+    login_environment = (
+        DFADMIN_LOGIN_ENVIRONMENTS.get(token_url) if isinstance(token_url, str) else None
+    )
+    if login_environment and login_environment != environment:
+        login_name = "production" if login_environment == "prod" else login_environment
+        required_name = "production" if environment == "prod" else environment
+        raise DfadminAccessError(
+            f"You are logged in to dfadmin for {login_name}, "
+            f"but this command requires {required_name} (--env {environment})."
         )
-    return detail
 
 
 def preflight_dfadmin(environment: str) -> None:
+    for executable in ("dfadmin-wrapper", "dfadmin"):
+        if not shutil.which(executable):
+            raise RuntimeError(f"{executable} is not on PATH")
+    check_dfadmin_login_environment(environment)
+    payload = run_dfadmin_json(environment, "datastore", "list")
+    if (
+        not isinstance(payload, dict)
+        or "datastores" not in payload
+        or (payload["datastores"] is not None and not isinstance(payload["datastores"], list))
+    ):
+        raise RuntimeError("dfadmin datastore list returned an unexpected response.")
+
+
+def access_check_command_failure(command: list[str], timeout: int) -> str | None:
+    if not shutil.which(command[0]):
+        return f"{command[0]} is not on PATH"
     try:
         result = subprocess.run(
-            ["dfadmin-wrapper", "--env", environment, "datastore", "list"],
+            command,
+            stdin=subprocess.DEVNULL,
             text=True,
             capture_output=True,
             check=False,
-            timeout=DEFAULT_CONTROL_PLANE_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError(
-            f"dfadmin is not ready for --env {environment}: {error}\n"
-            f"Authenticate before retrying: dfadmin auth login --env {environment}"
-        ) from error
-    if result.returncode:
-        detail = result.stderr.strip() or result.stdout.strip() or "no output"
-        failure_message = dfadmin_failure_message(environment, detail)
-        authentication_hint = (
-            ""
-            if failure_message != detail
-            else f"\nAuthenticate before retrying: dfadmin auth login --env {environment}"
-        )
-        raise RuntimeError(
-            f"dfadmin is not ready for --env {environment}: "
-            f"{failure_message}{authentication_hint}"
-        )
-
-
-def check_deployment_ssh_access() -> str | None:
-    command = deployment_ssh_command(None, ["true"])
-    try:
-        result = subprocess.run(command, text=True, capture_output=True, check=False, timeout=20)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired:
+        return f"The check timed out after {timeout}s."
+    except OSError as error:
         return str(error)
     if result.returncode:
-        return result.stderr.strip() or result.stdout.strip() or "no output"
-    return None
-
-
-def cache_deployment_ssh_connection(supplied_command: str | None) -> None:
-    if supplied_command and supplied_command != load_deployment_ssh_connection():
-        save_deployment_ssh_connection(supplied_command)
-        print(f"Deployment SSH connection cached: {DEPLOYMENT_SSH_CONNECTION_PATH}")
-        print_note(
-            "Future commands will use it automatically; do not repeat "
-            "--deployment-ssh-conn-command."
-        )
-
-
-def check_dfadmin_authentication(environment: str) -> str | None:
-    try:
-        preflight_dfadmin(environment)
-    except RuntimeError as error:
-        return str(error)
+        return result.stderr.strip() or result.stdout.strip() or f"Exit status {result.returncode}."
     return None
 
 
 def check_gcx_authentication(context: str) -> str | None:
-    try:
-        result = subprocess.run(
-            gcx_command(context, "datasources", "list", "-o", "json"),
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=DEFAULT_CONTROL_PLANE_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return str(error)
-    if result.returncode:
-        return result.stderr.strip() or result.stdout.strip() or "no output"
-    return None
+    return access_check_command_failure(
+        gcx_command(context, "datasources", "list", "-o", "json"),
+        DEFAULT_CONTROL_PLANE_TIMEOUT_SECONDS,
+    )
 
 
 def check_deployment_ssh_authentication() -> str | None:
+    return access_check_command_failure(["gcloud", "--quiet", "auth", "print-access-token"], 20)
+
+
+def preflight_deployment_ssh(
+    environment: str, supplied_command: str | None
+) -> tuple[str, str] | None:
+    environment_name = "production" if environment == "prod" else environment
+    ssh_label = f"SSH access through the {environment_name} proxy server (access_server)"
     try:
-        result = subprocess.run(
-            ["gcloud", "--quiet", "auth", "print-access-token"],
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=20,
+        set_deployment_ssh_connection(environment, supplied_command)
+        command = deployment_ssh_command(None, ["true"])
+    except ValueError as error:
+        return ssh_label, str(error)
+
+    detail = check_deployment_ssh_authentication()
+    if detail:
+        return (
+            "Google Cloud authentication for bastion SSH",
+            access_failure_detail(
+                detail,
+                "Check the gcloud installation and active account. Complete any required sign-in or "
+                "MFA outside dfly-inspect, then retry.",
+            ),
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return str(error)
-    if result.returncode:
-        return result.stderr.strip() or result.stdout.strip() or "no output"
+    detail = access_check_command_failure(command, 20)
+    if detail:
+        return ssh_label, access_failure_detail(
+            detail, "Verify the selected bastion SSH command outside dfly-inspect, then retry."
+        )
+    if supplied_command is not None:
+        try:
+            save_deployment_ssh_connection(environment, supplied_command)
+        except OSError as error:
+            return ssh_label, f"Could not save the verified bastion command: {error}"
     return None
 
 
-def raise_preflight_failures(
+def preflight_failure_message(
     title: str,
     failures: list[tuple[str, str]],
     note: str | None = None,
-) -> None:
-    if not failures:
-        return
+) -> str:
     message = f"{title}:\n" + "\n".join(
         f"  {index}. {name}\n     {detail}"
         for index, (name, detail) in enumerate(failures, start=1)
     )
     if note:
         message += f"\n{note_message(note)}"
-    raise RuntimeError(message)
+    return message
 
 
-def raise_required_access_failures(failures: list[tuple[str, str]]) -> None:
-    raise_preflight_failures(
+def required_access_failure_message(failures: list[tuple[str, str]]) -> str:
+    return preflight_failure_message(
         "Required access checks failed",
         failures,
         "dfly-inspect does not open interactive authentication prompts. "
@@ -377,84 +444,44 @@ def raise_required_access_failures(failures: list[tuple[str, str]]) -> None:
 
 def preflight_required_authentication(
     environment: str,
-    requires_dfadmin: bool,
-    requires_gcx: bool,
-    requires_deployment_ssh: bool,
-    ssh_configured: bool,
+    backends: frozenset[str],
     supplied_ssh_connection: str | None,
 ) -> None:
-    failures = []
-    if requires_dfadmin:
-        detail = check_dfadmin_authentication(environment)
-        if detail:
-            failures.append(
-                (
-                    f"dfadmin access via Google Cloud (--env {environment})",
-                    f"Authentication or authorization check failed: {detail}\n"
-                    f"   {color_message(ANSI_YELLOW, 'HINT:', sys.stderr)} "
-                    f"Authenticate outside dfly-inspect: dfadmin auth login --env {environment}",
-                )
-            )
-    if requires_gcx:
+    failures: list[tuple[str, str]] = []
+    if "dfadmin" in backends:
+        try:
+            preflight_dfadmin(environment)
+        except (DfadminAccessError, RuntimeError) as error:
+            failures.append(dfadmin_access_failure(environment, error))
+    if "gcx" in backends:
         detail = check_gcx_authentication(GCX_CONTEXTS[environment])
         if detail:
             failures.append(
                 (
                     f"Grafana dashboard access via gcx (--context {GCX_CONTEXTS[environment]})",
-                    f"Authentication or authorization check failed: {detail}\n"
-                    f"   {color_message(ANSI_YELLOW, 'HINT:', sys.stderr)} "
-                    "Authenticate outside dfly-inspect using the approved gcx login workflow.",
+                    access_failure_detail(
+                        detail, "Check access using the approved gcx login workflow."
+                    ),
                 )
             )
-    if requires_deployment_ssh:
-        if not ssh_configured:
+    if "ssh" in backends:
+        if failure := preflight_deployment_ssh(environment, supplied_ssh_connection):
+            failures.append(failure)
+    if "github" in backends:
+        detail = access_check_command_failure(
+            ["gh", "auth", "status", "--hostname", "github.com"], 20
+        )
+        if detail:
             failures.append(
                 (
-                    "SSH access through the production proxy server (access_server)",
-                    "The approved gcloud compute ssh command has not been configured.\n"
-                    f"   {color_message(ANSI_YELLOW, 'HINT:', sys.stderr)} "
-                    "Authenticate to the proxy server outside dfly-inspect, then rerun with "
-                    "--deployment-ssh-conn-command. Example:\n"
-                    "   dfly-inspect <command> <target> --deployment-ssh-conn-command "
-                    '\'gcloud compute ssh --zone "ZONE" "ACCESS_SERVER_INSTANCE" '
-                    '--project "PROJECT_ID"\'\n'
-                    "   ACCESS_SERVER_INSTANCE is the Google Compute Engine instance name, not an IP "
-                    "address or a local SSH host alias.\n"
-                    "   Recommendation: keep the authenticated proxy-server terminal session open "
-                    "in a separate window while using dfly-inspect.",
+                    "GitHub CLI authentication (github.com)",
+                    access_failure_detail(
+                        detail, "Check the GitHub CLI login outside dfly-inspect."
+                    ),
                 )
             )
-        else:
-            detail = check_deployment_ssh_authentication()
-            if detail:
-                failures.append(
-                    (
-                        "SSH access through the production proxy server (access_server)",
-                        f"Google Cloud authentication check failed: {detail}\n"
-                        f"   {color_message(ANSI_YELLOW, 'HINT:', sys.stderr)} "
-                        "Authenticate to the proxy server outside dfly-inspect, then retry.\n"
-                        "   Recommendation: keep the authenticated proxy-server terminal session "
-                        "open in a separate window while using dfly-inspect.",
-                    )
-                )
-            else:
-                detail = check_deployment_ssh_access()
-                if detail:
-                    clear_deployment_ssh_connection()
-                    failures.append(
-                        (
-                            "SSH access through the production proxy server (access_server)",
-                            "The non-interactive proxy-server authorization check was rejected "
-                            "or timed out.\n"
-                            f"   {color_message(ANSI_YELLOW, 'HINT:', sys.stderr)} "
-                            "Authenticate to the proxy server outside dfly-inspect, then retry.\n"
-                            "   Recommendation: keep the authenticated proxy-server terminal "
-                            "session open in a separate window while using dfly-inspect.",
-                        )
-                    )
-                else:
-                    cache_deployment_ssh_connection(supplied_ssh_connection)
-    raise_required_access_failures(failures)
+    if failures:
+        raise RuntimeError(required_access_failure_message(failures))
 
 
 class InspectArgumentParser(argparse.ArgumentParser):
@@ -1511,14 +1538,41 @@ def run_dfadmin(environment: str, *arguments: str, allow_failure: bool = False) 
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(
-            f"dfadmin timed out after {DEFAULT_CONTROL_PLANE_TIMEOUT_SECONDS}s"
+            f"dfadmin timed out after {DEFAULT_CONTROL_PLANE_TIMEOUT_SECONDS}s."
         ) from error
-    if result.returncode != 0 and not allow_failure:
-        error = result.stderr.strip() or result.stdout.strip() or "no output"
-        raise RuntimeError(
-            f"{' '.join(command)} failed: {dfadmin_failure_message(environment, error)}"
+    except OSError as error:
+        raise RuntimeError(f"Cannot run dfadmin: {error}") from error
+
+    output = result.stdout.strip()
+    # Some dfadmin commands print a failure to stdout but exit successfully.
+    reported_failure = re.match(
+        r"^failed to (?:get (?:datastores?|node|audit log entries)|list (?:shards|nodes)):",
+        output,
+    )
+    if not result.returncode and not reported_failure:
+        return output
+    detail = output if reported_failure else result.stderr.strip() or output or "no output"
+    normalized = detail.lower()
+    if re.search(
+        r"\binvalid_grant\b|failed to verify jwt|failed to read credentials file|"
+        r"(?:^|: |\()unauthorized\)?$|(?:bad status:|http)\s*401\b",
+        normalized,
+    ):
+        raise DfadminAccessError(
+            f"dfadmin authentication was rejected for --env {environment}: {detail}"
         )
-    return result.stdout.strip()
+    if re.search(r"(?:^|: |\()forbidden\)?$|(?:bad status:|http)\s*403\b", normalized):
+        raise DfadminAccessError(
+            f"dfadmin permission denied for --env {environment}: {detail}",
+            login_required=False,
+        )
+    if allow_failure:
+        return output
+    if len(arguments) >= 3 and arguments[1] == "show":
+        resource_type, _, resource_id, *_ = arguments
+        if normalized in {"not found", f"failed to get {resource_type}: not found"}:
+            raise ValueError(f"{resource_type} {resource_id} does not exist in --env {environment}")
+    raise RuntimeError(f"{' '.join(command)} failed: {redact_persisted_output(detail)}")
 
 
 def run_dfadmin_json(environment: str, *arguments: str) -> object:
@@ -1534,22 +1588,10 @@ def run_dfadmin_json(environment: str, *arguments: str) -> object:
         ) from error
 
 
-def rethrow_missing_resource(error: Exception, resource_type: str, resource_id: str) -> None:
-    message = str(error)
-    if re.search(r"\bnot\s+(?:found|fo)\b|does not exist", message, re.IGNORECASE):
-        raise ValueError(
-            f"{resource_type} {resource_id} does not exist in the selected environment"
-        ) from error
-    raise error
-
-
 def get_resource_show_json(
     environment: str, resource_type: str, resource_id: str, *arguments: str
 ) -> object:
-    try:
-        return run_dfadmin_json(environment, resource_type, "show", resource_id, *arguments)
-    except RuntimeError as error:
-        rethrow_missing_resource(error, resource_type, resource_id)
+    return run_dfadmin_json(environment, resource_type, "show", resource_id, *arguments)
 
 
 def redact_audit_value(value: object) -> object:
@@ -1753,10 +1795,7 @@ def extract_field(node_details: str, field: str) -> str:
 
 @functools.lru_cache(maxsize=None)
 def get_node_metadata(environment: str, node_id: str) -> tuple[str, str, str, str, str]:
-    try:
-        details = run_dfadmin(environment, "node", "show", node_id)
-    except RuntimeError as error:
-        rethrow_missing_resource(error, "node", node_id)
+    details = run_dfadmin(environment, "node", "show", node_id)
     return (
         extract_field(details, "shard_id"),
         extract_field(details, "datastore_id"),
@@ -2200,10 +2239,6 @@ def multi_show(
             payload = get_resource_show_json(environment, resource_type, resource_id)
             return resource_id, normalize_show_payload(resource_type, payload), None
         except (RuntimeError, ValueError) as error:
-            try:
-                rethrow_missing_resource(error, resource_type, resource_id)
-            except ValueError as normalized_error:
-                return resource_id, None, str(normalized_error)
             return resource_id, None, str(error)
 
     results = {}
@@ -2922,7 +2957,8 @@ def preflight_node_ssh_access(
             )
             if failure is not None
         ]
-    raise_preflight_failures("Node connectivity checks failed", failures)
+    if failures:
+        raise RuntimeError(preflight_failure_message("Node connectivity checks failed", failures))
 
 
 def run_parallel_node_operations(
@@ -9864,6 +9900,17 @@ def parse_arguments() -> argparse.Namespace:
         parser_class=InspectArgumentParser,
     )
 
+    commands.add_parser(
+        "doctor",
+        help="check dfadmin, Grafana, bastion SSH, and GitHub CLI access",
+        description=(
+            "Run all supported access checks without collecting node data. Includes a "
+            "non-interactive bastion SSH probe and a GitHub CLI login check (not repository "
+            "permissions). Other commands check only the backends they require."
+        ),
+        formatter_class=CommandHelpFormatter,
+    )
+
     gap_parser = commands.add_parser(
         "replication-gap",
         aliases=["rg"],
@@ -11353,9 +11400,15 @@ Examples:
         )
         if command_parser not in {explain_parser, session_parser}:
             global_options.add_argument(
+                "--ssh",
+                "-ssh",
                 "--deployment-ssh-conn-command",
+                dest="deployment_ssh_conn_command",
                 metavar="SSH_COMMAND",
-                help="Deployment 'gcloud compute ssh' command; verified once and cached automatically.",
+                help=(
+                    "Override the bastion with an approved 'gcloud compute ssh' command. "
+                    "Verified overrides are saved per environment; prod has a built-in default."
+                ),
             )
         if command_parser not in {explain_parser, session_parser}:
             global_options.add_argument(
@@ -11714,34 +11767,17 @@ def run_command(arguments: argparse.Namespace | None = None) -> int:
         return 1
     environment = arguments.environment
     required_backends = command_backends(arguments)
-    requires_dfadmin = "dfadmin" in required_backends
-    requires_gcx = "gcx" in required_backends
-    requires_deployment_ssh = "ssh" in required_backends
     supplied_ssh_connection = getattr(arguments, "deployment_ssh_conn_command", None)
-    cached_ssh_connection = load_deployment_ssh_connection()
-    executables = []
-    if not getattr(arguments, "dry_run", False):
-        if requires_dfadmin:
-            executables.append("dfadmin-wrapper")
-        if requires_gcx:
-            executables.append("gcx")
-        if requires_deployment_ssh:
-            executables.append("gcloud")
-    missing = next((executable for executable in executables if not shutil.which(executable)), None)
-    if missing:
-        print(error_message(f"{missing} is not on PATH"), file=sys.stderr)
-        return 1
     try:
         if not getattr(arguments, "dry_run", False):
-            set_deployment_ssh_connection(supplied_ssh_connection)
             preflight_required_authentication(
                 environment,
-                requires_dfadmin,
-                requires_gcx,
-                requires_deployment_ssh,
-                bool(supplied_ssh_connection or cached_ssh_connection),
+                required_backends,
                 supplied_ssh_connection,
             )
+        if arguments.command == "doctor":
+            print(f"All access checks passed for --env {environment}.")
+            return 0
         if arguments.command == "session":
             if arguments.session_action == "list":
                 return show_sessions()
@@ -12215,6 +12251,14 @@ def run_command(arguments: argparse.Namespace | None = None) -> int:
     except KeyboardInterrupt:
         print(error_message("interrupted"), file=sys.stderr)
         return 130
+    except DfadminAccessError as error:
+        print(
+            error_message(
+                required_access_failure_message([dfadmin_access_failure(environment, error)])
+            ),
+            file=sys.stderr,
+        )
+        return 1
     except (OSError, RuntimeError, ValueError) as error:
         print(error_message(str(error)), file=sys.stderr)
         return 1

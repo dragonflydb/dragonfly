@@ -8,10 +8,13 @@ readonly BACKUP_NAME="backup_$(date +%Y-%m-%d_%H-%M-%S).tar.gz"
 readonly ARCHIVE_PATH="$PWD/$BACKUP_NAME"
 readonly -a BACKUP_SOURCES=(
   ".bashrc"
+  ".profile"
+  ".bash_env"
   "scripts"
   "notes"
   ".copilot/agents"
   ".config/mcp/mcp.json"
+  ".config/Code/User/copilot-instructions.md"
 )
 
 usage() {
@@ -20,12 +23,8 @@ Usage:
   s_create_backup_folder
 
 Creates a timestamped tar.gz archive in the current directory containing:
-  ~/.bashrc
-  ~/scripts/
-  ~/notes/
-  ~/.copilot/agents/
-  ~/.config/mcp/mcp.json
 EOF
+  printf '  ~/%s\n' "${BACKUP_SOURCES[@]}"
 }
 
 main() {
