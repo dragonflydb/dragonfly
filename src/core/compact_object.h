@@ -27,6 +27,8 @@ namespace tiering {
 struct TieredCoolRecord;
 }
 
+enum class TieringHint : uint8_t { kDefault, kCold, kCool };
+
 constexpr unsigned kEncodingIntSet = 0;
 constexpr unsigned kEncodingStrMap2 = 2;  // for set/map encodings of strings using DenseSet
 constexpr unsigned kEncodingQL2 = 1;
@@ -603,7 +605,7 @@ class CompactObj {
   union {
     uint8_t mask_ = 0;
     struct {
-      uint8_t unused : 2;
+      TieringHint tiering_hint : 2;
       uint8_t mc_flag : 1;  // Marks keys that have memcache flags assigned.
 
       // IO_PENDING is set when the tiered storage has issued an i/o request to save the value.
@@ -684,6 +686,15 @@ struct CompactValue : public CompactObj {
   }
 
   explicit CompactValue(std::string_view str) : CompactObj{str, false} {
+  }
+
+  // Keep the SET hint with the value across asynchronous stashes and subsequent re-offloads.
+  TieringHint GetTieringHint() const {
+    return mask_bits_.tiering_hint;
+  }
+
+  void SetTieringHint(TieringHint hint) {
+    mask_bits_.tiering_hint = hint;
   }
 };
 

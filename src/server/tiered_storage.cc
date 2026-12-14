@@ -40,7 +40,8 @@ extern "C" {
 
 using namespace facade;
 
-using AtLeast64 = base::ConstrainedNumericFlagValue<size_t, 64>;  // ABSL_FLAG breaks with commas
+constexpr size_t kMinOffloadSize = 64;
+using AtLeast64 = base::ConstrainedNumericFlagValue<size_t, kMinOffloadSize>;
 ABSL_FLAG(AtLeast64, tiered_min_value_size, 64,
           "Minimum size of values eligible for offloading. Must be at least 64");
 
@@ -291,7 +292,7 @@ class TieredStorage::ShardOpManager : public tiering::OpManager {
       StashDescriptor blobs{FragmentRef{*pv}.GetSerializationDescr()};
       // The value's bytes leave the RAM ledger; a cool copy is tracked by the cool cache only.
       AccountObjectMemory(key.second, pv->ObjType(), -int64_t(pv->MallocUsed()), table);
-      if (ts_->ShouldCool()) {
+      if (ts_->ShouldCool(blobs.hint)) {
         RetireColdEntries(pv->MallocUsed());
         ts_->CoolDown(key.first, key.second, segment, blobs.rep, pv);
       } else {
@@ -1048,7 +1049,8 @@ auto TieredStorage::ShouldStash(const tiering::FragmentRef& fragment_ref,
   // Estimate value size
   StashDescriptor blobs{fragment_ref.GetSerializationDescr()};
   size_t estimated_size = blobs.EstimatedSerializedSize();
-  if (estimated_size < config_.min_value_size)
+  size_t min_size = blobs.hint == TieringHint::kDefault ? config_.min_value_size : kMinOffloadSize;
+  if (estimated_size < min_size)
     return nullopt;
 
   // If the fragment is list node we offload only if it occupies whole page.
@@ -1070,9 +1072,11 @@ auto TieredStorage::ShouldStash(const tiering::FragmentRef& fragment_ref,
   return nullopt;
 }
 
-bool TieredStorage::ShouldCool() const {
+bool TieredStorage::ShouldCool(TieringHint hint) const {
   // Don't cool while loading lots of values into memory as those are not client writes
-  return config_.experimental_cooling && ServerState::tlocal()->gstate() != GlobalState::LOADING;
+  bool cool =
+      hint == TieringHint::kDefault ? config_.experimental_cooling : hint == TieringHint::kCool;
+  return cool && ServerState::tlocal()->gstate() != GlobalState::LOADING;
 }
 
 void TieredStorage::CoolDown(DbIndex db_ind, std::string_view str,

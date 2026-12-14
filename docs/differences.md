@@ -10,6 +10,17 @@ Indices (say in GETRANGE and SETRANGE commands) should be signed 32 bit integers
 
 SORT does not take any locale into account.
 
+### SET tiering hints
+
+With SSD tiering enabled, `SET key value TH COLD` requests disk-only storage on offload.
+`SET key value TH COOL` also keeps a reclaimable copy in RAM. Both override
+`tiered_experimental_cooling` and `tiered_min_value_size`, but the serialized value must
+still be at least 64 bytes. Other offload checks still apply, and `SET` does not guarantee
+that the value reaches disk.
+
+Hints are local to the server, not replicated or saved in snapshots. A new `SET` without
+`TH` restores the server defaults. With tiering disabled, `SET` accepts and ignores the hint.
+
 ## Expiry ranges.
 
 Key expirations are limited to 268435455 seconds (2^28 - 1, about 8.5 years) from the command's
