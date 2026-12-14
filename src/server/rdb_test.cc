@@ -952,6 +952,7 @@ TEST_F(RdbTest, LocalSaveSyncsFiles) {
   }
 }
 
+#ifdef __linux__
 // Runs with --aof, so a save can be an AOF checkpoint. Not an RdbTest: --aof needs {timestamp} in
 // --dbfilename, which RdbTest sets without one.
 class RdbAofTest : public BaseFamilyTest {
@@ -1002,6 +1003,7 @@ TEST_F(RdbAofTest, CheckpointFailsOnUnsupportedSync) {
   EXPECT_THAT(error.Format(), HasSubstr("Failed to sync directory"));
   EXPECT_EQ(storage->synced_dirs, 1u);
 }
+#endif
 
 TEST_F(RdbTest, SaveManyDbs) {
   Run({"debug", "populate", "50000"});
