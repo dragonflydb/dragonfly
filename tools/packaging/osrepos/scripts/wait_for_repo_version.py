@@ -19,8 +19,9 @@ def get_latest_release_version():
     req = urllib.request.Request(RELEASES_URL, headers=headers)
     with urllib.request.urlopen(req) as resp:
         releases = json.loads(resp.read())
+
     for release in releases:
-        if not release.get("draft"):
+        if not release.get("draft") and not release.get("prerelease"):
             return release["tag_name"].lstrip("v")
     return None
 
