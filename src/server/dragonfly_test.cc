@@ -1676,6 +1676,69 @@ size_t DbSizeOnShard0() {
 
 }  // namespace
 
+// A bump must skip its slot if another bump moved a different key there.
+TEST_F(DflyEngineTest, CacheBumpSkipsReusedSlotAfterWait) {
+  pp_->at(0)->Await([&] {
+    auto& ns = namespaces->GetDefaultNamespace();
+    auto& db = ns.GetDbSlice(0);
+    db.TEST_EnableCacheMode();
+    DbContext cntx{.ns = &ns, .db_index = 0, .time_now_ms = GetCurrentTimeMs()};
+    auto* table = db.GetTables(0);
+
+    // Stop at the first regular bucket with three keys in slots 0, 1 and 2.
+    string second, third;
+    const size_t capacity = table->capacity();
+    for (size_t i = 0; third.empty(); ++i) {
+      ASSERT_LT(i, capacity);
+      string key = StrCat("key:", i);
+      PrimeValue value;
+      value.SetString(key);
+      auto res = db.AddNew(cntx, key, std::move(value), 0);
+      ASSERT_TRUE(res.ok());
+      const auto& it = res->it.GetInnerIt();
+      if (it.bucket_id() < PrimeTable::kBucketNum && it.slot_id() == 2) {
+        auto prev = table->GetIterator(it.segment_id(), it.bucket_id(), 1);
+        ASSERT_TRUE(prev.IsOccupied());
+        second = prev->first.ToString();
+        third = key;
+      }
+    }
+
+    BlockedBucket snapshot;
+    snapshot.bucket = table->Find(second).bucket_address();
+    RegisterOnShard0(&snapshot);
+    absl::Cleanup unregister = [&] { UnregisterOnShard0(&snapshot); };
+
+    auto bump = [&](string_view key) {
+      // put the key in fetched items
+      ASSERT_TRUE(db.FindReadOnly(cntx, key, OBJ_STRING).ok());
+      db.OnCbFinishBlocking();
+    };
+    const auto bumps_before = db.GetStats().events.bumpups;
+
+    // will be blocked waiting for snapshot bucket
+    Fiber pending([&] { bump(second); });
+    absl::Cleanup resume = [&] {
+      ReleaseOnShard0(&snapshot);
+      pending.Join();
+    };
+    ASSERT_TRUE(snapshot.waiting.WaitFor(5s));
+
+    // bump third entry into second's slot while above bump of second is still blocked.
+    snapshot.blocked = false;
+    bump(third);
+    ASSERT_EQ(table->Find(third).slot_id(), 1u);
+
+    // unblock `bump(second)`, now it must not bump, as the key in that slot has changed.
+    std::move(resume).Invoke();
+
+    EXPECT_EQ(table->Find(third).slot_id(), 1u);
+    EXPECT_EQ(table->Find(second).slot_id(), 2u);
+    // only the latter bump succeeded. the former was skipped due to key mismatch.
+    EXPECT_EQ(db.GetStats().events.bumpups, bumps_before + 1);
+  });
+}
+
 // A bucket blocked by a snapshot does not stop active expiry of keys in other buckets.
 TEST_F(DflyEngineTest, HeartbeatExpiresWhileOtherBucketBlocked) {
   Run({"set", kKeySid0, "v", "PX", "10"});
