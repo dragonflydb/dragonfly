@@ -438,7 +438,10 @@ void EngineShard::Shutdown() {
 
   queue_.Shutdown();
   queue2_.Shutdown();
-  deferred_polls_.clear();  // release while the shard's thread-local state is still alive
+
+  // Release while the shard's thread-local state is still alive.
+  while (deferred_tail_)
+    TakeDeferredPoll(deferred_tail_);
   DCHECK(!fiber_heartbeat_periodic_.IsJoinable());
   DCHECK(!fiber_shard_handler_periodic_.IsJoinable());
 }
@@ -572,19 +575,32 @@ void EngineShard::DestroyThreadLocal() {
   VLOG(1) << "Shard reset " << shard_id;
 }
 
-void EngineShard::PollExecution(const char* context, Transaction* trans) {
-  // Only one transaction can run at a time, so we have to abort the Poll while running_tx is
-  // suspended. Running tx issues a follow up Poll is needs_repoll_ was set
-  if (running_tx_) {
-    // Check that trans doesn't need processing or is guaranteed to be found via txq/continuation
-    DCHECK(trans == nullptr || !trans->DEBUG_IsArmedInShard(shard_id())  // tx was already disarmed
-           || trans->DEBUG_GetTxqPosInShard(shard_id()) != TxQueue::kEnd ||
-           continuation_trans_ == trans || trans->IsBlockedInShard(shard_id()));
+void EngineShard::DeferPoll(Transaction* trans) {
+  if (!trans->LinkDeferredPoll(shard_id_, deferred_tail_))
+    return;  // Already deferred on this shard.
 
-    // A repoll without trans does not reach blocked transactions, so their polls are kept.
-    // Duplicates are harmless: replaying a transaction that is no longer armed is a no-op.
-    if (trans && trans->IsBlockedInShard(shard_id()))
-      deferred_polls_.emplace_back(trans);
+  intrusive_ptr_add_ref(trans);
+  deferred_tail_ = trans;
+}
+
+boost::intrusive_ptr<Transaction> EngineShard::TakeDeferredPoll(Transaction* trans) {
+  Transaction* prev = trans->UnlinkDeferredPoll(shard_id_);
+  DCHECK(prev || deferred_tail_ == trans);
+  if (deferred_tail_ == trans)
+    deferred_tail_ = prev;
+  return boost::intrusive_ptr<Transaction>(trans, false);  // adopt DeferPoll's reference
+}
+
+void EngineShard::PollExecution(const char* context, Transaction* trans) {
+  if (running_tx_) {
+    uint16_t mask = trans ? trans->ArmedMaskInShard(shard_id()) : 0;
+    DCHECK(!mask || trans->DEBUG_GetTxqPosInShard(shard_id()) != TxQueue::kEnd ||
+           continuation_trans_ == trans || (mask & Transaction::WAS_SUSPENDED));
+
+    // A generic repoll misses blocked hops outside txq and out-of-order hops behind a
+    // continuation or an unarmed head. Keep the same polls we would disarm directly below.
+    if (mask & Transaction::kDirectPollMask)
+      DeferPoll(trans);
     needs_repoll_ = true;
     return;
   }
@@ -601,13 +617,13 @@ void EngineShard::PollExecutionIfDeferred() {
   // Replayed polls can be interrupted again. A running callback or poll replays them when done.
   // Any deferred poll can be replayed: a transaction awakened on this shard never meets an
   // active continuation, since NotifyPending wakes none while one is active and the tx queue
-  // starts none while one is awakened. A stale entry is not armed anymore, so its replay is a
-  // no-op.
+  // starts none while one is awakened.
   while (running_tx_ == nullptr && poll_depth_ == 0) {
-    if (!deferred_polls_.empty()) {
-      boost::intrusive_ptr<Transaction> trans = std::move(deferred_polls_.back());
-      deferred_polls_.pop_back();
-      PollExecutionInternal("repoll", trans.get());
+    if (deferred_tail_) {
+      // RunInShard unlinks the hop even if a queue scan claims it before replay.
+      Transaction* head = deferred_tail_->NextDeferredPoll(shard_id_);
+      DCHECK(head->ArmedMaskInShard(shard_id_) & Transaction::kDirectPollMask);
+      PollExecutionInternal("repoll", head);
     } else if (std::exchange(needs_repoll_, false)) {
       PollExecutionInternal("repoll", nullptr);
     } else {
@@ -632,9 +648,8 @@ void EngineShard::PollExecutionInternal(const char* context, Transaction* trans)
   // 2. WAS_SUSPENDED -> Suspended transactions are run to clean up and finalize blocking keys
   // 3. OUT_OF_ORDER -> Transactions without conflicting keys can run earlier than their position in
   // txq is reached
-  uint16_t flags = Transaction::AWAKED_Q | Transaction::WAS_SUSPENDED | Transaction::OUT_OF_ORDER;
-  auto [trans_mask, disarmed] =
-      trans ? trans->DisarmInShardWhen(sid, flags) : make_pair(uint16_t(0), false);
+  auto [trans_mask, disarmed] = trans ? trans->DisarmInShardWhen(sid, Transaction::kDirectPollMask)
+                                      : make_pair(uint16_t(0), false);
 
   if (trans && trans_mask == 0)  // If not armed, it means that this poll task expired
     return;
