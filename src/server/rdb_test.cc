@@ -21,6 +21,7 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 
+#include "base/cycle_clock.h"
 #include "base/flags.h"
 #include "base/gtest.h"
 #include "base/hash.h"
@@ -45,6 +46,7 @@ extern "C" {
 #endif
 #include "server/serializer_commons.h"
 #include "server/server_state.h"
+#include "server/snapshot.h"
 #include "server/test_utils.h"
 #include "strings/human_readable.h"
 
@@ -4024,6 +4026,43 @@ TEST_F(RdbTest, SnapshotEgressThrottle) {
 
   // Sanity: the slowdown is caused by the limit, not by inherent save cost.
   EXPECT_GT(t_lim, t_base * 3);
+}
+
+TEST_F(RdbTest, BufferedMutationYieldsAfterCpuSlice) {
+  absl::FlagSaver fs;
+  ASSERT_EQ(Run({"config", "set", "serialization_max_chunk_size", "1024"}), "OK");
+  ASSERT_EQ(Run({"config", "set", "snapshot_output_buffer_limit", "1mb"}), "OK");
+  ASSERT_EQ(Run({"set", "key", string(4096, 'a')}), "OK");
+
+  auto sid = Shard("key", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    struct Sink : SliceSnapshot::SnapshotDataConsumerInterface {
+      void ConsumeData(string, ExecutionState*) override {
+        consumed = true;
+      }
+      void Finalize() override {
+      }
+      bool consumed = false;
+    } sink;
+
+    ExecutionState cntx;
+    DbContext ctx{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()};
+    auto& db = ctx.GetDbSlice(sid);
+    SliceSnapshot snapshot(CompressionMode::NONE, &db, &sink, &cntx, DflyVersion::CURRENT_VER);
+    auto* lock = EngineShard::tlocal()->shard_lock();
+    lock->Acquire(IntentLock::EXCLUSIVE);
+    snapshot.Start(false, SliceSnapshot::SnapshotFlush::kAllow);
+    lock->Release(IntentLock::EXCLUSIVE);
+
+    // Exhaust this fiber's slice without letting traversal reach the bucket. The chunk fits in
+    // the buffer, so only a cooperative yield lets the writer run before FindMutable returns.
+    while (ThisFiber::GetRunningTimeCycles() < base::CycleClock::FromUsec(1500)) {
+    }
+    std::ignore = db.FindMutable(ctx, "key");
+    EXPECT_EQ(snapshot.GetStats().buckets_on_change, 1u);
+    EXPECT_TRUE(sink.consumed);
+    snapshot.WaitSnapshotting();
+  });
 }
 
 // With an output buffer, writes to buckets the traversal has not reached yet queue their

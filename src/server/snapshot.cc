@@ -305,6 +305,11 @@ std::error_code SliceSnapshot::ConsumeBigValueChunk(std::string data) {
 
   HandleFlushData(std::move(data));
   ++ServerState::tlocal()->stats.big_value_preemptions;
+
+  // Buffer capacity bounds bytes, not CPU time. Give I/O and the writer a turn at a safe
+  // chunk boundary, without pacing a mutation like traversal or waiting for the sink.
+  if (OnMutationPath() && ThisFiber::GetRunningTimeCycles() >= base::CycleClock::FromUsec(1000))
+    ThisFiber::Yield();
   return {};
 }
 

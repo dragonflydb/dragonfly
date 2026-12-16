@@ -474,6 +474,123 @@ TEST_F(TransactionTest, LazyLockDisjointKeyMarkedOutOfOrder) {
   fb_v.Join();
 }
 
+TEST_F(TransactionTest, DeferredOutOfOrderPollBypassesContinuation) {
+  static CommandId cid{"tx_test_ooo", 0, -1, 1, -1, acl::NONE};
+  auto continuation = MakeTx(&cid, {kShard0Key, kShard2Key});
+  auto holder = MakeTx(&cid, {kShard0AltKey});
+  vector<string> keys;
+  for (unsigned i = 0; keys.size() < 2; ++i) {
+    string key = "disjoint" + to_string(i);
+    if (Shard(key, shard_set->size()) == 0)
+      keys.push_back(key);
+  }
+  auto first = MakeTx(&cid, {keys[0]});
+  auto second = MakeTx(&cid, {keys[1]});
+
+  OnShard(1, [&] { continuation->Execute(Noop, false); });
+  auto parked = ParkHoldingRunningTx(0, holder.get());
+  ASSERT_TRUE(parked->WaitParked());
+
+  // A generic repoll cannot get past the continuation, even though the keys are unlocked.
+  vector<Transaction*> order;
+  auto record = [&](Transaction* tx, EngineShard*) {
+    order.push_back(tx);
+    return OpStatus::OK;
+  };
+  auto a = pp_->at(1)->LaunchFiber([&] { first->Execute(record, true); });
+  EXPECT_TRUE(PollDropped(first.get(), 0, 1));
+
+  // Replay runs the continuation first, unlinking its poll from between the two disjoint hops.
+  auto middle = pp_->at(1)->LaunchFiber([&] { continuation->Execute(Noop, false); });
+  EXPECT_TRUE(PollDropped(continuation.get(), 0, 1));
+  auto b = pp_->at(1)->LaunchFiber([&] { second->Execute(record, true); });
+  EXPECT_TRUE(PollDropped(second.get(), 0, 1));
+
+  OnShard(0, [&] { EngineShard::tlocal()->PollExecution("duplicate", first.get()); });
+  parked->ReleaseAndJoin();
+  middle.Join();
+  OnShard(0, [&] {
+    EXPECT_EQ(EngineShard::tlocal()->GetContTx(), continuation.get());
+    EXPECT_THAT(order, ElementsAre(first.get(), second.get()));
+    for (const auto& key : keys)
+      EXPECT_TRUE(first->GetDbSlice(0).CheckLock(IntentLock::EXCLUSIVE, 0, key));
+  });
+
+  OnShard(1, [&] { continuation->Execute(Noop, true); });
+  a.Join();
+  b.Join();
+}
+
+TEST_F(TransactionTest, QueueScanRetiresDeferredPollsBeforeReuse) {
+  static CommandId read{"tx_test_read", CO::READONLY, -1, 1, -1, acl::NONE};
+  static CommandId exec{"EXEC", 0, -1, 1, -1, acl::NONE};
+  auto holder = MakeTx(&read, {kShard0AltKey});
+  auto trigger = MakeTx(&read, {kShard0Key});
+  auto continuation = MakeTx(&read, {kShard0Key});
+  auto older = MakeTx(&read, {kShard0Key});
+  boost::intrusive_ptr<Transaction> reused(new Transaction(&exec));
+  reused->StartMultiNonAtomic(Transaction::SHARD_LOCAL);
+  string_view args[] = {kShard0Key};
+
+  auto parked = ParkHoldingRunningTx(0, holder.get());
+  ASSERT_TRUE(parked->WaitParked());
+
+  // All reads can run out of order. Replaying the first poll will also run the following
+  // reads via the regular queue, before the replay loop reaches their deferred polls.
+  auto submit = [&](Transaction* tx, Transaction::RunnableType cb) {
+    OnShard(0, [&] {
+      if (tx == reused.get()) {
+        tx->MultiSwitchCmd(&read);
+        ASSERT_EQ(tx->InitByArgs(&namespaces->GetDefaultNamespace(), 0, CmdArgList{args}),
+                  OpStatus::OK);
+      }
+      tx->SingleHopAsync(cb);
+    });
+    EXPECT_TRUE(PollDropped(tx, 0, 0));
+  };
+
+  // Observe the lifetimes of both the poll that starts replay and the reads it picks up.
+  auto live = make_shared<int>();
+  auto queued = MakeTx(&read, {kShard0Key});
+  for (auto* tx : {trigger.get(), queued.get()})
+    tx->SetTrackingCallback([live](Transaction*) {});
+  submit(trigger.get(), Noop);
+  submit(queued.get(), Noop);
+  submit(reused.get(), Noop);
+
+  fb2::Done entered, resume;
+  auto cont = pp_->at(1)->LaunchFiber([&] {
+    continuation->Execute(
+        [&](Transaction*, EngineShard*) {
+          entered.Notify();
+          resume.Wait();
+          return OpStatus::OK;
+        },
+        false);
+  });
+  EXPECT_TRUE(PollDropped(continuation.get(), 0, 1));
+  parked->release.Notify();
+  ASSERT_TRUE(entered.WaitFor(5s));
+  trigger.reset();
+  queued.reset();
+  EXPECT_EQ(live.use_count(), 1);
+
+  // The squasher can already reuse its transaction while the scan is parked. The new
+  // command must queue behind the older poll instead of inheriting the first command's place.
+  vector<Transaction*> order;
+  auto record = [&](Transaction* tx, EngineShard*) {
+    order.push_back(tx);
+    return OpStatus::OK;
+  };
+  submit(older.get(), record);
+  submit(reused.get(), record);
+  resume.Notify();
+  parked->fiber.Join();
+  cont.Join();
+  EXPECT_THAT(order, ElementsAre(older.get(), reused.get()));
+  OnShard(1, [&] { continuation->Execute(Noop, true); });
+}
+
 // Same as LazyLockDisjointKeyMarkedOutOfOrder, but Z is driven by SingleHopAsync (async squashed
 // commands, used when tiering is on) instead of Execute. Z runs optimistically inline and parks
 // while holding running_tx_ (like a snapshot OnChange waiting for tiered reads), so V's poll on

@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <absl/container/inlined_vector.h>
-
 #include <array>
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 
@@ -101,6 +99,9 @@ class EngineShard {
 
   // Call after running inlined to keep progress on the transaction queue if it was interrupted
   void PollExecutionIfDeferred();
+
+  // Unlink a pending poll on this shard and transfer its owning reference to the caller.
+  boost::intrusive_ptr<Transaction> TakeDeferredPoll(Transaction* trans);
 
   // Returns transaction queue.
   TxQueue* txq() {
@@ -316,6 +317,7 @@ class EngineShard {
   EngineShard(util::ProactorBase* pb, mi_heap_t* heap);
 
   void PollExecutionInternal(const char* context, Transaction* trans);
+  void DeferPoll(Transaction* trans);
 
   // blocks the calling fiber.
   void Shutdown();  // called before destructing EngineShard.
@@ -367,9 +369,8 @@ class EngineShard {
   Transaction* running_tx_ = nullptr;
   bool needs_repoll_ = false;  // set when running_tx_ interrupted a PollExecution call
 
-  // Dropped polls of blocked transactions, which a repoll without trans can't reach.
-  // Owning: a stale entry can outlive its hop.
-  absl::InlinedVector<boost::intrusive_ptr<Transaction>, 4> deferred_polls_;
+  // Circular FIFO with one owning reference per deferred hop, even across repeated polls.
+  Transaction* deferred_tail_ = nullptr;
 
   std::string continuation_debug_id_;
   unsigned poll_depth_ = 0;  // PollExecutionInternal calls in progress
