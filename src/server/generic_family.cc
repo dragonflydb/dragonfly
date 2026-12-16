@@ -1531,6 +1531,10 @@ void GenericFamily::Delex(CmdArgParser parser, CommandContext* cmd_cntx) {
     if (!mut_res.ok())
       return 0;
     db_slice.DelMutable(tx->GetDbContext(), std::move(*mut_res));
+
+    // Replicate the deletion because the condition may differ on a replica.
+    if (es->journal())
+      RecordJournal(tx->GetOpArgs(es), "DEL"sv, ArgSlice{key});
     return 1;
   };
 
@@ -3037,7 +3041,8 @@ void GenericFamily::Register(CommandRegistry* registry) {
   registry->StartFamily();
   *registry
       << CI{"DEL", CO::JOURNALED | CO::NO_AUTOJOURNAL, -2, 1, -1, acl::kDel}.SetAsyncHandler(CmdDel)
-      << CI{"DELEX", CO::JOURNALED | CO::FAST, -2, 1, 1, acl::kDelEx}.HFUNC(Delex)
+      << CI{"DELEX", CO::JOURNALED | CO::FAST | CO::NO_AUTOJOURNAL, -2, 1, 1, acl::kDelEx}.HFUNC(
+             Delex)
       /* Redis compatibility:
        * We don't allow PING during loading since in Redis PING is used as
        * failure detection, and a loading server is considered to be

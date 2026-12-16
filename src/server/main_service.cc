@@ -2382,8 +2382,8 @@ bool Service::TryEvalDelex(const EvalArgs& args, CommandContext* cmd_cntx) {
 
   const CommandId* delex = registry_.Find("DELEX");
 
-  // EVAL's transaction is never scheduled. DELEX runs in its own single-hop transaction, so it
-  // is journaled with its native command and arguments.
+  // DELEX runs in its own single-hop transaction and journals DEL only on success.
+  // EVAL's transaction is never scheduled.
   intrusive_ptr<Transaction> tx{new Transaction{delex}};
   if (tx->InitByArgs(cntx->ns, cntx->db_index(), delex_args) != OpStatus::OK)
     return false;

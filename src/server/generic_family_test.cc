@@ -2573,6 +2573,31 @@ TEST_F(GenericFamilyTest, SortGet) {
   ASSERT_THAT(resp, RespElementsAre("1", "first", "2", "second", "3", "third"));
 }
 
+TEST_F(GenericFamilyTest, DelexJournal) {
+  pp_->at(Shard("lock", shard_set->size()))->Await([&] {
+    journal::AcquireUser();
+    absl::Cleanup release_journal = [] { journal::ReleaseUser(); };
+    const vector<string_view> commands[] = {{"delex", "lock", "IFEQ", "token"}, {"delex", "lock"}};
+    for (const auto& cmd : commands) {
+      SCOPED_TRACE(absl::StrJoin(cmd, " "));
+      ASSERT_EQ(Run({"set", "lock", "token"}), "OK");
+      const auto lsn = journal::GetLsn();
+      EXPECT_THAT(Run({"delex", "lock", "IFEQ", "wrong"}), IntArg(0));
+      ASSERT_EQ(journal::GetLsn(), lsn);
+
+      EXPECT_THAT(Run(cmd), IntArg(1));
+      ASSERT_EQ(journal::GetLsn(), lsn + 1);
+      io::BytesSource source{journal::GetEntry(lsn)};
+      JournalReader reader{&source, 0};
+      journal::ParsedEntry entry;
+      ASSERT_FALSE(reader.ReadEntry(&entry));
+      ASSERT_EQ(entry.cmd.size(), 2);
+      EXPECT_EQ(entry.cmd[0], "DEL");
+      EXPECT_EQ(entry.cmd[1], "lock");
+    }
+  });
+}
+
 TEST_F(GenericFamilyTest, Delex) {
   // DELEX without condition behaves like DEL
   Run({"set", "key1", "value1"});
