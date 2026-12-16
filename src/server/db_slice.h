@@ -771,6 +771,10 @@ class DbSlice {
 
   void CallChangeCallbacks(DbIndex id, const ChangeReq& cr) const;
 
+  // Bumps up a fetched cache-mode entry, if it still exists, after running the change callbacks
+  // for the buckets the bump touches. May suspend while waiting for those buckets.
+  void BumpFetchedItem(DbIndex db_index, uint64_t key_hash);
+
   ShardId shard_id_;
   uint8_t cache_mode_ : 1;
 
