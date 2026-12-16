@@ -160,6 +160,45 @@ async def test_http_api(df_server: DflyInstance):
     assert await client.ttl("foo") > 0
 
 
+@dfly_args({"proactor_threads": "1", "expose_http_api": "true"})
+async def test_http_auth_follows_runtime_default_user(df_server: DflyInstance):
+    """HTTP auth must track the live default user, not the startup requirepass (#8670)."""
+    client = df_server.client()
+    url = f"http://localhost:{df_server.port}/"
+
+    # A password set at runtime via ACL SETUSER protects the HTTP interface.
+    await client.execute_command("ACL", "SETUSER", "default", ">runtimepass")
+    async with get_http_session() as session:
+        assert (await session.get(url)).status == 401
+    async with get_http_session("default", "runtimepass") as session:
+        assert (await session.get(url)).status == 200
+
+    # Rotation via CONFIG SET requirepass rejects the old password.
+    await client.execute_command("CONFIG", "SET", "requirepass", "newpass")
+    async with get_http_session("default", "runtimepass") as session:
+        assert (await session.get(url)).status == 401
+    async with get_http_session("default", "newpass") as session:
+        assert (await session.get(url)).status == 200
+
+    # Clearing the password reopens the interface.
+    await client.execute_command("CONFIG", "SET", "requirepass", "")
+    async with get_http_session() as session:
+        assert (await session.get(url)).status == 200
+
+
+@dfly_args({"proactor_threads": "1", "requirepass": "XXX", "admin_port": 1113})
+async def test_admin_http_auth_follows_runtime_requirepass(df_server: DflyInstance):
+    """The admin port HTTP auth reads the current requirepass, like RESP AUTH (#8670)."""
+    client = df_server.client(password="XXX")
+    url = f"http://localhost:{df_server.admin_port}/"
+
+    await client.execute_command("CONFIG", "SET", "requirepass", "newpass")
+    async with get_http_session("default", "XXX") as session:
+        assert (await session.get(url)).status == 401
+    async with get_http_session("default", "newpass") as session:
+        assert (await session.get(url)).status == 200
+
+
 @dfly_args({"proactor_threads": "1", "expose_http_api": "true", "requirepass": "XXX"})
 async def test_password_on_http_api(df_server: DflyInstance):
     async with get_http_session("default", "badpass") as session:
