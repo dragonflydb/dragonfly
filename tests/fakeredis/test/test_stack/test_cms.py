@@ -1,37 +1,52 @@
 import pytest
 import redis
+import valkey
 
+from fakeredis._typing import ClientType
 from test import testtools
+from test.testtools import get_protocol_version
 
 json_tests = pytest.importorskip("probables")
-
 pytestmark = []
+pytestmark.extend(
+    [
+        pytest.mark.unsupported_server_types("dragonfly", "kividb"),
+    ]
+)
 
 
-def test_cms_create(r: redis.Redis):
+def test_cms_type(r: ClientType):
+    assert r.cms().initbydim("cmsDim", 100, 5)
+    assert r.type("cmsDim") == b"CMSk-TYPE"
+
+
+def test_cms_create(r: ClientType):
     assert r.cms().initbydim("cmsDim", 100, 5)
     assert r.cms().initbyprob("cmsProb", 0.01, 0.01)
 
-    with pytest.raises(redis.exceptions.ResponseError):
+    with pytest.raises(Exception) as ctx:
         r.cms().initbydim("cmsDim", 1, 5)
 
-    with pytest.raises(redis.exceptions.ResponseError):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception) as ctx:
         r.cms().initbydim("cmsDim2", 0, 5)
-
-    with pytest.raises(redis.exceptions.ResponseError):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception) as ctx:
         r.cms().initbydim("cmsDim2", 3, 0)
-
-    with pytest.raises(redis.exceptions.ResponseError):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception) as ctx:
         r.cms().initbyprob("cmsProb", 0.01, 0.1)
-
-    with pytest.raises(redis.exceptions.ResponseError):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception) as ctx:
         r.cms().initbyprob("cmsProb2", 2, 0.01)
-
-    with pytest.raises(redis.exceptions.ResponseError):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception) as ctx:
         r.cms().initbyprob("cmsProb2", 0.01, 0)
 
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
 
-def test_cms_incrby(r: redis.Redis):
+
+def test_cms_incrby(r: ClientType):
     assert r.cms().initbydim("cmsDim", 100, 5)
     assert r.cms().initbyprob("cmsProb", 0.01, 0.01)
 
@@ -41,23 +56,29 @@ def test_cms_incrby(r: redis.Redis):
     assert r.cms().query("cmsDim", "foo", "bar") == [7, 1]
     assert r.cms().query("cmsDim", "noexist") == [0]
 
-    with pytest.raises(redis.exceptions.ResponseError):
+    with pytest.raises(Exception) as ctx:
         r.cms().query("cmsDim")
 
-    with pytest.raises(redis.exceptions.ResponseError):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception) as ctx:
         r.cms().query("noexist", "foo")
 
-    with pytest.raises(redis.exceptions.ResponseError):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception) as ctx:
         testtools.raw_command(r, "CMS.INCRBY", "cmsDim", "foo", 1, "bar")
 
-    with pytest.raises(redis.exceptions.ResponseError, match="CMS: key does not exist"):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception, match="CMS: key does not exist") as ctx:
         r.cms().incrby("noexist", ["foo", "bar"], [3, 4])
 
-    with pytest.raises(redis.exceptions.ResponseError, match="CMS: Cannot parse number"):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception, match="CMS: Cannot parse number") as ctx:
         r.cms().incrby("cmsDim", ["foo", "bar"], [3, "four"])
 
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
 
-def test_cms_merge(r: redis.Redis):
+
+def test_cms_merge(r: ClientType):
     assert r.cms().initbydim("cmsDim", 100, 5)
     assert r.cms().initbydim("cms2", 100, 5)
 
@@ -66,30 +87,30 @@ def test_cms_merge(r: redis.Redis):
     assert r.cms().merge("cmsDim", 1, ["cms2"])
     assert r.cms().query("cmsDim", "foo", "bar") == [4, 1]
 
-    with pytest.raises(redis.exceptions.ResponseError, match="CMS: key does not exist"):
+    with pytest.raises(Exception, match="CMS: key does not exist") as ctx:
         r.cms().merge("noexist", 1, ["cms2"])
 
-    # This shared test hard-coded one error string, but the FakeStrictRedis run can raise a different one.
-    with pytest.raises(
-        redis.exceptions.ResponseError,
-        match=r"CMS: (wrong number of keys|Number of keys must be positive)",
-    ):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception, match="CMS: Number of keys must be positive") as ctx:
         r.cms().merge("cms2", 0, ["cmsDim"])
 
-    with pytest.raises(
-        redis.exceptions.ResponseError,
-        match="wrong number of arguments for '.*' command",
-    ):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception, match="wrong number of arguments for '.*' command") as ctx:
         r.cms().merge("cms2", 1, [])
 
-    with pytest.raises(redis.exceptions.ResponseError, match="CMS: wrong number of keys/weights"):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception, match="CMS: wrong number of keys/weights") as ctx:
         r.cms().merge("cmsDim", 1, ["cms2", "cms1"], [4, 3])
 
-    with pytest.raises(redis.exceptions.ResponseError, match="CMS: key does not exist"):
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
+    with pytest.raises(Exception, match="CMS: key does not exist") as ctx:
         r.cms().merge("cmsDim", 2, ["cms2", "noexist"], [4, 3])
 
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
 
-def test_cms_info(r: redis.Redis):
+
+@pytest.mark.supported_server_versions(min_redis_ver="7")
+def test_cms_info(r: ClientType):
     assert r.cms().initbydim("A", 1000, 5)
     assert r.cms().initbydim("B", 1000, 5)
     assert r.cms().initbydim("C", 1000, 5)
@@ -107,16 +128,22 @@ def test_cms_info(r: redis.Redis):
     assert r.cms().merge("C", 2, ["A", "B"], ["2", "3"])
     assert r.cms().query("C", "foo", "bar", "baz") == [16, 15, 21]
     info = r.cms().info("A")
-    assert info.width == 1000
-    assert info.depth == 5
-    assert info.count == 17
-
-    with pytest.raises(redis.exceptions.ResponseError, match="CMS: key does not exist"):
+    if get_protocol_version(r) == 2:
+        assert info.width == 1000
+        assert info.depth == 5
+        assert info.count == 17
+    else:
+        assert info[b"width"] == 1000
+        assert info[b"depth"] == 5
+        assert info[b"count"] == 17
+    with pytest.raises(Exception, match="CMS: key does not exist") as ctx:
         r.cms().info("noexist")
+
+    assert isinstance(ctx.value, (redis.ResponseError, valkey.ResponseError))
 
 
 @pytest.mark.xfail(reason="Bug in pyprobables")
-def test_cms_merge_fail(r: redis.Redis):
+def test_cms_merge_fail(r: ClientType):
     assert r.cms().initbydim("A", 1000, 5)
     assert r.cms().initbydim("B", 1000, 5)
     assert r.cms().initbydim("C", 1000, 5)
