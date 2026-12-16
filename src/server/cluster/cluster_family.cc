@@ -518,10 +518,12 @@ namespace {
 // The journal record must be emitted from inside that transaction, so that every shard uses the
 // transaction's txid. Replicas rendezvous all their flows on this record keyed by txid, so two
 // records sharing one txid make those flows wait for each other forever.
-void DeleteSlots(Transaction* trans, const SlotRanges& slots_ranges) {
+void DeleteSlots(Transaction* trans, Namespace* ns, const SlotRanges& slots_ranges) {
   if (slots_ranges.Empty()) {
     return;
   }
+
+  DCHECK(ns != nullptr);
 
   vector<string> args;
   args.reserve(slots_ranges.Size() * 2 + 1);
@@ -533,8 +535,8 @@ void DeleteSlots(Transaction* trans, const SlotRanges& slots_ranges) {
   vector<string_view> args_view(args.begin(), args.end());
 
   trans->Execute(
-      [&slots_ranges, &args_view](Transaction* t, EngineShard* shard) {
-        namespaces->GetDefaultNamespace().GetDbSlice(shard->shard_id()).FlushSlots(slots_ranges);
+      [&slots_ranges, &args_view, ns](Transaction* t, EngineShard* shard) {
+        ns->GetDbSlice(shard->shard_id()).FlushSlots(slots_ranges);
 
         // TODO: Break slot migration upon FLUSHSLOTS
         if (shard->journal()) {
@@ -634,7 +636,7 @@ void ClusterFamily::DflyClusterConfig(CmdArgParser parser, CommandContext* cmd_c
       auto deleted_slots = (before.GetRemovedSlots(after)).ToSlotRanges();
       deleted_slots.Merge(outgoing_migrations.slot_ranges);
       deleted_slots.Merge(incoming_slots_to_flush);
-      DeleteSlots(cmd_cntx->tx(), deleted_slots);
+      DeleteSlots(cmd_cntx->tx(), &namespaces->GetDefaultNamespace(), deleted_slots);
       LOG_IF(INFO, !deleted_slots.Empty())
           << "Flushing newly unowned slots: " << deleted_slots.ToString();
     }
@@ -703,6 +705,10 @@ void ClusterFamily::DflyClusterGetSlotInfo(CmdArgParser parser, CommandContext* 
     return cmd_cntx->SendError(kSyntaxErr);
   }
 
+  auto* server_cntx = cmd_cntx->server_conn_cntx();
+  Namespace* ns =
+      (server_cntx && server_cntx->ns) ? server_cntx->ns : &namespaces->GetDefaultNamespace();
+
   // Collect in rounds of up to all slots, which bounds memory however many slots are requested.
   // Waking up a shard thread costs more than reading its stats, so every round visits each shard
   // once. The shards add their stats one after another, which needs no locking.
@@ -729,7 +735,7 @@ void ClusterFamily::DflyClusterGetSlotInfo(CmdArgParser parser, CommandContext* 
     round_stats.assign(count, SlotStats{});
     for (ShardId sid = 0; sid < shard_set->size(); ++sid) {
       shard_set->pool()->at(sid)->AwaitBrief([&] {
-        const auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(sid);
+        const auto& db_slice = ns->GetDbSlice(sid);
         db_slice.AddSlotStats({round_slots.data(), count}, absl::MakeSpan(round_stats));
       });
     }
@@ -774,7 +780,7 @@ void ClusterFamily::DflyClusterFlushSlots(CmdArgParser parser, CommandContext* c
     slot_ranges.emplace_back(SlotRange{slot_start, slot_end});
   } while (parser.HasNext());
 
-  DeleteSlots(cmd_cntx->tx(), SlotRanges(std::move(slot_ranges)));
+  DeleteSlots(cmd_cntx->tx(), &cmd_cntx->tx()->GetNamespace(), SlotRanges(std::move(slot_ranges)));
 
   return cmd_cntx->SendOk();
 }
@@ -1027,7 +1033,7 @@ void ClusterFamily::InitMigration(CmdArgParser parser, CommandContext* cmd_cntx)
     boost::intrusive_ptr<Transaction> flush_tx(
         new Transaction{server_family_->service().FindCmd("DFLYCLUSTER")});
     flush_tx->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
-    DeleteSlots(flush_tx.get(), slots);
+    DeleteSlots(flush_tx.get(), &namespaces->GetDefaultNamespace(), slots);
   }
 
   if (migration->GetState() == MigrationState::C_FATAL) {
