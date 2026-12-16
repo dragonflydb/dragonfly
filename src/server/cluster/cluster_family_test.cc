@@ -1739,6 +1739,74 @@ TEST_F(ClusterFamilyTest, FlushSlotsStopsAfterDatabaseFlush) {
   });
 }
 
+// In cache mode, bumping a fetched entry first runs the change callbacks for the buckets the bump
+// touches. FlushSlots' callback deletes the entry when it belongs to a flushed slot, so the bump
+// must skip it instead of moving a freed slot.
+TEST_F(ClusterFamilyTest, FlushSlotsDuringCacheModeBump) {
+  absl::FlagSaver flag_saver;
+  SetTestFlag("cache_mode", "true");
+  ResetService();
+  ConfigSingleNodeCluster(GetMyId());
+
+  pp_->at(0)->Await([&] {
+    auto* es = EngineShard::tlocal();
+    ASSERT_NE(es, nullptr);
+    auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(es->shard_id());
+    DbContext cntx{
+        .ns = &namespaces->GetDefaultNamespace(), .db_index = 0, .time_now_ms = GetCurrentTimeMs()};
+
+    auto* table = db_slice.GetTables(0);
+    auto in_stash = [](PrimeTable::iterator it) {
+      return it.bucket_id() >= PrimeTable::kBucketNum;
+    };
+
+    // Only a bump from a stash bucket invokes the change callbacks.
+    string stash_key;
+    size_t num_keys = 0;
+    for (; stash_key.empty(); ++num_keys) {
+      ASSERT_LT(num_keys, 5000u) << "Failed to populate a stash bucket";
+      string key = absl::StrCat("key:", num_keys);
+      PrimeValue value;
+      value.SetString(key);
+      auto res = db_slice.AddOrUpdate(cntx, key, std::move(value), 0);
+      ASSERT_TRUE(res.ok());
+      if (in_stash(res->it.GetInnerIt()))
+        stash_key = key;
+    }
+
+    const SlotId slot = KeySlot(stash_key);
+    es->shard_lock()->Acquire(IntentLock::EXCLUSIVE);
+    db_slice.FlushSlots(SlotRanges({{.start = slot, .end = slot}}));
+    es->shard_lock()->Release(IntentLock::EXCLUSIVE);
+
+    ASSERT_TRUE(db_slice.HasRegisteredCallbacks());
+    ASSERT_TRUE(db_slice.FindReadOnly(cntx, stash_key, OBJ_STRING).ok());
+    ASSERT_TRUE(in_stash(table->Find(stash_key)));
+    const auto bumps_before = db_slice.GetStats().events.bumpups;
+    db_slice.OnCbFinishBlocking();
+
+    // We haven't yielded to the flush fiber, so only the callback could have deleted the key.
+    EXPECT_FALSE(IsValid(table->Find(stash_key)));
+    EXPECT_EQ(db_slice.GetStats().events.bumpups, bumps_before);
+
+    ASSERT_TRUE(WaitUntilCondition([&] { return !db_slice.HasRegisteredCallbacks(); }, 5s));
+    size_t survivors = 0;
+    for (size_t i = 0; i < num_keys; ++i) {
+      string key = absl::StrCat("key:", i);
+      auto it = table->Find(key);
+      if (KeySlot(key) == slot) {
+        EXPECT_FALSE(IsValid(it)) << key;
+      } else {
+        ASSERT_TRUE(IsValid(it)) << key;
+        EXPECT_EQ(it->second.ToString(), key);
+        ++survivors;
+      }
+    }
+    EXPECT_EQ(db_slice.DbSize(0), survivors);
+    EXPECT_EQ(db_slice.entries_count(), survivors);
+  });
+}
+
 TEST_F(ClusterFamilyTest, ClusterCrossSlot) {
   ConfigSingleNodeCluster(GetMyId());
 

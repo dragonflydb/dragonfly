@@ -2402,46 +2402,52 @@ void DbSlice::PerformDeletionAtomic(PrimeIterator del_it, string_view key, DbTab
   memory_budget_ += (value_heap_size + key_size_used);
 }
 
+void DbSlice::BumpFetchedItem(DbIndex db_index, uint64_t key_hash) {
+  auto& db = *db_arr_[db_index];
+
+  // FindFirst matches only short fingerprints, so compare the full hash: BumpUp relies on it
+  // to locate the entry's home bucket. It is computed only for entries whose fingerprint
+  // matches, usually just the fetched one.
+  auto matches_hash = [&](const PrimeKey& key) { return db.prime.DoHash(key) == key_hash; };
+
+  const PrimeIterator it = db.prime.FindFirst(key_hash, matches_hash);
+  if (!IsValid(it))
+    return;
+
+  if (!change_cb_.empty()) {
+    // CVCUponBump reports no bucket for a regular-bucket entry, but BumpUp still swaps slots
+    // within its bucket.
+    absl::InlinedVector<BucketIdentity, 4> touched{it.bucket_address()};
+    auto bump_cb = [&](PrimeTable::bucket_iterator bit) {
+      CallChangeCallbacks(db_index, ChangeReq{bit});
+      touched.push_back(bit.bucket_address());
+    };
+    db.prime.CVCUponBump(it, key_hash, bump_cb);
+
+    // We must not change the order of the touched buckets during serialization
+    for (const BucketIdentity bucket : touched)
+      WaitForBucketUnblocked(bucket);
+
+    // A change callback may have deleted the entry, e.g. FlushSlots or another entry may have taken
+    // its place.
+    if (!it.IsOccupied() || !matches_hash(it->first))
+      return;
+  }
+
+  PrimeBumpPolicy policy;
+  const auto bump_it = db.prime.BumpUp(it, key_hash, policy);
+  if (bump_it != it)  // the item was bumped
+    ++events_.bumpups;
+}
+
 void DbSlice::OnCbFinishBlocking() {
   if (IsCacheMode() && !fetched_items_.empty()) {
     // The loop below may suspend and lookups may refill fetched_items_ meanwhile, so iterate a
     // moved-out local.
     auto fetched_items = std::move(fetched_items_);
     fetched_items_ = {};
-    for (const auto& [key_hash, db_index] : fetched_items) {
-      auto& db = *db_arr_[db_index];
-
-      // FindFirst matches only short fingerprints, so compare the full hash: BumpUp relies on it
-      // to locate the entry's home bucket. It is computed only for entries whose fingerprint
-      // matches, usually just the fetched one.
-      auto predicate = [&](const PrimeKey& key) { return db.prime.DoHash(key) == key_hash; };
-
-      PrimeIterator it = db.prime.FindFirst(key_hash, predicate);
-
-      if (!IsValid(it)) {
-        continue;
-      }
-
-      if (!change_cb_.empty()) {
-        // CVCUponBump reports no bucket for a regular-bucket entry, but BumpUp still swaps slots
-        // within its bucket.
-        absl::InlinedVector<BucketIdentity, 4> touched{it.bucket_address()};
-        auto bump_cb = [&](PrimeTable::bucket_iterator bit) {
-          CallChangeCallbacks(db_index, ChangeReq{bit});
-          touched.push_back(bit.bucket_address());
-        };
-        db.prime.CVCUponBump(it, key_hash, bump_cb);
-
-        // We must not change the order of the touched buckets during serialization
-        for (BucketIdentity bucket : touched)
-          WaitForBucketUnblocked(bucket);
-      }
-      PrimeBumpPolicy policy;
-      auto bump_it = db.prime.BumpUp(it, key_hash, policy);
-      if (bump_it != it) {  // the item was bumped
-        ++events_.bumpups;
-      }
-    }
+    for (const auto& [key_hash, db_index] : fetched_items)
+      BumpFetchedItem(db_index, key_hash);
 
     // Hand the allocation back unless lookups refilled the set while the loop was suspended.
     // clear() keeps small allocations.
