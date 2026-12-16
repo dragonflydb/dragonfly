@@ -1497,44 +1497,41 @@ void GenericFamily::Delex(CmdArgParser parser, CommandContext* cmd_cntx) {
   // Execute conditional delete
   auto cb = [key, compare_str](Transaction* tx, EngineShard* es) -> OpResult<uint32_t> {
     auto& db_slice = tx->GetDbSlice(es->shard_id());
-    auto it_res = db_slice.FindMutable(tx->GetDbContext(), key, OBJ_STRING);
 
-    // Key doesn't exist
+    // Compare on a read-only lookup, like GET: a key that is not deleted must not count as
+    // modified, which would abort transactions that WATCH it.
+    auto it_res = db_slice.FindReadOnly(tx->GetDbContext(), key, OBJ_STRING);
     if (!it_res.ok()) {
       if (it_res.status() == OpStatus::KEY_NOTFOUND)
         return 0;
       return it_res.status();
     }
 
-    // Get the value
-    const PrimeValue& pv = it_res->it->second;
-    // Check condition
+    const PrimeValue& pv = (*it_res)->second;
     bool should_delete = false;
-
     if (pv.IsExternal()) {
       util::fb2::Future<io::Result<bool>> fut = ReadTiered<bool>(
           tx->GetDbIndex(), key, pv, [&](string_view val) { return compare_str(val); },
           es->tiered_storage());
 
       auto result = fut.Get();
-      // The read may have uploaded the value back into memory and accounted for it right away,
-      // which leaves the updater's baseline behind. Resync before any return.
-      it_res->post_updater.ResyncBaseline();
       if (!result)
-        // Tiered storage read failed - return generic I/O error
         return OpStatus::IO_ERROR;
       should_delete = *result;
     } else {
       should_delete = compare_str(pv.ToString());
     }
 
-    // Delete if condition is met
-    if (should_delete) {
-      db_slice.DelMutable(tx->GetDbContext(), std::move(*it_res));
-      return 1;
-    }
+    if (!should_delete)
+      return 0;
 
-    return 0;
+    // The key is locked by this transaction, but a tiered read may have suspended the fiber,
+    // so look it up again rather than reuse the read-only iterator.
+    auto mut_res = db_slice.FindMutable(tx->GetDbContext(), key, OBJ_STRING);
+    if (!mut_res.ok())
+      return 0;
+    db_slice.DelMutable(tx->GetDbContext(), std::move(*mut_res));
+    return 1;
   };
 
   OpResult<uint32_t> result = cmd_cntx->tx()->ScheduleSingleHopT(cb);

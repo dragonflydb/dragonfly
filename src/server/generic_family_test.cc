@@ -2587,10 +2587,13 @@ TEST_F(GenericFamilyTest, Delex) {
   EXPECT_EQ(1, CheckedInt({"delex", "key2", "IFEQ", "value2"}));
   EXPECT_THAT(Run({"get", "key2"}), ArgType(RespExpr::NIL));
 
-  // DELEX IFEQ does not delete when values differ
+  // DELEX IFEQ does not delete when values differ, nor abort a transaction that WATCHes the key
   Run({"set", "key3", "value3"});
+  Run({"watch", "key3"});
   EXPECT_EQ(0, CheckedInt({"delex", "key3", "IFEQ", "wrongvalue"}));
-  EXPECT_EQ(Run({"get", "key3"}), "value3");
+  Run({"multi"});
+  Run({"get", "key3"});
+  EXPECT_THAT(Run({"exec"}), RespArray(ElementsAre("value3")));
 
   // DELEX IFNE deletes when values differ
   Run({"set", "key4", "value4"});

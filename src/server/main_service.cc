@@ -2356,6 +2356,56 @@ static bool CanRunSingleShardMulti(bool one_shard, Transaction::MultiMode multi_
   return one_shard && multi_mode == Transaction::LOCK_AHEAD;
 }
 
+bool Service::TryEvalDelex(const EvalArgs& args, CommandContext* cmd_cntx) {
+  // This script returns 0 on a GET mismatch and otherwise deletes the key and returns 1.
+  constexpr string_view kUnlockSha = "b65bebd12bc1a39c8be8c6403d3b774c2e8d5fdb";
+  auto* cntx = cmd_cntx->server_conn_cntx();
+  if (args.sha != kUnlockSha || args.num_keys != 1 || args.keys_args.size() != 2 ||
+      cntx->conn_state.exec_info.IsRunning() || cntx->conn_state.tracking_info_.IsTrackingOn())
+    return false;
+
+  string_view tail[] = {args.keys_args[0], "IFEQ", args.keys_args[1]};
+  ParsedArgs delex_args{facade::ArgSlice{tail}};
+  ParsedArgs key{facade::ArgSlice{tail, 1}};
+
+  // Fall back to Lua unless the script's own GET and DEL are allowed; DELEX does no more than
+  // they do. The script only needs DEL permission on a match, so a speculative check must not
+  // log an ACL denial.
+  acl::AclRulesView rules{cntx->acl_commands, cntx->keys, cntx->pub_sub, cntx->acl_db_idx};
+  auto allowed = [&](string_view name) {
+    const CommandId& cid = *registry_.Find(name);
+    return (cntx->skip_acl_validation || !acl::CheckCommand(rules, cntx->db_index(), cid, key)) &&
+           !VerifyCommandState(cid, key, *cntx);
+  };
+  if (!allowed("GET") || !allowed("DEL"))
+    return false;
+
+  const CommandId* delex = registry_.Find("DELEX");
+
+  // EVAL's transaction is never scheduled. DELEX runs in its own single-hop transaction, so it
+  // is journaled with its native command and arguments.
+  intrusive_ptr<Transaction> tx{new Transaction{delex}};
+  if (tx->InitByArgs(cntx->ns, cntx->db_index(), delex_args) != OpStatus::OK)
+    return false;
+
+  auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
+  CapturingReplyBuilder reply{ReplyMode::FULL, rb->GetRespVersion()};
+  CommandContext inner{&reply, cntx};
+  inner.SetupTx(delex, tx.get());
+  inner.SetTailArgs(delex_args);
+  if (InvokeCmd(delex_args, &inner) != DispatchResult::OK) {
+    cmd_cntx->SendError("Internal Error");
+    return true;
+  }
+
+  // A failed DELEX changes nothing, so Lua reruns the script and replies with its own error.
+  auto payload = reply.Take();
+  if (CapturingReplyBuilder::TryExtractError(payload))
+    return false;
+  CapturingReplyBuilder::Apply(std::move(payload), rb);
+  return true;
+}
+
 void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, bool read_only,
                            CommandContext* cmd_cntx) {
   const static size_t kShaSize = 40;
@@ -2371,6 +2421,9 @@ void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, 
   if (!params) {
     return cmd_cntx->SendError(facade::kScriptNotFound);
   }
+
+  if (!read_only && TryEvalDelex(eval_args, cmd_cntx))
+    return;
 
   if (!LoadScript(eval_args.sha, server_family_.script_mgr(), interpreter)) {
     return cmd_cntx->SendError(facade::kScriptNotFound);
