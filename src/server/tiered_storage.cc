@@ -29,6 +29,7 @@
 #include "server/table.h"
 #include "server/tiering/common.h"
 #include "server/tiering/decoders.h"
+#include "server/tiering/external_alloc.h"
 #include "server/tiering/op_manager.h"
 #include "server/tiering/small_bins.h"
 #include "strings/human_readable.h"
@@ -666,6 +667,7 @@ TieredStats TieredStorage::GetStats() const {
     stats.pending_stash_bytes = op_stats.disk_stats.pending_stash_bytes;
     stats.total_heap_buf_allocs = op_stats.disk_stats.heap_buf_alloc_count;
     stats.total_registered_buf_allocs = op_stats.disk_stats.registered_buf_alloc_count;
+    stats.total_grow_limit_hits = op_stats.disk_stats.grow_limit_hits;
     stats.total_failed_grows = op_stats.disk_stats.grow_failures;
     if (op_stats.disk_stats.max_file_size > 0) {
       stats.max_shard_file_utilization =
@@ -767,19 +769,13 @@ int64_t TieredStorage::UploadBudget() const {
 }
 
 void TieredStorage::RunOffloading(DbIndex dbid) {
-  using namespace tiering::literals;
   if (SliceSnapshot::IsSnaphotInProgress())
     return;
 
   // Takes up a small bounded amount of time and is best done before offloading (to be picked up)
   RunDefragScan();
 
-  // Don't run offloading if there's only very little space left
-  auto disk_stats = op_manager_->GetStats().disk_stats;
-  if (disk_stats.allocated_bytes + 1_MB > disk_stats.max_file_size)
-    return;
-
-  if (config_.offload_scan_budget_us == 0)
+  if (config_.offload_scan_budget_us == 0 || !op_manager_->CanOffload())
     return;
 
   string tmp;
@@ -817,7 +813,7 @@ void TieredStorage::RunOffloading(DbIndex dbid) {
     cycles = base::CycleClock::Now() - start_cycles;
     if (base::CycleClock::ToUsec(cycles) >= config_.offload_scan_budget_us)
       break;
-  } while (offloading_cursor_);
+  } while (offloading_cursor_ && op_manager_->CanOffload());
 
   stats_.offloading_usec += base::CycleClock::ToUsec(cycles);
 }
@@ -1040,9 +1036,10 @@ auto TieredStorage::ShouldStash(const tiering::FragmentRef& fragment_ref,
       return std::nullopt;
   }
 
-  if (disk_stats.allocated_bytes + tiering::kPageSize + estimated_size < disk_stats.max_file_size) {
+  // An exact fit in the existing file needs no extra page for growth.
+  const size_t block_size = tiering::ExternalAllocator::GoodSize(estimated_size);
+  if (disk_stats.allocated_bytes + block_size <= disk_stats.max_file_size)
     return blobs;
-  }
   return nullopt;
 }
 
