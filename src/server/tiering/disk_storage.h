@@ -53,8 +53,8 @@ class DiskStorage {
   // Mark segment as free, performed immediately
   void MarkAsFree(DiskSegment segment);
 
-  // Whether a background scan should try to stash more values.
-  bool CanOffload() const;
+  // Check whether a background scan can start its next batch, clearing an expired retry delay.
+  bool CanOffload();
 
   // Allocate a segment and prepare its buffer, requesting growth asynchronously if needed.
   // Every successful preparation must end in a Stash(), otherwise resources are leaked.

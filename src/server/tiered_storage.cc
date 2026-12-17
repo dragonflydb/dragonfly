@@ -29,6 +29,7 @@
 #include "server/table.h"
 #include "server/tiering/common.h"
 #include "server/tiering/decoders.h"
+#include "server/tiering/external_alloc.h"
 #include "server/tiering/op_manager.h"
 #include "server/tiering/small_bins.h"
 #include "strings/human_readable.h"
@@ -1035,9 +1036,10 @@ auto TieredStorage::ShouldStash(const tiering::FragmentRef& fragment_ref,
       return std::nullopt;
   }
 
-  if (disk_stats.allocated_bytes + tiering::kPageSize + estimated_size < disk_stats.max_file_size) {
+  // An exact fit in the existing file needs no extra page for growth.
+  const size_t block_size = tiering::ExternalAllocator::GoodSize(estimated_size);
+  if (disk_stats.allocated_bytes + block_size <= disk_stats.max_file_size)
     return blobs;
-  }
   return nullopt;
 }
 

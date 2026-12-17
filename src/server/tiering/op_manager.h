@@ -69,8 +69,8 @@ class OpManager {
   // Delete offloaded entry located at the segment.
   void DeleteOffloaded(DiskSegment segment);
 
-  // Whether the backing file has room for background offloading.
-  bool CanOffload() const {
+  // Whether a background scan can start its next batch.
+  bool CanOffload() {
     return storage_.CanOffload();
   }
 

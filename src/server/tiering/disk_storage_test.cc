@@ -135,6 +135,15 @@ TEST_F(DiskStorageTest, ReUse) {
     EXPECT_EQ(GetStats().grow_failures, 0u);
     EXPECT_FALSE(storage_->CanOffload());
 
+    // Further misses in the same batch must not request growth again. A value in the
+    // original size class can still use a free block during the pause.
+    auto retry = storage_->PrepareStash(128_KB);
+    ASSERT_FALSE(retry);
+    EXPECT_EQ(retry.error(), errc::file_too_large);
+    Stash(2, "another value");
+    Wait();
+    EXPECT_EQ(GetStats().grow_limit_hits, 1u);
+
     Delete(0);
     EXPECT_TRUE(storage_->CanOffload());
 

@@ -40,6 +40,7 @@ using namespace ::util::fb2;
 namespace {
 
 constexpr unsigned kHeapSliceId = UINT_MAX;
+constexpr uint64_t kGrowRetryUsec = 100'000;  // 100 ms
 
 size_t AlignUp(size_t value, size_t alignment) {
   return (value + alignment - 1) & ~(alignment - 1);
@@ -179,12 +180,19 @@ void DiskStorage::MarkAsFree(DiskSegment segment) {
   grow_.offload_retry_cycles = 0;
 }
 
-bool DiskStorage::CanOffload() const {
-  size_t limit = grow_.at_limit ? alloc_.capacity() : static_cast<size_t>(max_size_);
-  if (alloc_.allocated_bytes() + 1_MB > limit)
+bool DiskStorage::CanOffload() {
+  // Even one free block may be reusable. Back off on a size-class miss in PrepareStash.
+  const size_t limit = grow_.at_limit ? alloc_.capacity() : static_cast<size_t>(max_size_);
+  if (alloc_.allocated_bytes() + ExternalAllocator::kMinBlockSize > limit)
     return false;
 
-  return !grow_.offload_retry_cycles || base::CycleClock::Now() >= grow_.offload_retry_cycles;
+  // Only a scan consumes the deadline, so foreground misses can't keep postponing it.
+  if (grow_.offload_retry_cycles) {
+    if (base::CycleClock::Now() < grow_.offload_retry_cycles)
+      return false;
+    grow_.offload_retry_cycles = 0;
+  }
+  return true;
 }
 
 io::Result<std::pair<size_t, RegisteredSlice>> DiskStorage::PrepareStash(size_t length) {
@@ -194,11 +202,16 @@ io::Result<std::pair<size_t, RegisteredSlice>> DiskStorage::PrepareStash(size_t 
   if (offset >= 0)
     return std::make_pair(offset, PrepareBuf(length));
 
+  // Keep trying existing blocks, but don't repeat a known-impossible grow in the same batch.
+  if (grow_.at_limit && grow_.offload_retry_cycles)
+    return make_unexpected(make_error_code(errc::file_too_large));
+
   auto ec = RequestGrow(-offset);
-  if (ec == errc::file_too_large) {
+  if (ec == errc::file_too_large && !grow_.offload_retry_cycles) {
     // Different size classes need separate 256 MB segments. If fragmented, other values may
     // still fit, so retry after a short pause or as soon as space is freed.
-    grow_.offload_retry_cycles = base::CycleClock::Now() + base::CycleClock::FromUsec(100'000);
+    grow_.offload_retry_cycles =
+        base::CycleClock::Now() + base::CycleClock::FromUsec(kGrowRetryUsec);
   }
   return make_unexpected(ec ? ec : make_error_code(errc::operation_would_block));
 }
@@ -276,7 +289,7 @@ error_code DiskStorage::RequestGrow(off_t min_size) {
   }
 
   // Don't try again immediately, most likely it won't succeed ever.
-  const uint64_t kCooldownCycles = base::CycleClock::FromUsec(100'000);  // 100ms
+  const uint64_t kCooldownCycles = base::CycleClock::FromUsec(kGrowRetryUsec);
   if (grow_.last_err && (base::CycleClock::Now() - grow_.timestamp_cycles) < kCooldownCycles)
     return make_error_code(errc::operation_canceled);
 

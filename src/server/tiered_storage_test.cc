@@ -916,6 +916,31 @@ TEST_F(FullDiskTSTest, FileUtilization) {
   EXPECT_THAT(shards, Not(HasSubstr("max_tiered_used_bytes: 0\n")));
 }
 
+TEST_F(FullDiskTSTest, ReuseSmallBlockAtLimit) {
+  constexpr size_t kBlockSize = 512_KB;
+  constexpr size_t kNum = 256_MB / kBlockSize;
+  const string value(kBlockSize, '\xff');  // Avoid ASCII packing so the file fills exactly.
+  for (size_t i = 0; i < kNum; ++i)
+    Run({"SET", absl::StrCat("k", i), value});
+
+  ExpectConditionWithinTimeout([&] { return GetMetrics().tiered_stats.total_stashes == kNum; });
+  auto full = GetMetrics().tiered_stats;
+  ASSERT_EQ(full.allocated_bytes, full.capacity_bytes);
+
+  // The write can't be stashed until a background scan reuses the one freed block.
+  Run({"SET", "next", value});
+  auto blocked = GetMetrics().tiered_stats;
+  ASSERT_GT(blocked.total_grow_limit_hits, full.total_grow_limit_hits);
+  Run({"DEL", "k0"});
+
+  ExpectConditionWithinTimeout([&] { return GetMetrics().tiered_stats.total_stashes == kNum + 1; });
+  auto stats = GetMetrics().tiered_stats;
+  EXPECT_EQ(stats.total_offloading_stashes, blocked.total_offloading_stashes + 1);
+  EXPECT_EQ(stats.total_grow_limit_hits, blocked.total_grow_limit_hits);
+  EXPECT_EQ(stats.allocated_bytes, full.capacity_bytes);
+  EXPECT_EQ(Run({"GET", "next"}), value);
+}
+
 TEST_F(TieredStorageTest, Expiry) {
   string val = BuildString(100);
   Run({"psetex", "key1", "1", val});

@@ -162,6 +162,8 @@ These problems do not exist for `Stash` operations because they write to newly a
 
 A limit hit can occur before the file fills up. Dragonfly requests space in advance, and different size classes may need separate 256 MiB segments.
 
+Several values can share one rejected growth request. After an allocation misses at the limit, Dragonfly pauses background scans briefly. Freeing space ends the pause, even if only one 4 KiB block becomes available.
+
 ## API->Ops translation table
 
 Those that require I/O are colored in **bold**.
