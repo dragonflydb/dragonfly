@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Wait for repo version
         if: github.event_name == 'workflow_run'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/packaging/osrepos/scripts/wait_for_repo_version.py
       - name: Install on fedora
         run: |
@@ -41,18 +43,26 @@ jobs:
       image: ghcr.io/romange/ubuntu:noble
     steps:
       - uses: actions/checkout@v7
+      - name: Install prerequisites
+        run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' > /etc/apt/apt.conf.d/80-retries
+          for i in 1 2 3 4 5; do
+            apt-get update && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 20))
+          done
+          apt-get install -y python3 curl
       - name: Wait for repo version
         if: github.event_name == 'workflow_run'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          apt update && apt install -y python3
           python3 tools/packaging/osrepos/scripts/wait_for_repo_version.py
       - name: Install on ubuntu
         run: |
-          apt update
-          apt install -y curl
           curl -Lo /usr/share/keyrings/dragonfly-keyring.public https://packages.dragonflydb.io/pgp-key.public
           curl -Lo /etc/apt/sources.list.d/dragonfly.sources https://packages.dragonflydb.io/dragonfly.sources
-          apt update
+          apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/dragonfly.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
 
           echo "=== Packages index ==="
           curl -s https://packages.dragonflydb.io/deb/dists/noble/main/binary-amd64/Packages
