@@ -57,8 +57,10 @@ struct TieredStats {
   // Entries visited by background offloading scans.
   uint64_t total_offloading_visited = 0;
 
-  // Disk file grow requests that failed, either rejected because the file would exceed
-  // tiered_max_file_size or because fallocate failed.
+  // Backing file grows rejected by the configured tiered_max_file_size limit.
+  uint64_t total_grow_limit_hits = 0;
+
+  // Backing file grows that failed during fallocate.
   uint64_t total_failed_grows = 0;
 
   // Fragmented bin buckets re-uploaded by the background repack scan to regroup small values
