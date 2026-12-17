@@ -2573,6 +2573,31 @@ TEST_F(GenericFamilyTest, SortGet) {
   ASSERT_THAT(resp, RespElementsAre("1", "first", "2", "second", "3", "third"));
 }
 
+TEST_F(GenericFamilyTest, DelexJournal) {
+  pp_->at(Shard("lock", shard_set->size()))->Await([&] {
+    journal::AcquireUser();
+    absl::Cleanup release_journal = [] { journal::ReleaseUser(); };
+    const vector<string_view> commands[] = {{"delex", "lock", "IFEQ", "token"}, {"delex", "lock"}};
+    for (const auto& cmd : commands) {
+      SCOPED_TRACE(absl::StrJoin(cmd, " "));
+      ASSERT_EQ(Run({"set", "lock", "token"}), "OK");
+      const auto lsn = journal::GetLsn();
+      EXPECT_THAT(Run({"delex", "lock", "IFEQ", "wrong"}), IntArg(0));
+      ASSERT_EQ(journal::GetLsn(), lsn);
+
+      EXPECT_THAT(Run(cmd), IntArg(1));
+      ASSERT_EQ(journal::GetLsn(), lsn + 1);
+      io::BytesSource source{journal::GetEntry(lsn)};
+      JournalReader reader{&source, 0};
+      journal::ParsedEntry entry;
+      ASSERT_FALSE(reader.ReadEntry(&entry));
+      ASSERT_EQ(entry.cmd.size(), 2);
+      EXPECT_EQ(entry.cmd[0], "DEL");
+      EXPECT_EQ(entry.cmd[1], "lock");
+    }
+  });
+}
+
 TEST_F(GenericFamilyTest, Delex) {
   // DELEX without condition behaves like DEL
   Run({"set", "key1", "value1"});
@@ -2587,10 +2612,13 @@ TEST_F(GenericFamilyTest, Delex) {
   EXPECT_EQ(1, CheckedInt({"delex", "key2", "IFEQ", "value2"}));
   EXPECT_THAT(Run({"get", "key2"}), ArgType(RespExpr::NIL));
 
-  // DELEX IFEQ does not delete when values differ
+  // DELEX IFEQ does not delete when values differ, nor abort a transaction that WATCHes the key
   Run({"set", "key3", "value3"});
+  Run({"watch", "key3"});
   EXPECT_EQ(0, CheckedInt({"delex", "key3", "IFEQ", "wrongvalue"}));
-  EXPECT_EQ(Run({"get", "key3"}), "value3");
+  Run({"multi"});
+  Run({"get", "key3"});
+  EXPECT_THAT(Run({"exec"}), RespArray(ElementsAre("value3")));
 
   // DELEX IFNE deletes when values differ
   Run({"set", "key4", "value4"});

@@ -336,6 +336,33 @@ TEST_F(DflyEngineTest, EvalSha) {
   EXPECT_THAT(resp, "c6459b95a0e81df97af6fdd49b1a9e0287a57363");
 }
 
+TEST_F(DflyEngineTest, EvalUnlock) {
+  const string script = R"(
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+redis.call("DEL", KEYS[1])
+return 1
+)";
+  const string sha = "b65bebd12bc1a39c8be8c6403d3b774c2e8d5fdb";
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), ErrArg("NOSCRIPT"));
+  EXPECT_EQ(Run({"set", "lock", "token"}), "OK");
+  EXPECT_THAT(Run({"eval", script, "1", "lock", "other"}), IntArg(0));
+  EXPECT_THAT(Run({"evalsha_ro", sha, "1", "lock", "token"}), ErrArg("read-only"));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock"}), IntArg(0));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), IntArg(1));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), IntArg(0));
+
+  auto metrics = GetMetrics();
+  auto stats = service_->mutable_registry()->NamedCallStats(metrics.cmd_call_stats);
+  EXPECT_THAT(stats, Contains(Pair("delex", Key(3))));
+
+  EXPECT_THAT(Run({"lpush", "lock", "token"}), IntArg(1));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), ErrArg("WRONGTYPE"));
+  Run({"script", "flush"});
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), ErrArg("NOSCRIPT"));
+}
+
 TEST_F(DflyEngineTest, EvalShaNegativeZeroNumKeys) {
   EXPECT_THAT(Run({"evalsha", "k1", "-0"}), ErrArg(facade::kInvalidIntErr));
   EXPECT_THAT(Run({"eval", "return 1", "-0"}), ErrArg(facade::kInvalidIntErr));

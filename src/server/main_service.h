@@ -196,6 +196,7 @@ class Service : public facade::ServiceInterface {
                                                        const facade::ParsedArgs& args,
                                                        const ConnectionContext& dfly_cntx);
 
+  bool TryEvalDelex(const EvalArgs& args, CommandContext* cmd_cntx);
   void EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, bool read_only,
                     CommandContext* cmd_cntx);
   void CallSHA(const facade::ParsedArgs& args, std::string_view sha, Interpreter* interpreter,
