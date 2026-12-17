@@ -1382,6 +1382,11 @@ void CmdSRandMember(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!parser.Finalize())
     return cmd_cntx->SendError(parser.TakeError().MakeReply());
 
+  if (count < -kMaxRandCount) {
+    return cmd_cntx->SendError(
+        absl::StrCat("COUNT magnitude exceeds the maximum of ", kMaxRandCount));
+  }
+
   cmn::BackedArguments vals;
   auto cb = [&](Transaction* t, EngineShard* shard) {
     return OpRandMember(t->GetOpArgs(shard), key, count, &vals);

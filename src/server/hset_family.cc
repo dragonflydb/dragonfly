@@ -1614,6 +1614,10 @@ void CmdHRandField(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!parser.Finalize())
     return rb->SendError(parser.TakeError().MakeReply());
 
+  if (count < -kMaxRandCount) {
+    return rb->SendError(absl::StrCat("COUNT magnitude exceeds the maximum of ", kMaxRandCount));
+  }
+
   auto cb = [&](Transaction* t, EngineShard* shard) -> OpResult<StringVec> {
     auto& db_slice = t->GetDbSlice(shard->shard_id());
     DbContext db_context = t->GetDbContext();
