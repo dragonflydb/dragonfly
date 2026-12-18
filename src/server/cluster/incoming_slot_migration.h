@@ -19,7 +19,7 @@ class ClusterShardMigration;
 // manage migration process state and data
 class IncomingSlotMigration {
  public:
-  IncomingSlotMigration(std::string source_id, Service* se, SlotRanges slots);
+  IncomingSlotMigration(std::string source_id, Service* se, SlotRanges slots, bool paused);
   ~IncomingSlotMigration();
 
   // process data from FDLYMIGRATE FLOW cmd
@@ -36,6 +36,10 @@ class IncomingSlotMigration {
 
   // Init/Reinit migration, returns the new state (unchanged if the migration is paused)
   [[nodiscard]] MigrationState Init(uint32_t shards_num);
+
+  // Pausing cancels the flows without waiting and keeps the migrated data.
+  // After resuming, the next INIT flushes the partial data and restarts the migration.
+  void SetPaused(bool paused);
 
   MigrationState GetState() const {
     util::fb2::LockGuard lk(state_mu_);
