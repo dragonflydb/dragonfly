@@ -218,6 +218,7 @@ need the state to redirect clients via `-MOVED` and to participate in migration 
 | `migrations[]` | array | no | Outgoing slot migrations from this master. |
 | `migrations[].node_id`, `.ip`, `.port` | | yes | The **target** master node. Port is the target's admin port. |
 | `migrations[].slot_ranges` | | yes | Non-empty; must lie entirely inside this shard's `slot_ranges`. |
+| `migrations[].paused` | bool | no | Pause an unfinished migration. Omitted or `null` means `false`. |
 
 ### 4.2 Validation
 
@@ -428,13 +429,14 @@ Each migration — source and target — moves through the following state machi
 | `C_ERROR` | A transient failure (peer disconnect, INIT rejected, ACK timeout). After a 500 ms wait the migration rewinds to `C_CONNECTING` and starts the sequence over. | Same — recoverable. The source's next INIT reuses the existing migration object on the target. |
 | `C_FINISHED` | The ACK round-trip succeeded; the source has dropped the migrated slots from its local ownership. **Terminal.** | The ACK round-trip succeeded; the target has added the migrated slots to its local ownership. **Terminal.** |
 | `C_FATAL` | Reached directly from `C_CONNECTING` when an INIT reply reports the target is out of memory, or from `C_SYNC` when an ACK reply reports the same. The retry loop exits. **Terminal.** | Reached from `C_SYNC` when applying a streamed command returns out-of-memory. The partially migrated keys are flushed. **Terminal.** |
+| `C_PAUSED` | Keeps serving the slots and stops retrying until resumed. | Stops the flows, keeps partial data and rejects INIT, FLOW and ACK with `MIGRATION_PAUSED`. |
 
 There is no exit from `C_FATAL` or `C_FINISHED`. Recovering from `C_FATAL` requires
 the cluster manager to remove the migration entry, address the memory shortage, and
 add a fresh migration entry in a later config.
 
 `DFLYCLUSTER SLOT-MIGRATION-STATUS` exposes these states as the strings
-`CONNECTING | SYNC | ERROR | FINISHED | FATAL`, alongside the direction (`in` /
+`CONNECTING | SYNC | ERROR | FINISHED | FATAL | PAUSED`, alongside the direction (`in` /
 `out`), the peer id, the count of migrated keys so far, the last error message, and
 the slot ranges the migration covers (e.g. `[4096, 8191]`). The key count is a live,
 recomputed-on-every-call count of the local shard's keys for those slots while the

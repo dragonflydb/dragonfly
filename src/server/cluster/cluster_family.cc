@@ -812,6 +812,8 @@ static string_view StateToStr(MigrationState state) {
       return "FINISHED"sv;
     case MigrationState::C_FATAL:
       return "FATAL"sv;
+    case MigrationState::C_PAUSED:
+      return "PAUSED"sv;
   }
   DCHECK(false) << "Unknown State value " << static_cast<underlying_type_t<MigrationState>>(state);
   return "UNDEFINED_STATE"sv;
@@ -1017,6 +1019,11 @@ void ClusterFamily::InitMigration(CmdArgParser parser, CommandContext* cmd_cntx)
     return cmd_cntx->SendSimpleString(kUnknownMigration);
   }
 
+  const auto paused_err = absl::StrCat("-", kMigrationPaused);
+  if (migration->GetState() == MigrationState::C_PAUSED) {
+    return cmd_cntx->SendError(paused_err);
+  }
+
   if (migration->GetState() != MigrationState::C_CONNECTING) {
     migration->Stop();
     auto slots = migration->GetSlots();
@@ -1034,7 +1041,9 @@ void ClusterFamily::InitMigration(CmdArgParser parser, CommandContext* cmd_cntx)
     return cmd_cntx->SendError(absl::StrCat("-", kIncomingMigrationOOM));
   }
 
-  migration->Init(flows_num);
+  if (migration->Init(flows_num) == MigrationState::C_PAUSED) {
+    return cmd_cntx->SendError(paused_err);
+  }
 
   return cmd_cntx->SendOk();
 }
@@ -1057,6 +1066,10 @@ void ClusterFamily::DflyMigrateFlow(CmdArgParser parser, CommandContext* cmd_cnt
 
   if (!migration) {
     return cmd_cntx->SendError(kIdNotFound);
+  }
+
+  if (migration->GetState() == MigrationState::C_PAUSED) {
+    return cmd_cntx->SendError(absl::StrCat("-", kMigrationPaused));
   }
 
   auto* conn_cntx = cmd_cntx->server_conn_cntx();
@@ -1157,7 +1170,10 @@ void ClusterFamily::DflyMigrateAck(CmdArgParser parser, CommandContext* cmd_cntx
     return cmd_cntx->SendError(kIdNotFound);
 
   if (!migration->Join(attempt)) {
-    if (migration->GetState() == MigrationState::C_FATAL) {
+    auto state = migration->GetState();
+    if (state == MigrationState::C_PAUSED) {
+      return cmd_cntx->SendError(absl::StrCat("-", kMigrationPaused));
+    } else if (state == MigrationState::C_FATAL) {
       return cmd_cntx->SendError(absl::StrCat("-", kIncomingMigrationOOM));
     } else {
       return cmd_cntx->SendError("Join timeout happened");

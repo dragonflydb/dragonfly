@@ -34,8 +34,8 @@ class IncomingSlotMigration {
   // Stop and join the migration, can be called even after migration is finished
   void Stop();
 
-  // Init/Reinit migration
-  void Init(uint32_t shards_num);
+  // Init/Reinit migration, returns the new state (unchanged if the migration is paused)
+  [[nodiscard]] MigrationState Init(uint32_t shards_num);
 
   MigrationState GetState() const {
     util::fb2::LockGuard lk(state_mu_);
@@ -84,6 +84,8 @@ class IncomingSlotMigration {
   void Pause(bool pause);
 
  private:
+  void CancelFlows() ABSL_EXCLUSIVE_LOCKS_REQUIRED(state_mu_);
+
   std::string source_id_;
   Service& service_;
   std::vector<std::unique_ptr<ClusterShardMigration>> shard_flows_;

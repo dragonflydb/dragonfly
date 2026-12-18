@@ -1892,15 +1892,20 @@ TEST_F(ClusterFamilyTest, DflyMigrateRealModeWithoutConfig) {
   EXPECT_THAT(Run({"DFLYMIGRATE", "FLOW", "src", "1"}), ErrArg("syncid not found"));
 }
 
-TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
+string IncomingMigrationConfig(string_view target, bool paused) {
   constexpr string_view kConfig = R"json([
     {"slot_ranges": [{"start": 0, "end": 16383}], "replicas": [],
      "master": {"id": "src", "ip": "10.0.0.1", "port": 7000},
      "migrations": [{"slot_ranges": [{"start": 0, "end": 16383}], "node_id": "$0",
-                     "ip": "10.0.0.2", "port": 7001}]},
+                     "ip": "10.0.0.2", "port": 7001, "paused": $1}]},
     {"slot_ranges": [], "replicas": [], "master": {"id": "$0", "ip": "10.0.0.2", "port": 7001}}
   ])json";
-  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", absl::Substitute(kConfig, GetMyId())}), "OK");
+  return absl::Substitute(kConfig, target, paused);
+}
+
+TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
+  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(GetMyId(), false)}),
+            "OK");
   ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
 
   // Paused flows do not read the socket; a test connection has no fd.
