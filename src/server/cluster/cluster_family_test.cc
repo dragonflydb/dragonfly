@@ -1926,6 +1926,43 @@ TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
   EXPECT_THAT(Run("flow", {"CLIENT", "KILL", "SKIPME", "no"}), IntArg(1));
 }
 
+TEST_F(ClusterFamilyTest, PausedIncomingMigration) {
+  auto set_paused = [&](bool paused) {
+    return RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(GetMyId(), paused)});
+  };
+  auto expect_state = [&](string_view state) {
+    EXPECT_THAT(RunPrivileged({"DFLYCLUSTER", "SLOT-MIGRATION-STATUS"}),
+                RespElementsAre(RespElementsAre("in", "src", state, _, "0", _)));
+  };
+
+  ASSERT_EQ(set_paused(false), "OK");
+  ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "10", "partial", "4"}), "OK");
+
+  // Pause must wake an ACK already waiting for the missing FLOW.
+  auto ack = pp_->at(0)->LaunchFiber(Launch::dispatch, [&] {
+    EXPECT_THAT(Run("ack", {"DFLYMIGRATE", "ACK", "src", "1"}), ErrArg("MIGRATION_PAUSED"));
+  });
+  EXPECT_EQ(set_paused(true), "OK");
+  ack.Join();
+  expect_state("PAUSED");
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "1"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "FLOW", "src", "0"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), ErrArg("MIGRATION_PAUSED"));
+  expect_state("PAUSED");
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 10);
+
+  // Only a fresh INIT can restart the migration and flush the partial copy.
+  ASSERT_EQ(set_paused(false), "OK");
+  expect_state("SYNC");
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "-1"}), ErrArg("Join timeout happened"));
+  expect_state("SYNC");
+  EXPECT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+  ExpectConditionWithinTimeout([&] { return CheckedInt({"DBSIZE"}) == 0; });
+}
+
 static uint16_t RedisCrc16(string_view data) {
   return crc16(data.data(), data.size());
 }

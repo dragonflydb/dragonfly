@@ -207,8 +207,11 @@ class ClusterShardMigration {
   atomic_bool pause_ = false;
 };
 
-IncomingSlotMigration::IncomingSlotMigration(string source_id, Service* se, SlotRanges slots)
+IncomingSlotMigration::IncomingSlotMigration(string source_id, Service* se, SlotRanges slots,
+                                             bool paused)
     : source_id_(std::move(source_id)), service_(*se), slots_(std::move(slots)), bc_(0) {
+  if (paused)
+    state_ = MigrationState::C_PAUSED;
 }
 
 IncomingSlotMigration::~IncomingSlotMigration() {
@@ -238,8 +241,8 @@ bool IncomingSlotMigration::Join(long attempt) {
     }
 
     // Flows are stopped by OOM (FATAL) or by a pause and aren't restarted until the next INIT
-    if (auto state = GetState();
-        state == MigrationState::C_FATAL || state == MigrationState::C_PAUSED) {
+    if (auto state = GetState(); state == MigrationState::C_FATAL ||
+                                 state == MigrationState::C_PAUSED || !cntx_.IsRunning()) {
       return false;
     }
 
@@ -256,6 +259,11 @@ bool IncomingSlotMigration::Join(long attempt) {
     if (is_attempt_correct) {
       if (wait_res) {
         util::fb2::LockGuard lk(state_mu_);
+        if (!cntx_.IsRunning())  // paused while waiting
+          return false;
+
+        // TODO (existing issue): if this ACK reply is lost, the source can finish without the
+        // writes made before its retry.
         state_ = MigrationState::C_FINISHED;
         keys_number_ = cluster::GetKeyCount(slots_);
       } else {
@@ -292,6 +300,8 @@ void IncomingSlotMigration::Stop() {
     if (bc_->WaitFor(absl::ToInt64Milliseconds(timeout - passed) * 1ms)) {
       return;
     } else if (passed >= timeout) {
+      // TODO (existing issue): readers can still be running, so a following flush or Init()
+      // races with them.
       LOG(ERROR) << "Can't stop migration in time";
       return;
     }
@@ -303,6 +313,19 @@ void IncomingSlotMigration::CancelFlows() {
     if (auto err = flow->Cancel(); err) {
       VLOG(1) << "Error during flow Stop: " << err;
     }
+  }
+}
+
+void IncomingSlotMigration::SetPaused(bool paused) {
+  util::fb2::LockGuard lk(state_mu_);
+  if (paused && (state_ == MigrationState::C_CONNECTING || state_ == MigrationState::C_SYNC)) {
+    LOG(INFO) << "Pausing incoming migration of slots " << slots_.ToString();
+    state_ = MigrationState::C_PAUSED;
+    cntx_.Cancel();
+    CancelFlows();
+  } else if (!paused && state_ == MigrationState::C_PAUSED) {
+    // SYNC makes the next INIT flush the partial data
+    state_ = shard_flows_.empty() ? MigrationState::C_CONNECTING : MigrationState::C_SYNC;
   }
 }
 
