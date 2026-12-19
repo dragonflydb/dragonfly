@@ -150,8 +150,9 @@ set(WITH_AWS OFF CACHE BOOL "aws-sdk-cpp is not supported, helio native S3 clien
 # Options that select third-party dependencies in src/external_libs.cmake. They are declared
 # before include(third_party) so that the shared dependency bootstrap sees them.
 option(WITH_SEARCH "Enable compilation of search module" ON)
-option(WITH_SIMSIMD "Enable SimSIMD vector optimizations" OFF)
-option(SIMSIMD_NATIVE_F16 "Enable native float16 support in SimSIMD" OFF)
+
+# NumKong is built in-tree from FetchContent sources, not through the shared cache.
+option(WITH_NUMKONG "Enable NumKong SIMD vector distance kernels" OFF)
 
 # With -DHELIO_SHARED_DEPS=ON, helio builds its dependencies once in a cache shared by all
 # worktrees (~/.cache/helio/deps by default) and reuses them. These variables add Dragonfly's
@@ -160,7 +161,7 @@ option(SIMSIMD_NATIVE_F16 "Enable native float16 support in SimSIMD" OFF)
 set(HELIO_SHARED_DEPS_EXTRA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 set(HELIO_SHARED_DEPS_EXTRA_FILE src/external_libs.cmake)
 set(HELIO_SHARED_DEPS_EXTRA_PATHS src/external_libs.cmake patches)
-set(HELIO_SHARED_DEPS_EXTRA_VARS WITH_SEARCH WITH_SIMSIMD SIMSIMD_NATIVE_F16)
+set(HELIO_SHARED_DEPS_EXTRA_VARS WITH_SEARCH)
 
 include(third_party)
 include(internal)

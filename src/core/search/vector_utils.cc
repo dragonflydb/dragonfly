@@ -4,6 +4,7 @@
 
 #include "core/search/vector_utils.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -13,15 +14,23 @@
 
 #include "base/logging.h"
 
+#ifdef WITH_NUMKONG
+#include <unistd.h>
+
+// NumKong forward-declares syscall() as noexcept in C++, which clang rejects as a mismatch with
+// musl's declaration. Its inline helpers that call syscall() are unused here, so rename it.
+#if defined(__linux__) && !defined(__GLIBC__)
+#define syscall dfly_numkong_unused_syscall
+#endif
+#include <numkong/numkong.h>
+#undef syscall
+#endif
+
 namespace dfly::search {
 
 using namespace std;
 
 namespace {
-
-#ifdef WITH_SIMSIMD
-#include <simsimd/simsimd.h>
-#endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #define FAST_MATH __attribute__((optimize("fast-math")))
@@ -37,14 +46,25 @@ OwnedFtVector ConvertToFtVector(string_view value) {
   return OwnedFtVector{std::move(out), size};
 }
 
+// Cosine distance from the dot product and squared norms, matching NumKong/SimSIMD: 0 for two
+// zero vectors, 1 if only one is zero, and never negative. The norms are square-rooted separately
+// so that their product can't overflow. Kept out of line and without fast-math, which would fold
+// sqrt(a2) * sqrt(b2) back into sqrt(a2 * b2).
+__attribute__((noinline)) float CosineFromSums(double ab, double a2, double b2) {
+  if (a2 == 0 && b2 == 0)
+    return 0.0f;
+  if (ab == 0)
+    return 1.0f;
+  double result = 1 - ab / (std::sqrt(a2) * std::sqrt(b2));
+  return result > 0 ? static_cast<float>(result) : 0.0f;
+}
+
 }  // namespace
 
 // Euclidean vector distance: sqrt( sum: (u[i] - v[i])^2  )
 FAST_MATH float L2Distance(const float* u, const float* v, size_t dims) {
-#ifdef WITH_SIMSIMD
-  simsimd_distance_t distance = 0;
-  simsimd_l2_f32(u, v, dims, &distance);
-  return static_cast<float>(distance);
+#ifdef WITH_NUMKONG
+  return VectorDistance(u, v, dims, VectorSimilarity::L2, VectorDataType::FLOAT32);
 #else
   float sum = 0;
   for (size_t i = 0; i < dims; i++)
@@ -56,11 +76,8 @@ FAST_MATH float L2Distance(const float* u, const float* v, size_t dims) {
 // Inner product distance: 1 - dot_product(u, v)
 // For normalized vectors, this is equivalent to cosine distance
 FAST_MATH float IPDistance(const float* u, const float* v, size_t dims) {
-#ifdef WITH_SIMSIMD
-  // Use SimSIMD dot product and convert to inner product distance: 1 - dot(u, v).
-  simsimd_distance_t dot = 0;
-  simsimd_dot_f32(u, v, dims, &dot);
-  return 1.0f - static_cast<float>(dot);
+#ifdef WITH_NUMKONG
+  return VectorDistance(u, v, dims, VectorSimilarity::IP, VectorDataType::FLOAT32);
 #else
   float sum_uv = 0;
   for (size_t i = 0; i < dims; i++)
@@ -71,10 +88,8 @@ FAST_MATH float IPDistance(const float* u, const float* v, size_t dims) {
 
 // Cosine distance: 1 - (dot_product(u, v) / (||u|| * ||v||))
 FAST_MATH float CosineDistance(const float* u, const float* v, size_t dims) {
-#ifdef WITH_SIMSIMD
-  simsimd_distance_t distance = 0;
-  simsimd_cos_f32(u, v, dims, &distance);
-  return static_cast<float>(distance);
+#ifdef WITH_NUMKONG
+  return VectorDistance(u, v, dims, VectorSimilarity::COSINE, VectorDataType::FLOAT32);
 #else
   float sum_uv = 0, sum_uu = 0, sum_vv = 0;
   for (size_t i = 0; i < dims; i++) {
@@ -83,9 +98,7 @@ FAST_MATH float CosineDistance(const float* u, const float* v, size_t dims) {
     sum_vv += v[i] * v[i];
   }
 
-  if (float denom = sum_uu * sum_vv; denom != 0.0f)
-    return 1 - sum_uv / sqrt(denom);
-  return 0.0f;
+  return CosineFromSums(sum_uv, sum_uu, sum_vv);
 #endif
 }
 
@@ -170,41 +183,11 @@ std::vector<std::byte> EncodeOnesVector(size_t dim, VectorDataType dt) {
 
 namespace {
 
-#ifdef WITH_SIMSIMD
+// Scalar kernels, written so that GCC auto-vectorizes them (fast-math allows reordering the sums).
+// Forced inline so that the target-specific wrappers below get code generated for their ISA.
+#define DIST_INLINE inline __attribute__((always_inline)) FAST_MATH
 
-// Distance between two native-width blobs of a given element type via simsimd, mapped to our
-// conventions: L2 = Euclidean distance, IP = 1 - dot product, COSINE = 1 - cosine similarity.
-// simsimd uses unaligned loads, so this is safe for unaligned query blobs and borrowed HNSW
-// storage; the raw bytes already match simsimd's element layout (fp16/bf16 as unsigned short).
-#define DFLY_DEFINE_SIMSIMD_DIST(suffix, elem_type)                                             \
-  float SimsimdDist_##suffix(const void* u, const void* v, size_t dims, VectorSimilarity sim) { \
-    const auto* a = reinterpret_cast<const elem_type*>(u);                                      \
-    const auto* b = reinterpret_cast<const elem_type*>(v);                                      \
-    simsimd_distance_t d = 0;                                                                   \
-    switch (sim) {                                                                              \
-      case VectorSimilarity::L2:                                                                \
-        simsimd_l2_##suffix(a, b, dims, &d);                                                    \
-        return static_cast<float>(d);                                                           \
-      case VectorSimilarity::IP:                                                                \
-        simsimd_dot_##suffix(a, b, dims, &d);                                                   \
-        return 1.0f - static_cast<float>(d);                                                    \
-      case VectorSimilarity::COSINE:                                                            \
-        simsimd_cos_##suffix(a, b, dims, &d);                                                   \
-        return static_cast<float>(d);                                                           \
-    }                                                                                           \
-    return 0.0f;                                                                                \
-  }
-DFLY_DEFINE_SIMSIMD_DIST(f32, simsimd_f32_t)
-DFLY_DEFINE_SIMSIMD_DIST(f64, simsimd_f64_t)
-DFLY_DEFINE_SIMSIMD_DIST(f16, simsimd_f16_t)
-DFLY_DEFINE_SIMSIMD_DIST(bf16, simsimd_bf16_t)
-DFLY_DEFINE_SIMSIMD_DIST(i8, simsimd_i8_t)
-DFLY_DEFINE_SIMSIMD_DIST(u8, simsimd_u8_t)
-#undef DFLY_DEFINE_SIMSIMD_DIST
-
-#else  // scalar fallback kernels, used when simsimd is not enabled
-
-uint16_t LoadU16(const void* base, size_t i) {
+DIST_INLINE uint16_t LoadU16(const void* base, size_t i) {
   uint16_t v;
   memcpy(&v, static_cast<const char*>(base) + i * sizeof(uint16_t), sizeof(v));
   return v;
@@ -214,7 +197,7 @@ uint16_t LoadU16(const void* base, size_t i) {
 // borrowed keyspace storage) — and widens it to Acc.
 template <class Elem, class AccT> struct PodReader {
   using Acc = AccT;
-  static Acc Get(const void* p, size_t i) {
+  DIST_INLINE static Acc Get(const void* p, size_t i) {
     Elem v;
     memcpy(&v, static_cast<const char*>(p) + i * sizeof(Elem), sizeof(v));
     return static_cast<Acc>(v);
@@ -224,19 +207,30 @@ template <class Elem, class AccT> struct PodReader {
 // Reads a 16-bit half/bfloat element and widens it to float via the given decoder.
 template <float (*Decode)(uint16_t)> struct HalfReader {
   using Acc = float;
-  static float Get(const void* p, size_t i) {
+  DIST_INLINE static float Get(const void* p, size_t i) {
     return Decode(LoadU16(p, i));
   }
 };
 
+// f32 accumulates in f32 on purpose, like SimSIMD did: sums of squares overflow (giving wrong L2
+// or cosine results) only for components around 1e19, which real embeddings don't have, and f64
+// accumulation costs ~25%. The same applies to the scalar f32 entry points above.
 using ReaderF32 = PodReader<float, float>;
 using ReaderF64 = PodReader<double, double>;
-using ReaderI8 = PodReader<int8_t, float>;
-using ReaderU8 = PodReader<uint8_t, float>;
+// i8/u8 accumulate in double: float loses precision on large sums (sums stay exact below 2^53).
+using ReaderI8 = PodReader<int8_t, double>;
+using ReaderU8 = PodReader<uint8_t, double>;
 using ReaderF16 = HalfReader<HalfToFloat>;
-using ReaderBF16 = HalfReader<Bf16ToFloat>;
 
-template <class R> float L2Typed(const void* u, const void* v, size_t dims) {
+// Widens inline (like Bf16ToFloat) so that the loop vectorizes in the target-specific kernels.
+struct ReaderBF16 {
+  using Acc = float;
+  DIST_INLINE static float Get(const void* p, size_t i) {
+    return __builtin_bit_cast(float, static_cast<uint32_t>(LoadU16(p, i)) << 16);
+  }
+};
+
+template <class R> DIST_INLINE float L2Typed(const void* u, const void* v, size_t dims) {
   using Acc = typename R::Acc;
   Acc sum = 0;
   for (size_t i = 0; i < dims; i++) {
@@ -246,7 +240,7 @@ template <class R> float L2Typed(const void* u, const void* v, size_t dims) {
   return static_cast<float>(std::sqrt(sum));
 }
 
-template <class R> float IPTyped(const void* u, const void* v, size_t dims) {
+template <class R> DIST_INLINE float IPTyped(const void* u, const void* v, size_t dims) {
   using Acc = typename R::Acc;
   Acc sum = 0;
   for (size_t i = 0; i < dims; i++)
@@ -254,7 +248,7 @@ template <class R> float IPTyped(const void* u, const void* v, size_t dims) {
   return static_cast<float>(Acc(1) - sum);
 }
 
-template <class R> float CosineTyped(const void* u, const void* v, size_t dims) {
+template <class R> DIST_INLINE float CosineTyped(const void* u, const void* v, size_t dims) {
   using Acc = typename R::Acc;
   Acc uv = 0, uu = 0, vv = 0;
   for (size_t i = 0; i < dims; i++) {
@@ -263,13 +257,11 @@ template <class R> float CosineTyped(const void* u, const void* v, size_t dims) 
     uu += a * a;
     vv += b * b;
   }
-  if (Acc denom = uu * vv; denom != Acc(0))
-    return static_cast<float>(Acc(1) - uv / std::sqrt(denom));
-  return 0.0f;
+  return CosineFromSums(uv, uu, vv);
 }
 
 template <class R>
-float DistByMetric(const void* u, const void* v, size_t dims, VectorSimilarity sim) {
+DIST_INLINE float DistByMetric(const void* u, const void* v, size_t dims, VectorSimilarity sim) {
   switch (sim) {
     case VectorSimilarity::L2:
       return L2Typed<R>(u, v, dims);
@@ -281,26 +273,173 @@ float DistByMetric(const void* u, const void* v, size_t dims, VectorSimilarity s
   return 0.0f;
 }
 
-#endif  // WITH_SIMSIMD
+#ifdef WITH_NUMKONG
+
+template <class T, class Out> using NkMetric = void (*)(const T*, const T*, nk_size_t, Out*);
+
+// Distance between two native-width blobs via NumKong, mapped to our conventions:
+// L2 = Euclidean distance, IP = 1 - dot product, COSINE = 1 - cosine similarity (angular).
+// NumKong uses unaligned vector loads, so unaligned query blobs and borrowed HNSW storage work;
+// the raw bytes already match NumKong's element layout (fp16/bf16 as unsigned short). Its scalar
+// tail loads dereference uint16_t* even when unaligned (formally UB, as in SimSIMD before); this
+// is harmless on x86-64/aarch64, so we don't add a byte-safe path for it.
+template <class T, class L2Out, class DotOut, class CosOut>
+float NkDist(NkMetric<T, L2Out> l2, NkMetric<T, DotOut> dot, NkMetric<T, CosOut> cos, const void* u,
+             const void* v, size_t dims, VectorSimilarity sim) {
+  const auto* a = static_cast<const T*>(u);
+  const auto* b = static_cast<const T*>(v);
+  switch (sim) {
+    case VectorSimilarity::L2: {
+      L2Out d = 0;
+      l2(a, b, dims, &d);
+      return static_cast<float>(d);
+    }
+    case VectorSimilarity::IP: {
+      DotOut d = 0;
+      dot(a, b, dims, &d);
+      return 1.0f - static_cast<float>(d);
+    }
+    case VectorSimilarity::COSINE: {
+      CosOut d = 0;
+      cos(a, b, dims, &d);
+      return static_cast<float>(d);
+    }
+  }
+  return 0.0f;
+}
+
+// NumKong accumulates i8/u8 metrics in 32 bits, which can overflow for vectors with tens of
+// thousands of dimensions. Chunks of 2^15 elements keep every partial sum below 2^31
+// (255^2 * 2^15 < 2^31), and the partial sums are accumulated in 64 bits.
+constexpr size_t kNkIntChunk = size_t{1} << 15;
+
+template <class T, class DotOut>
+float NkIntDist(NkMetric<T, nk_u32_t> sqeuclidean, NkMetric<T, DotOut> dot,
+                NkMetric<T, nk_f32_t> angular, const void* u, const void* v, size_t dims,
+                VectorSimilarity sim) {
+  const auto* a = static_cast<const T*>(u);
+  const auto* b = static_cast<const T*>(v);
+
+  // Common case: a single fused pass.
+  if (sim == VectorSimilarity::COSINE && dims <= kNkIntChunk) {
+    nk_f32_t d = 0;
+    angular(a, b, dims, &d);
+    return d;
+  }
+
+  int64_t l2 = 0, ab = 0, a2 = 0, b2 = 0;
+  for (size_t off = 0; off < dims; off += kNkIntChunk) {
+    const size_t n = std::min(kNkIntChunk, dims - off);
+    switch (sim) {
+      case VectorSimilarity::L2: {
+        nk_u32_t d = 0;
+        sqeuclidean(a + off, b + off, n, &d);
+        l2 += d;
+        break;
+      }
+      case VectorSimilarity::IP: {
+        DotOut d = 0;
+        dot(a + off, b + off, n, &d);
+        ab += d;
+        break;
+      }
+      case VectorSimilarity::COSINE: {
+        DotOut d_ab = 0, d_a2 = 0, d_b2 = 0;
+        dot(a + off, b + off, n, &d_ab);
+        dot(a + off, a + off, n, &d_a2);
+        dot(b + off, b + off, n, &d_b2);
+        ab += d_ab;
+        a2 += d_a2;
+        b2 += d_b2;
+        break;
+      }
+    }
+  }
+
+  switch (sim) {
+    case VectorSimilarity::L2:
+      return static_cast<float>(std::sqrt(static_cast<double>(l2)));
+    case VectorSimilarity::IP:
+      return 1.0f - static_cast<float>(ab);
+    case VectorSimilarity::COSINE:
+      return CosineFromSums(ab, a2, b2);
+  }
+  return 0.0f;
+}
+
+// NumKong accumulates f32 in f64 and uses compensated sums for f64, which costs ~25-40% versus
+// plain SIMD accumulation. For these types we keep our own auto-vectorized kernels, compiled for
+// several ISAs and selected at runtime by InitNumKong().
+using FpDistFn = float (*)(const void*, const void*, size_t, VectorSimilarity);
+
+#define DFLY_DEFINE_FP_DIST(name, attrs, reader)                                                \
+  attrs FAST_MATH float name(const void* u, const void* v, size_t dims, VectorSimilarity sim) { \
+    return DistByMetric<reader>(u, v, dims, sim);                                               \
+  }
+
+DFLY_DEFINE_FP_DIST(F32Dist, , ReaderF32)
+DFLY_DEFINE_FP_DIST(F64Dist, , ReaderF64)
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#define DFLY_FP_MULTIVERSION 1
+#define AVX2_TARGET __attribute__((target("avx2,fma")))
+#define AVX512_TARGET \
+  __attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,avx2,fma,prefer-vector-width=512")))
+
+DFLY_DEFINE_FP_DIST(F32DistAvx2, AVX2_TARGET, ReaderF32)
+DFLY_DEFINE_FP_DIST(F64DistAvx2, AVX2_TARGET, ReaderF64)
+DFLY_DEFINE_FP_DIST(F32DistAvx512, AVX512_TARGET, ReaderF32)
+DFLY_DEFINE_FP_DIST(F64DistAvx512, AVX512_TARGET, ReaderF64)
+#endif
+
+#undef DFLY_DEFINE_FP_DIST
+
+// Set once by InitNumKong() before any distance is computed.
+FpDistFn f32_dist = F32Dist;
+FpDistFn f64_dist = F64Dist;
+
+// NumKong's AVX512-BF16 (Genoa) and RVV-BF16 bf16 Euclidean kernels compute a^2 + b^2 - 2ab in
+// f32, which cancels to 0 for near-equal vectors, so InitNumKong() picks a kernel that subtracts
+// first: our own AVX-512 one, or the best remaining NumKong kernel.
+using Bf16L2Fn = float (*)(const void*, const void*, size_t);
+NkMetric<nk_bf16_t, nk_f32_t> nk_bf16_l2 = nk_euclidean_bf16;
+
+float Bf16L2Nk(const void* u, const void* v, size_t dims) {
+  nk_f32_t d = 0;
+  nk_bf16_l2(static_cast<const nk_bf16_t*>(u), static_cast<const nk_bf16_t*>(v), dims, &d);
+  return d;
+}
+
+#ifdef DFLY_FP_MULTIVERSION
+AVX512_TARGET FAST_MATH float Bf16L2Avx512(const void* u, const void* v, size_t dims) {
+  return L2Typed<ReaderBF16>(u, v, dims);
+}
+#endif
+
+Bf16L2Fn bf16_l2 = Bf16L2Nk;
+
+#endif  // WITH_NUMKONG
 
 }  // namespace
 
 float VectorDistance(const void* u, const void* v, size_t dims, VectorSimilarity sim,
                      VectorDataType dt) {
   switch (dt) {
-#ifdef WITH_SIMSIMD
+#ifdef WITH_NUMKONG
     case VectorDataType::FLOAT32:
-      return SimsimdDist_f32(u, v, dims, sim);
+      return f32_dist(u, v, dims, sim);
     case VectorDataType::FLOAT64:
-      return SimsimdDist_f64(u, v, dims, sim);
+      return f64_dist(u, v, dims, sim);
     case VectorDataType::FLOAT16:
-      return SimsimdDist_f16(u, v, dims, sim);
+      return NkDist(nk_euclidean_f16, nk_dot_f16, nk_angular_f16, u, v, dims, sim);
     case VectorDataType::BFLOAT16:
-      return SimsimdDist_bf16(u, v, dims, sim);
+      if (sim == VectorSimilarity::L2)
+        return bf16_l2(u, v, dims);
+      return NkDist(nk_euclidean_bf16, nk_dot_bf16, nk_angular_bf16, u, v, dims, sim);
     case VectorDataType::INT8:
-      return SimsimdDist_i8(u, v, dims, sim);
+      return NkIntDist(nk_sqeuclidean_i8, nk_dot_i8, nk_angular_i8, u, v, dims, sim);
     case VectorDataType::UINT8:
-      return SimsimdDist_u8(u, v, dims, sim);
+      return NkIntDist(nk_sqeuclidean_u8, nk_dot_u8, nk_angular_u8, u, v, dims, sim);
 #else
     case VectorDataType::FLOAT32:
       return DistByMetric<ReaderF32>(u, v, dims, sim);
@@ -379,9 +518,36 @@ float DistanceToSimilarity(float distance, VectorSimilarity sim) {
   return 0.0f;
 }
 
-void InitSimSIMD() {
-#if defined(WITH_SIMSIMD)
-  (void)simsimd_capabilities();
+void InitNumKong() {
+#ifdef WITH_NUMKONG
+  // Detects the CPU features and fills NumKong's dispatch table, which is empty until then.
+  const nk_capability_t caps = nk_capabilities();
+
+  nk_kernel_punned_t kernel = nullptr;
+  nk_capability_t used = 0;
+  nk_find_kernel_punned(nk_kernel_euclidean_k, nk_bf16_k,
+                        caps & ~(nk_cap_genoa_k | nk_cap_rvvbf16_k), &kernel, &used);
+  if (kernel) {
+    // NumKong type-erases kernels; go through void (*)() to avoid -Wcast-function-type.
+    auto generic = reinterpret_cast<void (*)()>(kernel);
+    nk_bf16_l2 = reinterpret_cast<NkMetric<nk_bf16_t, nk_f32_t>>(generic);
+  }
+
+#ifdef DFLY_FP_MULTIVERSION
+  __builtin_cpu_init();
+
+  // The AVX-512 kernels are also compiled with AVX2 and FMA, so require all of them.
+  const bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  if (avx2 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+      __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq")) {
+    f32_dist = F32DistAvx512;
+    f64_dist = F64DistAvx512;
+    bf16_l2 = Bf16L2Avx512;
+  } else if (avx2) {
+    f32_dist = F32DistAvx2;
+    f64_dist = F64DistAvx2;
+  }
+#endif
 #endif
 }
 
