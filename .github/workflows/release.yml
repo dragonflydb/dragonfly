@@ -105,11 +105,6 @@ jobs:
           # Work around https://github.com/actions/checkout/issues/766
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git describe --always --tags ${{ github.sha }}
-
-          # set WITH_SIMSIMD=OFF for fedora:30
-          if [ "${{ matrix.name }}" == 'rpm' ]; then
-            export WITH_SIMSIMD="OFF"
-          fi
           ./tools/release.sh
 
           # once the build is over, we want to generate a Debian package
