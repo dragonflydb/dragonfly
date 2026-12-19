@@ -1,7 +1,6 @@
 option(ENABLE_GIT_VERSION "Build with Git metadata" OFF)
 
-option(WITH_SIMSIMD "Enable SimSIMD vector optimizations" OFF)
-option(SIMSIMD_NATIVE_F16 "Enable native float16 support in SimSIMD" OFF)
+option(WITH_NUMKONG "Enable NumKong SIMD vector distance kernels" OFF)
 option(WITH_SEARCH "Enable compilation of search module" ON)
 
 if ("${CMAKE_SYSTEM_NAME}" STREQUAL "FreeBSD")
