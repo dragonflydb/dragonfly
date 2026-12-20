@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include "common/borrowed_string.h"
 #include "facade/facade_stats.h"
@@ -168,6 +169,9 @@ class SinkReplyBuilder {
   // SendBulkStringBorrowed for encoded variants.
   void WriteDecodedAscii(const cmn::BorrowedString& bs);
 
+  void FlushIfBorrowWouldExceedLimit(const cmn::BorrowedString& str);
+  void WriteBorrowedLine(const cmn::BorrowedString& str);
+
   void FinishScope();  // Called when scope ends to flush buffer if needed
   void Send();
 
@@ -180,6 +184,9 @@ class SinkReplyBuilder {
   std::error_code ec_;
 
   bool scoped_ = false, batched_ = false;
+
+  std::vector<cmn::BorrowedString> borrowed_strings_;
+  size_t borrowed_bytes_ = 0;
 
   size_t total_size_ = 0;  // sum of vec_ lengths
   base::IoBuf buffer_;     // backing buffer for pieces
@@ -210,10 +217,17 @@ class MCReplyBuilder : public SinkReplyBuilder {
 
   void SendValue(MemcacheCmdFlags cmd_flags, std::string_view key, std::string_view value,
                  uint64_t mc_token, uint32_t mc_flag, uint32_t ttl_sec);
+  void SendValue(MemcacheCmdFlags cmd_flags, std::string_view key, const cmn::BorrowedString& value,
+                 uint64_t mc_token, uint32_t mc_flag, uint32_t ttl_sec);
   void SendSimpleString(std::string_view str) final;
   void SendProtocolError(std::string_view str) final;
 
   void SendRaw(std::string_view str);
+
+ private:
+  template <typename T>
+  void SendValueImpl(MemcacheCmdFlags cmd_flags, std::string_view key, const T& value,
+                     uint64_t mc_token, uint32_t mc_flag, uint32_t ttl_sec);
 };
 
 // Redis reply builder interface for sending RESP data.

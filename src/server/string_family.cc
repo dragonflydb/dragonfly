@@ -645,9 +645,8 @@ using SearchMut = SearchKey<DbSlice::Iterator>;
 using SearchConst = SearchKey<DbSlice::ConstIterator>;
 
 template <typename Iter>
-void CollectKeys(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags,
-                 const Transaction* t, EngineShard* shard, SearchKey<Iter> find_op,
-                 MGetResponse* response) {
+void CollectKeys(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Transaction* t,
+                 EngineShard* shard, SearchKey<Iter> find_op, MGetResponse* response) {
   ShardArgs keys = t->GetShardArgs(shard->shard_id());
   DCHECK(!keys.Empty());
 
@@ -678,12 +677,6 @@ void CollectKeys(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags
     dest.it = *it_res;
     const PrimeValue& pv = dest.it->second;
     dest.borrowed = TryBorrowString(pv);
-
-    // Memcache replies take the value as a plain string_view, so only raw borrows work there.
-    // TODO: add a BorrowedString overload of MCReplyBuilder::SendValue that decodes via
-    // WriteDecodedAscii, so encoded values can be borrowed too. Will be fixed in a follow-up PR.
-    if (dest.borrowed && is_mc && dest.borrowed->IsEncoded())
-      dest.borrowed.reset();
 
     if (!dest.borrowed)
       total_size += pv.Size();
@@ -956,7 +949,7 @@ OpResult<DbSlice::Iterator> FindKeyAndSetExpiry(const GetAndTouchParams& params)
   return find_res->it;
 }
 
-void OpMGet(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags, const Transaction* t,
+void OpMGet(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Transaction* t,
             EngineShard* shard, const DbSlice::ExpireParams* gat_params, MGetResponse* response) {
   if (gat_params) {
     SearchMut find_op = [&](string_view key) {
@@ -967,7 +960,7 @@ void OpMGet(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags, con
           .key = key,
       });
     };
-    CollectKeys(std::move(wait_bc), is_mc, cmd_flags, t, shard, std::move(find_op), response);
+    CollectKeys(std::move(wait_bc), cmd_flags, t, shard, std::move(find_op), response);
     return;
   }
 
@@ -975,7 +968,7 @@ void OpMGet(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags, con
     const DbSlice& db_slice = t->GetDbSlice(shard->shard_id());
     return db_slice.FindReadOnly(t->GetDbContext(), key, OBJ_STRING);
   };
-  CollectKeys(std::move(wait_bc), is_mc, cmd_flags, t, shard, std::move(find_op), response);
+  CollectKeys(std::move(wait_bc), cmd_flags, t, shard, std::move(find_op), response);
 }
 
 OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value) {
@@ -1611,7 +1604,7 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
   auto cb = [&](Transaction* t, EngineShard* shard) {
     ShardId sid = shard->shard_id();
     MGetResponse& resp = mget_resp[sid];
-    OpMGet(tiering_bc, is_mc, cmd_flags, t, shard, gat_ptr, &resp);
+    OpMGet(tiering_bc, cmd_flags, t, shard, gat_ptr, &resp);
 
     // Reorder shard resuls based on key indices in commands
     ShardArgs shard_args = t->GetShardArgs(sid);
@@ -1642,7 +1635,10 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
     facade::MCRender mc_render{cmd_cntx->mc_command()->cmd_flags};
     for (size_t i = 0; i < arg_len; ++i) {
       const auto& entry = mget_results[i];
-      if (entry) {
+      if (entry && entry->borrowed) {
+        mc_builder->SendValue(cmd_flags, cmd_cntx->at(i), *entry->borrowed, 0, entry->mc_flag,
+                              entry->ttl_sec);
+      } else if (entry) {
         mc_builder->SendValue(cmd_cntx->mc_command()->cmd_flags, cmd_cntx->at(i), entry->value, 0,
                               entry->mc_flag, entry->ttl_sec);
       } else {
@@ -1658,8 +1654,6 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
       if (!entry) {
         redis_builder->SendNull();
       } else if (entry->borrowed) {
-        // Builders that need the borrow past this call (capture) steal it; otherwise it stays in
-        // mget_results, which outlives the ReplyScope, so queued iovecs remain valid until flush.
         redis_builder->SendBulkStringBorrowed(std::move(*entry->borrowed));
       } else {
         redis_builder->SendBulkString(entry->value);
