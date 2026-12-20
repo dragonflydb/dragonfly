@@ -42,6 +42,9 @@ ABSL_DECLARE_FLAG(std::string, tls_ca_cert_dir);
 ABSL_FLAG(uint32_t, tcp_keepalive, 300,
           "the period in seconds of inactivity after which keep-alives are triggerred,"
           "the duration until an inactive connection is terminated is twice the specified time");
+ABSL_FLAG(
+    uint32_t, tcp_rto_min_us, 0,
+    "Minimum TCP retransmission timeout in microseconds on Linux. Zero keeps the OS default.");
 ABSL_FLAG(uint32_t, tcp_user_timeout, 0,
           "the maximum period in milliseconds that transimitted data may stay unacknowledged "
           "before TCP aborts the connection. 0 means OS default timeout");
@@ -177,54 +180,46 @@ error_code Listener::ConfigureServerSocket(int fd) {
     LOG(WARNING) << "Could not set reuse addr on socket " << SafeErrorMessage(errno);
   }
 
-#ifdef TCP_DEFER_ACCEPT  // TCP_DEFER_ACCEPT is only for Linux, and defined by Linux OS-Kernel
-  if (GetFlag(FLAGS_enable_tcp_defer_accept)) {
-    sockaddr_storage addr;
-    socklen_t len = sizeof(addr);
-    // TCP_DEFER_ACCEPT is only applicable to TCP (IPv4/IPv6) sockets, not Unix domain sockets
-    // (UDS).
-    if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0 &&
-        (addr.ss_family == AF_INET || addr.ss_family == AF_INET6)) {
-      // Instruct the kernel to defer waking up accept() until actual payload data arrives,
-      // with a timeout of 1 second.
-      // This provides a kernel-level shield against "Pure Zombie" storms - where malicious or
-      // misconfigured clients complete the TCP 3-way handshake but never send data (or immediately
-      // send FIN/RST). The kernel will silently clean up these empty connections without
-      // consuming Dragonfly fibers or OpenSSL memory.
-      // This imposes zero latency penalty on well-behaved clients, as the kernel instantly
-      // yields the connection to user-space the moment their first byte (e.g., TLS ClientHello
-      // or RESP command) arrives.
-      static constexpr int kDeferAcceptTimeoutSec = 1;
-      if (setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &kDeferAcceptTimeoutSec,
-                     sizeof(kDeferAcceptTimeoutSec)) < 0) {
-        LOG(WARNING) << "Could not set TCP_DEFER_ACCEPT " << SafeErrorMessage(errno);
-      }
+  sockaddr_storage addr;
+  socklen_t len = sizeof(addr);
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) < 0) {
+    return error_code(errno, system_category());
+  }
+  if (addr.ss_family != AF_INET && addr.ss_family != AF_INET6) {
+    return {};
+  }
+
+#ifdef TCP_DEFER_ACCEPT
+  if (absl::GetFlag(FLAGS_enable_tcp_defer_accept)) {
+    // Avoid allocating a connection fiber for clients that disconnect without sending data.
+    static constexpr int kDeferAcceptTimeoutSec = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &kDeferAcceptTimeoutSec,
+                   sizeof(kDeferAcceptTimeoutSec)) < 0) {
+      LOG(WARNING) << "Could not set TCP_DEFER_ACCEPT " << SafeErrorMessage(errno);
     }
   }
 #endif
-  bool success = ConfigureKeepAlive(fd);
+  if (!ConfigureKeepAlive(fd)) {
+    LOG(WARNING) << "Could not configure keep alive " << SafeErrorMessage(errno);
+  }
 
 #ifdef __linux__
   int user_timeout = absl::GetFlag(FLAGS_tcp_user_timeout);
   if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(int)) < 0) {
     LOG(WARNING) << "Could not set user timeout on socket " << SafeErrorMessage(errno);
   }
-#endif
 
-  if (!success) {
-#ifndef __APPLE__
-    int myerr = errno;
-
-    int socket_type;
-    socklen_t length = sizeof(socket_type);
-
-    // Ignore the error on UDS.
-    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &socket_type, &length) != 0 ||
-        socket_type != AF_UNIX) {
-      LOG(WARNING) << "Could not configure keep alive " << SafeErrorMessage(myerr);
-    }
-#endif
+  const uint32_t rto_min_us = absl::GetFlag(FLAGS_tcp_rto_min_us);
+  if (rto_min_us != 0 &&
+      setsockopt(fd, IPPROTO_TCP, kTcpRtoMinUs, &rto_min_us, sizeof(rto_min_us)) < 0) {
+    LOG(WARNING) << "Could not set TCP_RTO_MIN_US=" << rto_min_us << ": " << SafeErrorMessage(errno)
+                 << ". It requires Linux 6.15+ and at most 200 ms";
   }
+#else
+  if (absl::GetFlag(FLAGS_tcp_rto_min_us) != 0) {
+    LOG(WARNING) << "tcp_rto_min_us requires Linux";
+  }
+#endif
 
   return error_code{};
 }
