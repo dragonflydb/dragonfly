@@ -63,10 +63,12 @@ using ReadId = std::variant<KeyRef, ListNodeId>;
 struct ReadOptions {
   bool borrow = false;        // Request a shareable buffer when starting a string read.
   bool read_only = true;      // the value won't be modified through the decoder
+  bool repack = false;        // Background bin maintenance, independent of read promotion policy.
   bool force_upload = false;  // restore the value to memory and drop its disk copy once read
 
   void Merge(const ReadOptions& other) {
     read_only &= other.read_only;
+    repack |= other.repack;
     force_upload |= other.force_upload;
   }
 };
