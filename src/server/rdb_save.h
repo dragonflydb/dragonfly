@@ -136,9 +136,9 @@ class MemBufController {
   // Assembles a flush blob from the current buffer in the following steps:
   // 1. Prepends any data in the default buffer (from previously finished entries) as a prefix.
   // 2. If the active entry was split, a tag header is inserted before the current bytes.
-  // 3. Current bytes are added.
+  // 3. Current bytes and the optional unbuffered tail are added.
   // 4. Consumes all buffers used.
-  [[nodiscard]] std::string BuildBlob();
+  [[nodiscard]] std::string BuildBlob(std::string_view tail = {});
 
   void SetTagEntries(bool tag_entries) {
     send_tagged_entries_ = tag_entries;
@@ -294,8 +294,9 @@ class RdbSerializer {
     return mem_buf_controller_.IsEntryInProgress();
   }
 
-  // Flush internal buffer and return serialized blob.
-  std::string Flush(FlushState flush_state);
+  // Flush internal buffer and return serialized blob. A non-empty tail is appended to the blob
+  // after the buffered bytes, without being copied into the internal buffer first.
+  std::string Flush(FlushState flush_state, std::string_view tail = {});
 
   size_t GetBufferCapacity() const;
   size_t GetTempBufferSize() const;
@@ -375,13 +376,18 @@ class RdbSerializer {
   std::error_code SaveCMSObject(const PrimeValue& pv);
   std::error_code SaveCuckooFilterObject(const PrimeValue& pv);
 
+  // Saves a filter bitmap as its total length followed by length-prefixed chunks of at most
+  // kFilterChunkSize bytes. flush_state applies to the last chunk; earlier ones flush mid-entry.
+  std::error_code SaveFilterChunks(std::string_view blob, FlushState flush_state);
+
   std::error_code SaveLongLongAsString(int64_t value);
   std::error_code SaveBinaryDouble(double val);
   std::error_code SaveStreamPEL(rax* pel, bool nacks);
   std::error_code SaveStreamConsumers(bool save_active, streamCG* cg);
 
-  // Might preempt
-  std::error_code PushToConsumerIfNeeded(FlushState flush_state);
+  // Flushes to consume_fun_ once the buffer plus tail exceeds flush_threshold_, otherwise
+  // appends tail to the buffer. A flushed tail skips the buffer (see Flush). Might preempt.
+  std::error_code PushToConsumerIfNeeded(FlushState flush_state, std::string_view tail = {});
 
   // Runs fn, which may preempt mid-entry, at a forced consume point. Requires tagged entries.
   template <typename F> std::error_code ConsumeAround(F&& fn);

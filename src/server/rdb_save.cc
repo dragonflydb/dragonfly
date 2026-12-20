@@ -724,18 +724,7 @@ std::error_code RdbSerializer::SaveSBFObject(const PrimeValue& pv) {
       flush_state = FlushState::kFlushEndEntry;
 
     if (absl::GetFlag(FLAGS_rdb_sbf_chunked)) {
-      RETURN_ON_ERR(SaveLen(blob.size()));
-      for (size_t offset = 0; offset < blob.size(); offset += kFilterChunkSize) {
-        size_t chunk_len = std::min(kFilterChunkSize, blob.size() - offset);
-        string_view chunk = blob.substr(offset, chunk_len);
-        // Verbatim length prefix + raw bytes: the loader reads chunks with LoadLen + FetchBuf.
-        RETURN_ON_ERR(SaveLen(chunk.size()));
-        RETURN_ON_ERR(
-            WriteRaw(io::Bytes{reinterpret_cast<const uint8_t*>(chunk.data()), chunk_len}));
-        const bool is_last_chunk = (offset + chunk_len >= blob.size());
-        RETURN_ON_ERR(
-            PushToConsumerIfNeeded(is_last_chunk ? flush_state : FlushState::kFlushMidEntry));
-      }
+      RETURN_ON_ERR(SaveFilterChunks(blob, flush_state));
     } else {
       RETURN_ON_ERR(SaveString(blob));
       RETURN_ON_ERR(PushToConsumerIfNeeded(flush_state));
@@ -823,21 +812,25 @@ std::error_code RdbSerializer::SaveCuckooFilterObject(const PrimeValue& pv) {
   size_t num_filters = cf->NumFilters();
   RETURN_ON_ERR(SaveLen(num_filters));
   for (size_t i = 0; i < num_filters; ++i) {
-    string_view blob = cf->FilterBytes(i);
-    bool is_last_filter = (i + 1 == num_filters);
-    RETURN_ON_ERR(SaveLen(blob.size()));
-    for (size_t off = 0; off < blob.size(); off += kFilterChunkSize) {
-      size_t chunk_len = std::min(kFilterChunkSize, blob.size() - off);
-      bool is_last_chunk = (off + chunk_len >= blob.size());
-      RETURN_ON_ERR(SaveLen(chunk_len));
-      RETURN_ON_ERR(
-          WriteRaw(io::Bytes{reinterpret_cast<const uint8_t*>(blob.data() + off), chunk_len}));
-      RETURN_ON_ERR(PushToConsumerIfNeeded(is_last_filter && is_last_chunk
-                                               ? FlushState::kFlushEndEntry
-                                               : FlushState::kFlushMidEntry));
-    }
+    const FlushState flush_state =
+        (i + 1 == num_filters) ? FlushState::kFlushEndEntry : FlushState::kFlushMidEntry;
+    RETURN_ON_ERR(SaveFilterChunks(cf->FilterBytes(i), flush_state));
   }
 
+  return {};
+}
+
+std::error_code RdbSerializer::SaveFilterChunks(string_view blob, FlushState flush_state) {
+  RETURN_ON_ERR(SaveLen(blob.size()));
+  for (size_t offset = 0; offset < blob.size(); offset += kFilterChunkSize) {
+    string_view chunk = blob.substr(offset, kFilterChunkSize);
+
+    // Verbatim length prefix + raw bytes: the loader reads chunks with LoadLen + FetchBuf.
+    RETURN_ON_ERR(SaveLen(chunk.size()));
+    const bool is_last_chunk = (offset + chunk.size() >= blob.size());
+    RETURN_ON_ERR(
+        PushToConsumerIfNeeded(is_last_chunk ? flush_state : FlushState::kFlushMidEntry, chunk));
+  }
   return {};
 }
 
@@ -1027,13 +1020,11 @@ error_code RdbSerializer::WriteRaw(const io::Bytes& buf) {
   return error_code{};
 }
 
-string RdbSerializer::Flush(FlushState flush_state) {
+string RdbSerializer::Flush(FlushState flush_state, string_view tail) {
   using enum CompressionMode;
-  const IoBuf* mem_buf = mem_buf_controller_.Buffer();
 
   if (!mem_buf_controller_.TagEntriesEnabled()) {
     const bool is_last_chunk = flush_state == FlushState::kFlushEndEntry;
-    const bool has_current_bytes = mem_buf->InputLen() != 0;
     const bool is_compression_enabled =
         compression_mode_ == MULTI_ENTRY_ZSTD || compression_mode_ == MULTI_ENTRY_LZ4;
     VLOG(2) << "Flush: is_last_chunk" << is_last_chunk << " split=" << entry_was_split_;
@@ -1042,14 +1033,22 @@ string RdbSerializer::Flush(FlushState flush_state) {
     // the current buffer when this is the only flush of an entry that never split. Otherwise, the
     // latter half of an object might end up in its own compressed packet. The loader main loop will
     // not be able to handle such values which begin from the middle.
-    if (is_last_chunk && !entry_was_split_ && is_compression_enabled && has_current_bytes)
-      // replaces the current buffer with compressed content
+    //
+    // Compression replaces the buffer contents, so the tail must join the buffer first. Skip both
+    // for blobs too large to compress.
+    if (is_last_chunk && !entry_was_split_ && is_compression_enabled &&
+        SerializedLen() + tail.size() <= kMaxStrSizeToCompress) {
+      if (!tail.empty()) {
+        WriteRaw(io::Buffer(tail));
+        tail = {};
+      }
       CompressBlob();
+    }
 
     entry_was_split_ = !is_last_chunk;
   }
 
-  string result = mem_buf_controller_.BuildBlob();
+  string result = mem_buf_controller_.BuildBlob(tail);
   mem_buf_controller_.MaybeShrinkTo(max_buffer_capacity_);
 
   if (result.empty())
@@ -1991,14 +1990,17 @@ template <typename F> std::error_code RdbSerializer::ConsumeAround(F&& fn) {
   return ec;
 }
 
-std::error_code RdbSerializer::PushToConsumerIfNeeded(FlushState flush_state) {
-  if (!consume_fun_ || SerializedLen() <= flush_threshold_)
+std::error_code RdbSerializer::PushToConsumerIfNeeded(FlushState flush_state, string_view tail) {
+  if (!consume_fun_ || SerializedLen() + tail.size() <= flush_threshold_) {
+    if (!tail.empty())
+      RETURN_ON_ERR(WriteRaw(io::Buffer(tail)));
     return {};
+  }
 
   if (flush_state == FlushState::kFlushMidEntry)
     mem_buf_controller_.MarkEntrySplit();
 
-  string blob = Flush(flush_state);
+  string blob = Flush(flush_state, tail);
   DCHECK(!blob.empty());
 
   // save and restore id around preempt point consume_fun_
@@ -2110,32 +2112,24 @@ void MemBufController::RestoreStateAfterConsume(EntryId id) {
   prefix_len_ = buffer_.InputLen();
 }
 
-std::string MemBufController::BuildBlob() {
-  // In case of tagged chunks disabled, there is no prefix-suffix divide and no header to inject.
-  // The entire buffer should be returned as a whole, it may have been compressed already.
-  if (!send_tagged_entries_) {
-    std::string out{io::View(buffer_.InputBuffer())};
-    buffer_.Clear();
+std::string MemBufController::BuildBlob(string_view tail) {
+  if (!send_tagged_entries_)
     prefix_len_ = 0;
-    return out;
-  }
 
-  // tag only data entries (active id > 0) which were split at some point
-  bool should_tag = active_id_ != 0 && split_entries_.contains(active_id_);
-
-  // do not tag empty bytes, it will send a useless header
-  const bool has_suffix = buffer_.InputLen() > prefix_len_;
-  should_tag &= has_suffix;
+  // Tag only split data entries (active id > 0). An empty payload would only send a useless header.
+  const size_t payload_size = buffer_.InputLen() - prefix_len_ + tail.size();
+  const bool should_tag = send_tagged_entries_ && active_id_ != 0 && payload_size != 0 &&
+                          split_entries_.contains(active_id_);
 
   std::string out;
-  out.reserve(buffer_.InputLen() + (should_tag ? kHeaderSize : 0));
+  out.reserve(buffer_.InputLen() + tail.size() + (should_tag ? kHeaderSize : 0));
 
   ConsumePrefix(&out);
-
   if (should_tag)
-    PushTagHeader(buffer_.InputLen(), &out);
+    PushTagHeader(payload_size, &out);
 
   out.append(io::View(buffer_.InputBuffer()));
+  out.append(tail);
   buffer_.ConsumeInput(buffer_.InputLen());
   return out;
 }
