@@ -6,6 +6,7 @@
 
 #include <absl/base/internal/spinlock.h>
 #include <absl/time/time.h>
+#include <netinet/tcp.h>
 
 #include <atomic>
 #include <memory>
@@ -23,6 +24,17 @@
 typedef struct ssl_ctx_st SSL_CTX;
 
 namespace facade {
+
+#ifdef __linux__
+
+// TCP_RTO_MIN_US is supported since Linux 6.15; older kernels reject it with ENOPROTOOPT.
+// Older libc headers do not define it, so fall back to its Linux UAPI value.
+#ifdef TCP_RTO_MIN_US
+inline constexpr int kTcpRtoMinUs = TCP_RTO_MIN_US;
+#else
+inline constexpr int kTcpRtoMinUs = 45;
+#endif
+#endif
 
 class ServiceInterface;
 class Connection;

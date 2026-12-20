@@ -28,6 +28,8 @@
 #include "server/test_utils.h"
 #include "util/accept_server.h"
 
+ABSL_DECLARE_FLAG(uint32_t, tcp_rto_min_us);
+ABSL_DECLARE_FLAG(bool, enable_tcp_defer_accept);
 ABSL_DECLARE_FLAG(bool, enable_resp_io_loop_v2);
 ABSL_DECLARE_FLAG(bool, enable_shared_read_buffer);
 ABSL_DECLARE_FLAG(bool, enable_pipeline_squashing_v2);
@@ -216,6 +218,38 @@ class DragonflyConnectionTest : public BaseFamilyTest {
   std::unique_ptr<util::AcceptServer> acceptor_;
   absl::FlagSaver flag_saver_;
 };
+
+#ifdef __linux__
+class TcpTimeoutTest : public DragonflyConnectionTest {
+ protected:
+  void SetUp() override {
+    absl::SetFlag(&FLAGS_tcp_rto_min_us, 20000);
+    absl::SetFlag(&FLAGS_enable_tcp_defer_accept, false);
+    DragonflyConnectionTest::SetUp();
+  }
+};
+
+TEST_F(TcpTimeoutTest, InheritsMinimumRetransmissionTimeout) {
+  RawRespClient client{port_};
+  ASSERT_TRUE(client.SendAll("PING\r\n"));
+  ASSERT_EQ(client.ReadLine(), "+PONG\r\n");
+
+  int rto_us = 0;
+  int error = 0;
+  pp_->at(0)->Await([&] {
+    listener_->TraverseConnections([&](unsigned, util::Connection* conn) {
+      socklen_t len = sizeof(rto_us);
+      if (getsockopt(conn->socket()->native_handle(), IPPROTO_TCP, facade::kTcpRtoMinUs, &rto_us,
+                     &len) < 0)
+        error = errno;
+    });
+  });
+  if (error == ENOPROTOOPT)
+    GTEST_SKIP() << "Kernel does not support TCP_RTO_MIN_US";
+  ASSERT_EQ(error, 0);
+  EXPECT_EQ(rto_us, 20000);
+}
+#endif
 
 // Run V2 connection tests with private and shared read buffers.
 class DragonflyV2ConnectionTest : public DragonflyConnectionTest,
