@@ -41,6 +41,8 @@ extern "C" {
 #include "core/tiering_types.h"
 #include "core/topk.h"
 
+ABSL_FLAG(bool, string_ascii_encoding, true,
+          "Pack ASCII string values on write. Disable for raw, borrowable blob replies.");
 ABSL_RETIRED_FLAG(bool, experimental_flat_json, false, "retired.");
 ABSL_RETIRED_FLAG(bool, disable_json_defragmentation, false, "retired.");
 
@@ -520,8 +522,6 @@ uint8_t* StreamNodeGetLp(const void* p) {
 }
 
 thread_local TL tl;
-
-constexpr bool kUseAsciiEncoding = true;
 
 }  // namespace
 
@@ -1721,7 +1721,7 @@ void CompactObj::EncodeString(string_view str) {
   bool is_ascii = false;
   detail::LargeString packed{};
 
-  if (kUseAsciiEncoding) {
+  if (is_key_ || absl::GetFlag(FLAGS_string_ascii_encoding)) {
     if (encode_len <= sizeof(buf)) {
       is_ascii = detail::ascii_try_pack(str.data(), str.size(), buf) != 0;
     } else if (detail::ascii_try_pack(str.data(), kProbeLen, buf)) {

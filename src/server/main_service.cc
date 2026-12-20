@@ -1078,6 +1078,7 @@ void Service::Init(util::AcceptServer* acceptor, std::vector<facade::Listener*> 
   config_registry.RegisterMutable("slot_migration_throttle_us");
   config_registry.RegisterMutable("table_growth_margin");
   config_registry.RegisterMutable("tcp_keepalive");
+  config_registry.RegisterMutable("string_ascii_encoding");
   config_registry.RegisterMutable("timeout");
   config_registry.RegisterMutable("tracking_table_max_keys", [](const absl::CommandLineFlag& flag) {
     auto res = flag.TryGet<int64_t>();
