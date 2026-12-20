@@ -150,15 +150,30 @@ void DiskStorage::Read(DiskSegment segment, ReadCb cb) {
   DCHECK_GT(segment.length, 0u);
   DCHECK_EQ(segment.offset % kPageSize, 0u);
 
-  size_t len = segment.length;
-  RegisteredSlice buf = PrepareBuf(len);
+  RegisteredSlice buf = PrepareBuf(segment.length);
+  SubmitRead(segment, buf, [buf, cb = std::move(cb)](io::Result<string_view> res) {
+    cb(res);
+    ReturnBuf(buf);
+  });
+}
+
+void DiskStorage::ReadInto(DiskSegment segment, io::MutableBytes dest, ReadCb cb) {
+  DCHECK_EQ(segment.length, dest.size());
+  DCHECK_EQ(segment.offset % kPageSize, 0u);
+  DCHECK_EQ(reinterpret_cast<uintptr_t>(dest.data()) % kPageSize, 0u);
+  SubmitRead(segment, {dest, kHeapSliceId}, std::move(cb));
+}
+
+void DiskStorage::SubmitRead(DiskSegment segment, RegisteredSlice buf, ReadCb cb) {
+  const size_t len = segment.length;
   auto io_cb = [this, cb = std::move(cb), buf, len](int io_res) {
     if (io_res < 0) {
       cb(nonstd::make_unexpected(error_code{-io_res, system_category()}));
+    } else if (size_t(io_res) < len) {
+      cb(nonstd::make_unexpected(make_error_code(errc::io_error)));
     } else {
       cb(string_view{reinterpret_cast<char*>(buf.bytes.data()), len});
     }
-    ReturnBuf(buf);
     pending_ops_--;
     pending_read_bytes_ -= len;
   };

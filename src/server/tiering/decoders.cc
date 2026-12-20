@@ -11,6 +11,7 @@
 #include "core/detail/listpack_wrap.h"
 #include "core/memory_accounting.h"
 #include "core/qlist.h"
+#include "server/tiering/common.h"
 
 extern "C" {
 #include "redis/redis_aux.h"  // for OBJ_HASH
@@ -65,7 +66,29 @@ std::unique_ptr<Decoder> StringDecoder::Clone() const {
 
 void StringDecoder::Initialize(std::string_view slice) {
   BareDecoder::Initialize(slice);
-  value_ = encoding_.Decode(slice);
+  value_.reset();
+  modified_ = false;
+}
+
+absl::Span<uint8_t> StringDecoder::PrepareRead(size_t length) {
+  absl::Span<uint8_t> dest;
+  read_buffer_ = encoding_.AllocateReadBuffer(length, kPageSize, &dest);
+  return dest;
+}
+
+std::optional<cmn::BorrowedString> StringDecoder::TryBorrow() const {
+  // A preceding coalesced write may have replaced the disk image.
+  if (!read_buffer_ || modified_)
+    return std::nullopt;
+  DCHECK_EQ(read_buffer_->view().data(), slice.data());
+  DCHECK_EQ(read_buffer_->view().size(), slice.size());
+  return read_buffer_->Clone();
+}
+
+std::string_view StringDecoder::GetView() const {
+  if (!value_)
+    value_ = encoding_.Decode(slice);
+  return value_->view();
 }
 
 void StringDecoder::Upload(void* obj) {
@@ -75,7 +98,7 @@ void StringDecoder::Upload(void* obj) {
 void StringDecoder::UploadCopy(void* obj) const {
   CompactObj* compact_obj = reinterpret_cast<CompactObj*>(obj);
   if (modified_)
-    compact_obj->Materialize(value_.view(), false);
+    compact_obj->Materialize(GetView(), false);
   else
     compact_obj->Materialize(slice, true);
 }
@@ -83,13 +106,14 @@ void StringDecoder::UploadCopy(void* obj) const {
 Decoder::UploadMetrics StringDecoder::GetMetrics() const {
   return UploadMetrics{
       .modified = modified_,
-      .estimated_mem_usage = value_.view().size(),
+      .estimated_mem_usage = modified_ ? GetView().size() : encoding_.DecodedSize(slice),
   };
 }
 
 std::string* StringDecoder::Write() {
+  GetView();
   modified_ = true;
-  return value_.GetMutable();
+  return value_->GetMutable();
 }
 
 ListpackMapDecoder::~ListpackMapDecoder() {

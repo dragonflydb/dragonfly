@@ -58,10 +58,26 @@ void OpManager::Close() {
 
 void OpManager::Enqueue(PendingId id, DiskSegment segment, const Decoder& decoder, ReadCallback cb,
                         ReadOptions options) {
-  // Fill pages for prepared read as it has no penalty and potentially covers more small segments
-  PrepareRead(segment.ContainingPages())
-      .ForSegment(segment, id, decoder, options)
-      .read_cbs.emplace_back(std::move(cb));
+  DiskSegment pages = segment.ContainingPages();
+  auto [it, inserted] = pending_reads_.try_emplace(pages.offset, pages);
+  auto& ops = it->second.ForSegment(segment, id, decoder, options);
+  ops.read_cbs.emplace_back(std::move(cb));
+  if (!inserted)
+    return;
+
+  auto io_cb = [this, offset = pages.offset](io::Result<std::string_view> result) {
+    ProcessRead(offset, result);
+  };
+
+  // A large string owns whole pages. Its decoder stays alive in pending_reads_ through
+  // completion, even if all clients cancel. Small bins continue to share pooled reads.
+  if (options.borrow && segment.offset == pages.offset && segment.length >= kPageSize) {
+    auto* str = dynamic_cast<StringDecoder*>(ops.decoder.get());
+    CHECK(str);
+    storage_.ReadInto(pages, str->PrepareRead(segment.length), std::move(io_cb));
+  } else {
+    storage_.Read(pages, std::move(io_cb));
+  }
 }
 
 bool OpManager::HasModificationPending(DiskSegment segment) const {
@@ -138,20 +154,6 @@ std::error_code OpManager::PrepareAndStash(PendingId id, size_t length,
   size_t written = writer(buf->second.bytes);
   Stash(id, {buf->first, written}, buf->second);
   return {};
-}
-
-OpManager::ReadOp& OpManager::PrepareRead(DiskSegment aligned_segment) {
-  DCHECK_EQ(aligned_segment.offset % kPageSize, 0u);
-  DCHECK_EQ(aligned_segment.length % kPageSize, 0u);
-
-  auto [it, inserted] = pending_reads_.try_emplace(aligned_segment.offset, aligned_segment);
-  if (inserted) {
-    auto io_cb = [this, aligned_segment](io::Result<std::string_view> result) {
-      ProcessRead(aligned_segment.offset, result);
-    };
-    storage_.Read(aligned_segment, io_cb);
-  }
-  return it->second;
 }
 
 void OpManager::ProcessStashed(const OwnedEntryId& id, unsigned version,

@@ -206,10 +206,11 @@ async def test_tiered_replication_with_hashes(
     await async_client.execute_command("DEBUG POPULATE 200000 key 3000")
     await async_client.execute_command("DEBUG POPULATE 200 hash 70 RAND TYPE HASH ELEMENTS 900")
 
-    # Start replica
+    # Start replica. It needs its own backing file: opening the master's one truncates it.
     replica = df_factory.create(
         proactor_threads=1,
         dbfilename="",
+        tiered_prefix="/tmp/tiered/backing_replica",
     )
     replica.start()
     replica_client = replica.client()
