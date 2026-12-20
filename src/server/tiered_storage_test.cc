@@ -343,6 +343,53 @@ TEST_F(TieredStorageTest, IntStrings) {
   ExpectConditionWithinTimeout([this] { return GetMetrics().tiered_stats.total_stashes == 1; });
 }
 
+TEST_F(PureDiskTSTest, BorrowLargeStringReplies) {
+  DisableUploads();
+  const string raw(128 * 1024 + 13, '\x81');
+  const string packed(65539, 'a');
+  ASSERT_EQ(Run({"SET", "raw", raw}), "OK");
+  ASSERT_EQ(Run({"SET", "ascii", packed}), "OK");
+  ExpectConditionWithinTimeout([this] { return GetMetrics().db_stats[0].tiered_entries == 2; });
+
+  auto before = GetMetrics();
+  EXPECT_EQ(Run({"GET", "raw"}), raw);
+  auto resp = Run({"MGET", "ascii", "raw", "raw", "missing"});
+  ASSERT_EQ(resp.GetVec().size(), 4u);
+  EXPECT_EQ(resp.GetVec()[0], packed);
+  EXPECT_EQ(resp.GetVec()[1], raw);
+  EXPECT_EQ(resp.GetVec()[2], raw);
+  EXPECT_EQ(resp.GetVec()[3].type, facade::RespExpr::NIL);
+
+  // The duplicate key shares one disk read, but each reply holds its own pin.
+  auto after = GetMetrics();
+  EXPECT_EQ(after.tiered_stats.total_fetches, before.tiered_stats.total_fetches + 3);
+  EXPECT_EQ(after.facade_stats.reply_stats.borrowed_string_sent_cnt,
+            before.facade_stats.reply_stats.borrowed_string_sent_cnt + 4);
+
+  // Borrowed reads bypass the registered buffer pool, so they are not pool fallbacks.
+  EXPECT_EQ(after.tiered_stats.total_heap_buf_allocs, before.tiered_stats.total_heap_buf_allocs);
+}
+
+TEST_F(TieredStorageTest, BorrowSurvivesCoalescedMutation) {
+  pp_->at(0)->AwaitBrief([] {
+    const string data(16385, '\x81');
+    PrimeValue src{data};
+    tiering::StringDecoder decoder{src};
+    auto dest = decoder.PrepareRead(data.size());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(dest.data()) % tiering::kPageSize, 0u);
+    ASSERT_GE(dest.size(), data.size());
+    memcpy(dest.data(), data.data(), data.size());
+    decoder.Initialize({reinterpret_cast<char*>(dest.data()), data.size()});
+    auto pin = decoder.TryBorrow();
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(pin->view().data(), reinterpret_cast<char*>(dest.data()));
+    decoder.Write()->append("new");
+    EXPECT_FALSE(decoder.TryBorrow());
+    EXPECT_EQ(decoder.GetView(), data + "new");
+    EXPECT_EQ(pin->view(), data);
+  });
+}
+
 // Use MGET to load multiple offloaded values
 TEST_P(LatentCoolingTSTest, MGET) {
   vector<string> command = {"MGET"}, values = {};
