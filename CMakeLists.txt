@@ -132,17 +132,35 @@ endif()
 
 # Split debug info into .dwo files so the linker handles much less data.
 # Both GCC and Clang support this. GDB resolves .dwo references transparently.
+# Set through the per-config flag variables rather than a generator expression in
+# add_compile_options: helio's shared dependency cache (HELIO_SHARED_DEPS) turns itself
+# off when inherited directory options contain generator expressions.
 CHECK_CXX_COMPILER_FLAG("-gsplit-dwarf" HAS_SPLIT_DWARF_CXX)
 CHECK_C_COMPILER_FLAG("-gsplit-dwarf" HAS_SPLIT_DWARF_C)
 if (HAS_SPLIT_DWARF_CXX)
-  add_compile_options($<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:-gsplit-dwarf>)
+  set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -gsplit-dwarf")
 endif()
 if (HAS_SPLIT_DWARF_C)
-  add_compile_options($<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:C>>:-gsplit-dwarf>)
+  set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -gsplit-dwarf")
 endif()
 
 set(LEGACY_GLOG OFF CACHE BOOL "Use legacy glog instead of absl")
 set(WITH_AWS OFF CACHE BOOL "aws-sdk-cpp is not supported, helio native S3 client is used" FORCE)
+
+# Options that select third-party dependencies in src/external_libs.cmake. They are declared
+# before include(third_party) so that the shared dependency bootstrap sees them.
+option(WITH_SEARCH "Enable compilation of search module" ON)
+option(WITH_SIMSIMD "Enable SimSIMD vector optimizations" OFF)
+option(SIMSIMD_NATIVE_F16 "Enable native float16 support in SimSIMD" OFF)
+
+# With -DHELIO_SHARED_DEPS=ON, helio builds its dependencies once in a cache shared by all
+# worktrees (~/.cache/helio/deps by default) and reuses them. These variables add Dragonfly's
+# own dependencies to that cache: helio copies and hashes the listed paths, and builds
+# src/external_libs.cmake in its dependency bootstrap.
+set(HELIO_SHARED_DEPS_EXTRA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+set(HELIO_SHARED_DEPS_EXTRA_FILE src/external_libs.cmake)
+set(HELIO_SHARED_DEPS_EXTRA_PATHS src/external_libs.cmake patches)
+set(HELIO_SHARED_DEPS_EXTRA_VARS WITH_SEARCH WITH_SIMSIMD SIMSIMD_NATIVE_F16)
 
 include(third_party)
 include(internal)

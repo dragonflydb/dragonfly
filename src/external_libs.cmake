@@ -1,3 +1,19 @@
+# This file runs in two places: in the Dragonfly build, and, with -DHELIO_SHARED_DEPS=ON, in
+# helio's standalone dependency bootstrap (HELIO_DEPS_BOOTSTRAP), which builds and installs
+# the dependencies into the shared cache. In the Dragonfly build, add_third_party() then only
+# imports the cached results, and raw ExternalProject calls below must be skipped as well.
+if(HELIO_SHARED_DEPS AND NOT HELIO_DEPS_BOOTSTRAP)
+  set(DFLY_BUILD_DEPS OFF)
+else()
+  set(DFLY_BUILD_DEPS ON)
+endif()
+
+if ("${CMAKE_SYSTEM_NAME}" STREQUAL "FreeBSD")
+  set(DFLY_TOOLS_MAKE "gmake")
+else()
+  set(DFLY_TOOLS_MAKE "make")
+endif()
+
 add_third_party(
   lua
   GIT_REPOSITORY https://github.com/dragonflydb/lua
@@ -30,12 +46,17 @@ add_third_party(
 )
 
 set(REFLEX "${THIRD_PARTY_LIB_DIR}/reflex/bin/reflex")
-ExternalProject_Add_Step(reflex_project reflex_executable
-  DEPENDEES install
-  COMMAND ${CMAKE_COMMAND} -E true
-  BYPRODUCTS ${REFLEX}
-)
-ExternalProject_Add_StepTargets(reflex_project reflex_executable)
+if(DFLY_BUILD_DEPS)
+  ExternalProject_Add_Step(reflex_project reflex_executable
+    DEPENDEES install
+    COMMAND ${CMAKE_COMMAND} -E true
+    BYPRODUCTS ${REFLEX}
+  )
+  ExternalProject_Add_StepTargets(reflex_project reflex_executable)
+else()
+  # The cached reflex binary already exists; gen_flex() only needs the target name.
+  add_custom_target(reflex_project-reflex_executable)
+endif()
 
 add_third_party(
   jsoncons
@@ -66,62 +87,69 @@ set(MIMALLOC_PATCH_DIR ${CMAKE_CURRENT_LIST_DIR}/../patches/mimalloc-v2.5.2)
 set(MIMALLOC_C_FLAGS "-O3 -g -DMI_STAT=0 -DNDEBUG")
 set(MIMALLOC_URL https://github.com/microsoft/mimalloc/archive/refs/tags/v2.5.2.tar.gz)
 set(MIMALLOC_SHA256 5cf9d2a10fae5551b764e888a623da411c6c6beb0221b847f83492ab1932bdab)
-file(MAKE_DIRECTORY ${MIMALLOC_INCLUDE_DIR})
+if(DFLY_BUILD_DEPS)
+  file(MAKE_DIRECTORY ${MIMALLOC_INCLUDE_DIR})
 
-ExternalProject_Add(mimalloc2_project
-  # Download via the shared retry policy (see note above). HELIO_CMAKE_DIR is
-  # exported by helio/cmake/third_party.cmake.
-  DOWNLOAD_COMMAND ${CMAKE_COMMAND}
-      -DURL=${MIMALLOC_URL}
-      -DDEST=${THIRD_PARTY_DIR}/mimalloc2-src-archive
-      -DEXTRACT_DIR=${THIRD_PARTY_DIR}/mimalloc2
-      -DEXPECTED_HASH=${MIMALLOC_SHA256}
-      -P ${HELIO_CMAKE_DIR}/download_retry.cmake
-  # DOWNLOAD_DIR (the download step's working dir) must differ from the source
-  # dir: download_retry.cmake removes EXTRACT_DIR (=the source dir) before
-  # moving the extracted tree into place, so it must not be the step's own CWD.
-  DOWNLOAD_DIR ${THIRD_PARTY_DIR}
-  SOURCE_DIR ${THIRD_PARTY_DIR}/mimalloc2
-  # INSTALL_DIR ${MIMALLOC_ROOT_DIR}
-  UPDATE_COMMAND ""
+  ExternalProject_Add(mimalloc2_project
+    # Download via the shared retry policy (see note above). HELIO_CMAKE_DIR is
+    # exported by helio/cmake/third_party.cmake.
+    DOWNLOAD_COMMAND ${CMAKE_COMMAND}
+        -DURL=${MIMALLOC_URL}
+        -DDEST=${THIRD_PARTY_DIR}/mimalloc2-src-archive
+        -DEXTRACT_DIR=${THIRD_PARTY_DIR}/mimalloc2
+        -DEXPECTED_HASH=${MIMALLOC_SHA256}
+        -P ${HELIO_CMAKE_DIR}/download_retry.cmake
+    # DOWNLOAD_DIR (the download step's working dir) must differ from the source
+    # dir: download_retry.cmake removes EXTRACT_DIR (=the source dir) before
+    # moving the extracted tree into place, so it must not be the step's own CWD.
+    DOWNLOAD_DIR ${THIRD_PARTY_DIR}
+    SOURCE_DIR ${THIRD_PARTY_DIR}/mimalloc2
+    # INSTALL_DIR ${MIMALLOC_ROOT_DIR}
+    UPDATE_COMMAND ""
 
-  PATCH_COMMAND
-      patch -p1 -d ${THIRD_PARTY_DIR}/mimalloc2/ -i ${MIMALLOC_PATCH_DIR}/0_base.patch
-      COMMAND patch -p1 -d ${THIRD_PARTY_DIR}/mimalloc2/ -i ${MIMALLOC_PATCH_DIR}/1_add_stat_type.patch
-      COMMAND patch -p1 -d ${THIRD_PARTY_DIR}/mimalloc2/ -i ${MIMALLOC_PATCH_DIR}/2_return_stat.patch
-  BUILD_COMMAND make mimalloc-static
+    PATCH_COMMAND
+        patch -p1 -d ${THIRD_PARTY_DIR}/mimalloc2/ -i ${MIMALLOC_PATCH_DIR}/0_base.patch
+        COMMAND patch -p1 -d ${THIRD_PARTY_DIR}/mimalloc2/ -i ${MIMALLOC_PATCH_DIR}/1_add_stat_type.patch
+        COMMAND patch -p1 -d ${THIRD_PARTY_DIR}/mimalloc2/ -i ${MIMALLOC_PATCH_DIR}/2_return_stat.patch
+    BUILD_COMMAND make mimalloc-static
 
-  INSTALL_COMMAND make install
-  # Copy internal types like mi_page_usage_stats_s and mi_heap_s
-  COMMAND cp -r <SOURCE_DIR>/include/mimalloc ${MIMALLOC_INCLUDE_DIR}/
+    INSTALL_COMMAND make install
+    # Copy internal types like mi_page_usage_stats_s and mi_heap_s
+    COMMAND cp -r <SOURCE_DIR>/include/mimalloc ${MIMALLOC_INCLUDE_DIR}/
 
-  LOG_INSTALL ON
-  LOG_DOWNLOAD ON
-  LOG_CONFIGURE ON
-  LOG_BUILD ON
-  LOG_PATCH ON
-  LOG_UPDATE ON
+    LOG_INSTALL ON
+    LOG_DOWNLOAD ON
+    LOG_CONFIGURE ON
+    LOG_BUILD ON
+    LOG_PATCH ON
+    LOG_UPDATE ON
 
-  CMAKE_GENERATOR "Unix Makefiles"
+    CMAKE_GENERATOR "Unix Makefiles"
 
-  # Add -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS=-O0 to debug, and set BUILD_BYPRODUCTS to
-  # libmimalloc-debug.a
+    # Add -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS=-O0 to debug, and set BUILD_BYPRODUCTS to
+    # libmimalloc-debug.a
 
-  BUILD_BYPRODUCTS ${MIMALLOC_ROOT_DIR}/lib/libmimalloc.a
+    BUILD_BYPRODUCTS ${MIMALLOC_ROOT_DIR}/lib/libmimalloc.a
 
-  CMAKE_ARGS -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY:PATH=${MIMALLOC_ROOT_DIR}/lib
-        -DCMAKE_LIBRARY_OUTPUT_DIRECTORY:PATH=${MIMALLOC_ROOT_DIR}/lib
-        -DCMAKE_BUILD_TYPE:STRING=Release
-        -DCMAKE_CXX_COMPILER:STRING=${CMAKE_CXX_COMPILER}
-        -DMI_INSTALL_TOPLEVEL=ON
-        -DMI_OVERRIDE=OFF
-        -DMI_NO_PADDING=ON
-        -DMI_BUILD_TESTS=OFF
-        -DMI_BUILD_SHARED=OFF
-        -DMI_BUILD_OBJECT=OFF
-        -DCMAKE_C_FLAGS=${MIMALLOC_C_FLAGS}
-        -DCMAKE_INSTALL_PREFIX:PATH=${MIMALLOC_ROOT_DIR}
-)
+    CMAKE_ARGS -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY:PATH=${MIMALLOC_ROOT_DIR}/lib
+          -DCMAKE_LIBRARY_OUTPUT_DIRECTORY:PATH=${MIMALLOC_ROOT_DIR}/lib
+          -DCMAKE_BUILD_TYPE:STRING=Release
+          -DCMAKE_CXX_COMPILER:STRING=${CMAKE_CXX_COMPILER}
+          -DMI_INSTALL_TOPLEVEL=ON
+          -DMI_OVERRIDE=OFF
+          -DMI_NO_PADDING=ON
+          -DMI_BUILD_TESTS=OFF
+          -DMI_BUILD_SHARED=OFF
+          -DMI_BUILD_OBJECT=OFF
+          -DCMAKE_C_FLAGS=${MIMALLOC_C_FLAGS}
+          -DCMAKE_INSTALL_PREFIX:PATH=${MIMALLOC_ROOT_DIR}
+  )
+else()
+  if(NOT EXISTS "${MIMALLOC_ROOT_DIR}/lib/libmimalloc.a")
+    message(FATAL_ERROR "Shared dependency mimalloc2 is missing from ${MIMALLOC_ROOT_DIR}")
+  endif()
+  add_custom_target(mimalloc2_project)
+endif()
 
 add_library(TRDP::mimalloc2 STATIC IMPORTED)
 add_dependencies(TRDP::mimalloc2 mimalloc2_project)

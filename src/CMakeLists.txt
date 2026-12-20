@@ -1,15 +1,5 @@
 option(ENABLE_GIT_VERSION "Build with Git metadata" OFF)
 
-option(WITH_SIMSIMD "Enable SimSIMD vector optimizations" OFF)
-option(SIMSIMD_NATIVE_F16 "Enable native float16 support in SimSIMD" OFF)
-option(WITH_SEARCH "Enable compilation of search module" ON)
-
-if ("${CMAKE_SYSTEM_NAME}" STREQUAL "FreeBSD")
-  set(DFLY_TOOLS_MAKE "gmake")
-else()
-  set(DFLY_TOOLS_MAKE "make")
-endif()
-
 function(cur_gen_dir out_dir)
   file(RELATIVE_PATH _rel_folder "${PROJECT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 
