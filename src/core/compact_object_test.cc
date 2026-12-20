@@ -4,6 +4,7 @@
 #include "core/compact_object.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/flags/reflection.h>
 #include <absl/functional/overload.h>
 #include <absl/strings/str_cat.h>
 #include <gtest/gtest.h>
@@ -14,6 +15,7 @@
 #include <random>
 #include <type_traits>
 
+#include "base/flags.h"
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "core/cuckoo.h"
@@ -30,6 +32,8 @@ extern "C" {
 #include "redis/stream.h"
 #include "redis/zmalloc.h"
 }
+
+ABSL_DECLARE_FLAG(bool, string_ascii_encoding);
 
 namespace dfly {
 
@@ -1636,6 +1640,24 @@ TEST_F(CompactObjectTest, TryBorrow_CowOnSetByteAtIndex) {
 
   check('\x80', '\x81', false);
   check('a', '`', true);
+}
+
+TEST_F(CompactObjectTest, RawAsciiValues) {
+  absl::FlagSaver restore;
+  string data(16384, 'a');
+  cobj_.SetString(data);
+  absl::SetFlag(&FLAGS_string_ascii_encoding, false);
+  ASSERT_TRUE(cobj_.TryBorrow()->IsEncoded());
+  cobj_.SetString(data);
+  auto raw = cobj_.TryBorrow();
+  ASSERT_TRUE(raw);
+  EXPECT_FALSE(raw->IsEncoded());
+  EXPECT_EQ(raw->view(), data);
+
+  CompactObj key(data, /*is_key=*/true);
+  EXPECT_TRUE(key.TryBorrow()->IsEncoded());
+  absl::SetFlag(&FLAGS_string_ascii_encoding, true);
+  EXPECT_EQ(cobj_.ToString(), data);
 }
 
 TEST_F(CompactObjectTest, TryBorrow_DefragSkipsWhenPinned) {
