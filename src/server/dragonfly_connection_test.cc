@@ -10,6 +10,7 @@
 #include <gmock/gmock.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -28,6 +29,7 @@
 #include "server/test_utils.h"
 #include "util/accept_server.h"
 
+ABSL_DECLARE_FLAG(bool, zero_copy_send);
 ABSL_DECLARE_FLAG(uint32_t, tcp_rto_min_us);
 ABSL_DECLARE_FLAG(bool, enable_tcp_defer_accept);
 ABSL_DECLARE_FLAG(bool, enable_resp_io_loop_v2);
@@ -51,13 +53,16 @@ using testing::StartsWith;
 // than expanding ProtocolClient for test-only behavior.
 class RawRespClient {
  public:
-  explicit RawRespClient(uint16_t port) {
+  explicit RawRespClient(uint16_t port, int recv_buf_size = 0) {
     fd_ = socket(AF_INET, SOCK_STREAM, 0);
     if (fd_ < 0)
       return;
 
     timeval timeout{.tv_sec = 2, .tv_usec = 0};
     if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0)
+      return;
+
+    if (recv_buf_size > 0 && !SetRecvBufSize(recv_buf_size))
       return;
 
     sockaddr_in address{};
@@ -110,6 +115,21 @@ class RawRespClient {
     return std::nullopt;
   }
 
+  bool SetRecvBufSize(int size) const {
+    return setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) == 0;
+  }
+
+  bool ReadExact(std::string* data) {
+    size_t pos = 0;
+    while (pos < data->size()) {
+      ssize_t n = recv(fd_, data->data() + pos, data->size() - pos, 0);
+      if (n <= 0)
+        return false;
+      pos += n;
+    }
+    return true;
+  }
+
   bool ReadEof() {
     char byte = 0;
     return recv(fd_, &byte, 1, 0) == 0;
@@ -151,9 +171,19 @@ class DragonflyConnectionTest : public BaseFamilyTest {
   }
 
   void TearDown() override {
-    acceptor_->Stop(/*wait=*/true);
-    acceptor_.reset();
+    StopAcceptor();
     BaseFamilyTest::TearDown();
+  }
+
+  void StopAcceptor() {
+    if (acceptor_) {
+      acceptor_->Stop(/*wait=*/true);
+      acceptor_.reset();
+    }
+  }
+
+  bool WaitForZeroCopyRelease() {
+    return WaitUntilCondition([&] { return GetMetrics().zero_copy_pending_bytes == 0; }, 5s);
   }
 
   bool WaitForBlockedConnection(std::string_view name) {
@@ -248,6 +278,80 @@ TEST_F(TcpTimeoutTest, InheritsMinimumRetransmissionTimeout) {
     GTEST_SKIP() << "Kernel does not support TCP_RTO_MIN_US";
   ASSERT_EQ(error, 0);
   EXPECT_EQ(rto_us, 20000);
+}
+#endif
+
+TEST_F(DragonflyConnectionTest, LargeReplySurvivesOverwriteAndDisconnect) {
+  absl::SetFlag(&FLAGS_zero_copy_send, true);
+  std::string value(4 << 20, '\x81');
+  ASSERT_EQ(Run({"SET", "blob", value}), "OK");
+  {
+    RawRespClient client{port_};
+    ASSERT_TRUE(client.SendAll("GET blob\r\nPING\r\n"));
+    ASSERT_EQ(client.ReadLine(), "$4194304\r\n");
+    ASSERT_EQ(Run({"SET", "blob", "replacement"}), "OK");
+    std::string received(value.size() + 2, '\0');
+    ASSERT_TRUE(client.ReadExact(&received));
+    EXPECT_EQ(received, value + "\r\n");
+    EXPECT_EQ(client.ReadLine(), "+PONG\r\n");
+
+    ASSERT_EQ(Run({"SET", "blob", value}), "OK");
+    ASSERT_TRUE(client.SendAll("GET blob\r\n"));
+    ASSERT_EQ(client.ReadLine(), "$4194304\r\n");
+  }
+  ASSERT_TRUE(WaitForZeroCopyRelease());
+#ifdef __linux__
+  if (pp_->at(0)->GetKind() == util::fb2::ProactorBase::IOURING) {
+    const auto stats = GetMetrics().proactor_stats;
+    EXPECT_TRUE(stats.uring_zc_send_bytes || stats.uring_zc_fallbacks);
+  }
+#endif
+}
+
+#ifdef __linux__
+// Without CAP_IPC_LOCK the kernel rejects zero-copy sends over RLIMIT_MEMLOCK with ENOMEM.
+TEST_F(DragonflyConnectionTest, LargeReplyOverMemlockLimit) {
+  absl::SetFlag(&FLAGS_zero_copy_send, true);
+  rlimit prev{};
+  ASSERT_EQ(getrlimit(RLIMIT_MEMLOCK, &prev), 0);
+  absl::Cleanup restore = [&] { setrlimit(RLIMIT_MEMLOCK, &prev); };
+  rlimit low{.rlim_cur = 0, .rlim_max = prev.rlim_max};
+  ASSERT_EQ(setrlimit(RLIMIT_MEMLOCK, &low), 0);
+
+  std::string value(4 << 20, '\x81');
+  ASSERT_EQ(Run({"SET", "blob", value}), "OK");
+  RawRespClient client{port_};
+  ASSERT_TRUE(client.SendAll("GET blob\r\nPING\r\n"));
+  ASSERT_EQ(client.ReadLine(), "$4194304\r\n");
+  std::string received(value.size() + 2, '\0');
+  ASSERT_TRUE(client.ReadExact(&received));
+  EXPECT_EQ(received, value + "\r\n");
+  EXPECT_EQ(client.ReadLine(), "+PONG\r\n");
+}
+
+// A client that stops reading must neither delay the shutdown nor lose the rest of its reply.
+TEST_F(DragonflyConnectionTest, ShutdownWithUnacknowledgedReply) {
+  absl::SetFlag(&FLAGS_zero_copy_send, true);
+  std::string value(1 << 20, '\x81');
+  ASSERT_EQ(Run({"SET", "blob", value}), "OK");
+  RawRespClient client{port_, 64 << 10};
+  ASSERT_TRUE(client.SendAll("GET blob\r\n"));
+
+  auto sent = [&] { return GetMetrics().facade_stats.reply_stats.io_write_bytes >= value.size(); };
+  ASSERT_TRUE(WaitUntilCondition(sent, 5s));
+  if (GetMetrics().proactor_stats.uring_zc_send_bytes == 0)
+    GTEST_SKIP() << "Zero-copy sends are not supported";
+  ASSERT_GT(GetMetrics().zero_copy_pending_bytes, value.size());
+
+  StopAcceptor();
+  const absl::Time start = absl::Now();
+  ResetService();
+  EXPECT_LT(absl::Now() - start, absl::Seconds(3));
+
+  ASSERT_EQ(client.ReadLine(), "$1048576\r\n");
+  std::string received(value.size() + 2, '\0');
+  ASSERT_TRUE(client.ReadExact(&received));
+  EXPECT_EQ(received, value + "\r\n");
 }
 #endif
 

@@ -486,6 +486,10 @@ class CompactObj {
   // EngineShard::Heartbeat.
   static void DrainPendingReads();
 
+  // True if this thread's pin map still has entries. Call after DrainPendingReads() to learn
+  // whether borrowed strings outside of this thread still reference its values.
+  static bool HasPendingReads();
+
   static MemoryResource* memory_resource();  // thread-local.
 
   template <typename T, typename... Args> static T* AllocateMR(Args&&... args) {

@@ -424,6 +424,10 @@ class PinnedMap {
   bool Orphan(const void* ptr);
   // Reaps entries whose refcount reached zero.
   void Drain(MemoryResource* mr);
+
+  bool Empty() const {
+    return pin_map_.empty();
+  }
 };
 
 PendingRead* PinnedMap::RegisterPin(const void* ptr) {
@@ -637,6 +641,10 @@ void CompactObj::ClearThreadLocalStats() {
 
 void CompactObj::DrainPendingReads() {
   tl.pin_map.Drain(tl.local_mr);
+}
+
+bool CompactObj::HasPendingReads() {
+  return !tl.pin_map.Empty();
 }
 
 uint32_t CompactObj::TEST_PinRefcnt(const cmn::BorrowedString& bs) noexcept {

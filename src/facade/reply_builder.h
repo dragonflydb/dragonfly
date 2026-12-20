@@ -64,6 +64,13 @@ class SinkReplyBuilder {
 
   static thread_local PendingList pending_list;
 
+  // Bytes held for outstanding kernel send notifications by this thread's connections.
+  static size_t ZeroCopyBytes();
+
+  // From now on this thread never frees the replies of its outstanding zero-copy sends. Called
+  // once at shutdown: stopping the proactor releases them even if the kernel still reads them.
+  static void KeepZeroCopyReplies();
+
   explicit SinkReplyBuilder(util::FiberSocketBase* socket) : socket_(socket) {
   }
 
@@ -224,6 +231,10 @@ class SinkReplyBuilder {
     // Copy external bytes into buffer_ and redirect their iovecs in place. The caller must
     // ensure buffer_ has room for ExternalBytes() without reallocating.
     void CopyExternalRefs();
+
+    // Hand over the buffer so that it can outlive the batch, replacing it with an empty one of
+    // the same capacity. The iovecs keep pointing into the returned buffer until Reset().
+    base::IoBuf DetachBuffer();
 
     // Reset all batch state and grow buffer_ when `additional_bytes` requests more capacity.
     void Reset(size_t additional_bytes);
