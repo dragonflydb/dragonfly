@@ -59,25 +59,26 @@ class IncomingSlotMigration {
   }
 
   // Switch to  FATAL state and store error message
-  void ReportFatalError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(state_mu_, error_mu_) {
+  void ReportFatalError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(state_mu_) {
     errors_count_.fetch_add(1, std::memory_order_relaxed);
-    util::fb2::LockGuard lk_state(state_mu_);
-    util::fb2::LockGuard lk_error(error_mu_);
+    util::fb2::LockGuard lk(state_mu_);
     state_ = MigrationState::C_FATAL;
-    last_error_ = std::move(err);
+    fatal_error_ = std::move(err);
   }
 
   void ReportError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(error_mu_) {
     errors_count_.fetch_add(1, std::memory_order_relaxed);
-
-    // TODO (existing issue): lock order error_mu_ -> state_mu_ (via GetState) is the reverse of
-    // ReportFatalError(), so concurrent calls can deadlock.
     util::fb2::LockGuard lk(error_mu_);
-    if (GetState() != MigrationState::C_FATAL)
-      last_error_ = std::move(err);
+    last_error_ = std::move(err);
   }
 
-  std::string GetErrorStr() const ABSL_LOCKS_EXCLUDED(error_mu_) {
+  // Fatal error has priority over the last regular error
+  std::string GetErrorStr() const ABSL_LOCKS_EXCLUDED(state_mu_, error_mu_) {
+    {
+      util::fb2::LockGuard lk(state_mu_);
+      if (fatal_error_)
+        return fatal_error_.Format();
+    }
     util::fb2::LockGuard lk(error_mu_);
     return last_error_.Format();
   }
@@ -99,12 +100,14 @@ class IncomingSlotMigration {
   SlotRanges slots_;
   ExecutionState cntx_;
 
+  // error_mu_ and state_mu_ are never held together
   mutable util::fb2::Mutex error_mu_;
   dfly::GenericError last_error_ ABSL_GUARDED_BY(error_mu_);
   std::atomic<size_t> errors_count_ = 0;
 
   mutable util::fb2::Mutex state_mu_;
   MigrationState state_ ABSL_GUARDED_BY(state_mu_) = MigrationState::C_CONNECTING;
+  dfly::GenericError fatal_error_ ABSL_GUARDED_BY(state_mu_);
 
   // when migration is finished we need to store number of migrated keys
   // because new request can add or remove keys and we get incorrect statistic
