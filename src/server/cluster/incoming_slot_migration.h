@@ -69,6 +69,9 @@ class IncomingSlotMigration {
 
   void ReportError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(error_mu_) {
     errors_count_.fetch_add(1, std::memory_order_relaxed);
+
+    // TODO (existing issue): lock order error_mu_ -> state_mu_ (via GetState) is the reverse of
+    // ReportFatalError(), so concurrent calls can deadlock.
     util::fb2::LockGuard lk(error_mu_);
     if (GetState() != MigrationState::C_FATAL)
       last_error_ = std::move(err);

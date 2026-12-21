@@ -242,7 +242,7 @@ bool IncomingSlotMigration::Join(long attempt) {
 
     // Flows are stopped by OOM (FATAL) or by a pause and aren't restarted until the next INIT
     if (auto state = GetState(); state == MigrationState::C_FATAL ||
-                                 state == MigrationState::C_PAUSED || !cntx_.IsRunning()) {
+                                 state == MigrationState::C_PAUSED || cntx_.IsCancelled()) {
       return false;
     }
 
@@ -259,7 +259,7 @@ bool IncomingSlotMigration::Join(long attempt) {
     if (is_attempt_correct) {
       if (wait_res) {
         util::fb2::LockGuard lk(state_mu_);
-        if (!cntx_.IsRunning())  // paused while waiting
+        if (cntx_.IsCancelled())  // paused while waiting
           return false;
 
         // TODO (existing issue): if this ACK reply is lost, the source can finish without the

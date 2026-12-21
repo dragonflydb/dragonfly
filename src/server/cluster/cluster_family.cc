@@ -810,6 +810,9 @@ void ClusterFamily::StartNewSlotMigrations(const ClusterConfig& new_config,
   for (const auto& m : new_config.GetIncomingMigrations()) {
     auto it =
         rng::find(incoming_migrations_jobs_, m.node_info.id, &IncomingSlotMigration::GetSourceID);
+
+    // TODO: SetPaused() waits for state_mu_, which Stop() holds while waiting for the flows (up to
+    // migration_finalization_timeout_ms), so a concurrent re-INIT blocks this config and INFO.
     if (it != incoming_migrations_jobs_.end())
       (*it)->SetPaused(m.paused);
   }
