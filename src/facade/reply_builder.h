@@ -4,6 +4,9 @@
 #pragma once
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/inlined_vector.h>
+#include <absl/types/span.h>
+#include <sys/uio.h>
 
 #include <boost/intrusive/list.hpp>
 #include <optional>
@@ -15,6 +18,7 @@
 #include "facade/facade_stats.h"
 #include "facade/facade_types.h"
 #include "io/io.h"
+#include "io/io_buf.h"
 
 namespace cmn {
 class BorrowedString;
@@ -101,7 +105,7 @@ class SinkReplyBuilder {
 
   // True if reply bytes are waiting to be flushed.
   bool HasBufferedOutput() const {
-    return total_size_ != 0;
+    return batch_.TotalSize() != 0;
   }
 
   std::error_code GetError() const {
@@ -109,7 +113,7 @@ class SinkReplyBuilder {
   }
 
   size_t UsedMemory() const {
-    return buffer_.Capacity();
+    return batch_.BufferCapacity();
   }
 
   size_t RepliesRecorded() const {
@@ -176,19 +180,66 @@ class SinkReplyBuilder {
   std::string last_error_;
 
  private:
+  // Unsent reply data for the next writev. FinishScope copies or flushes external references
+  // before the caller's storage expires.
+  class PendingBatch {
+   public:
+    bool Empty() const {
+      return vecs_.empty();
+    }
+
+    bool IsVecFull() const;
+
+    size_t TotalSize() const {
+      return total_size_;
+    }
+
+    size_t BufferCapacity() const {
+      return buffer_.Capacity();
+    }
+
+    size_t BufferAppendLen() const {
+      return buffer_.AppendLen();
+    }
+
+    absl::Span<iovec> Vecs() {
+      return absl::MakeSpan(vecs_);
+    }
+
+    size_t ExternalBytes() const {
+      return total_size_ - buffer_.InputLen();
+    }
+
+    // Returns the write pointer for inline pieces (coalescing with the trailing buffer iovec
+    // when possible), or nullptr if vecs_ is full and must be flushed first.
+    char* PrepareInline(bool coalesce);
+    void CommitInline(size_t written);
+
+    void AppendRef(std::string_view str);
+
+    // Copy external bytes into buffer_ and redirect their iovecs in place. The caller must
+    // ensure buffer_ has room for ExternalBytes() without reallocating.
+    void CopyExternalRefs();
+
+    // Reset all batch state and grow buffer_ when `additional_bytes` requests more capacity.
+    void Reset(size_t additional_bytes);
+
+   private:
+    size_t total_size_ = 0;  // sum of iov_len in vecs_, in bytes
+    base::IoBuf buffer_;     // backing buffer for pieces
+
+    absl::InlinedVector<iovec, 16> vecs_;
+
+    // Number of leading iovecs already known to point into buffer_.
+    size_t buffered_vec_cnt_ = 0;
+  };
+
   util::FiberSocketBase* socket_;
   std::error_code ec_;
 
   bool scoped_ = false, batched_ = false;
 
-  size_t total_size_ = 0;  // sum of vec_ lengths
-  base::IoBuf buffer_;     // backing buffer for pieces
-
-  // Stores iovecs for a single writev call. Can reference either the buffer (WritePiece) or
-  // external data (WriteRef). Validity is ensured by FinishScope that either flushes before ref
-  // lifetime ends or copies refs to the buffer.
-  absl::InlinedVector<iovec, 16> vecs_;
-  size_t guaranteed_pieces_ = 0;  // length of prefix of vecs_ that are guaranteed to be pieces
+  PendingBatch batch_;
 
   // base::CycleClock::Now() at Send() entry or at the last write progress, 0 when idle.
   uint64_t send_time_cycles_ = 0;

@@ -102,30 +102,18 @@ template <typename... Ts> void SinkReplyBuilder::WritePieces(Ts&&... pieces) {
   size_t required = (piece_size(pieces) + ...);
   CHECK_LE(required, kMaxBufferSize);
 
-  if (buffer_.AppendLen() <= required)
+  if (batch_.BufferAppendLen() <= required)
     Flush(required);
 
-  auto iovec_end = [](const iovec& v) { return reinterpret_cast<char*>(v.iov_base) + v.iov_len; };
-
-  // Ensure last iovec points to buffer segment
-  char* dest = reinterpret_cast<char*>(buffer_.AppendBuffer().data());
-  if (vecs_.empty()) {
-    vecs_.push_back(iovec{dest, 0});
-  } else if (iovec_end(vecs_.back()) != dest) {
-    if (vecs_.size() >= IOV_MAX - 2)
-      Flush();
-    dest = reinterpret_cast<char*>(buffer_.AppendBuffer().data());
-    vecs_.push_back(iovec{dest, 0});
+  char* dest = batch_.PrepareInline(/*coalesce=*/true);
+  if (!dest) {
+    Flush();
+    dest = batch_.PrepareInline(/*coalesce=*/true);
   }
 
-  DCHECK(iovec_end(vecs_.back()) == dest);
   char* ptr = dest;
   ([&]() { ptr = write_piece(pieces, ptr); }(), ...);
-
-  size_t written = ptr - dest;
-  buffer_.CommitWrite(written);
-  vecs_.back().iov_len += written;
-  total_size_ += written;
+  batch_.CommitInline(ptr - dest);
 }
 
 void SinkReplyBuilder::WriteDecodedAscii(const cmn::BorrowedString& bs) {
@@ -137,57 +125,39 @@ void SinkReplyBuilder::WriteDecodedAscii(const cmn::BorrowedString& bs) {
   // than EnsureCapacity directly) drains any pending iovecs first — otherwise
   // a reallocate-grow would dangling-pointer the prefix iovec written by the
   // caller into our own scratch.
-  if (buffer_.Capacity() < kMaxBufferSize)
+  if (batch_.BufferCapacity() < kMaxBufferSize)
     Flush(kMaxBufferSize);
 
   while (src_offset < src_total) {
-    // Ensure buffer_ has some room.
-    if (buffer_.AppendLen() < 64)
+    if (batch_.BufferAppendLen() < 64 || batch_.IsVecFull())
       Flush();
     if (ec_)
       break;
 
-    char* dest = reinterpret_cast<char*>(buffer_.AppendBuffer().data());
-    auto r =
-        ops->DecodeChunk(bs, src_total, src_offset, std::span<char>(dest, buffer_.AppendLen()));
+    char* dest = batch_.PrepareInline(/*coalesce=*/false);
+    DCHECK(dest != nullptr);
+    auto r = ops->DecodeChunk(bs, src_total, src_offset,
+                              std::span<char>(dest, batch_.BufferAppendLen()));
     DCHECK_GT(r.dec_written, 0u);
-    WriteRef(std::string_view(dest, r.dec_written));
-
-    // dest lives inside our scratch — advance the buffer's write cursor so
-    // the next iteration's AppendBuffer().data() doesn't return the same
-    // address and overwrite the chunk we just queued.
-    buffer_.CommitWrite(r.dec_written);
+    batch_.CommitInline(r.dec_written);
     src_offset += r.src_consumed;
   }
 }
 
 void SinkReplyBuilder::WriteRef(std::string_view str) {
-  if (vecs_.size() >= IOV_MAX - 2)
+  if (batch_.IsVecFull())
     Flush();
-  vecs_.push_back(iovec{const_cast<char*>(str.data()), str.size()});
-  total_size_ += str.size();
+  batch_.AppendRef(str);
 }
 
 void SinkReplyBuilder::Flush(size_t additional_bytes) {
-  // Fast path: nothing buffered and no buffer resize requested.
-  if (vecs_.empty() && (additional_bytes == 0))
+  if (batch_.Empty() && additional_bytes == 0)
     return;
 
-  if (!vecs_.empty())
+  if (!batch_.Empty())
     Send();
 
-  size_t target_capacity = buffer_.Capacity();
-  if (additional_bytes > 0)
-    target_capacity = std::max(buffer_.Capacity() + additional_bytes, buffer_.Capacity() * 2);
-
-  total_size_ = 0;
-  buffer_.Clear();
-  vecs_.clear();
-  guaranteed_pieces_ = 0;
-
-  target_capacity = std::min(target_capacity, kMaxBufferSize);
-  if (target_capacity != buffer_.Capacity())
-    buffer_.Reserve(target_capacity);
+  batch_.Reset(additional_bytes);
 }
 
 uint64_t SinkReplyBuilder::GetLastSendTimeCycles() const {
@@ -196,21 +166,22 @@ uint64_t SinkReplyBuilder::GetLastSendTimeCycles() const {
 
 void SinkReplyBuilder::Send() {
   DCHECK(socket_ != nullptr);
-  DCHECK(!vecs_.empty());
+  DCHECK(!batch_.Empty());
   auto& reply_stats = tl_facade_stats->reply_stats;
 
   const uint64_t start_cycles = base::CycleClock::Now();
   send_time_cycles_ = start_cycles;
   PendingPin pin(start_cycles);
 
-  DVLOG(2) << "Writing " << total_size_ << " bytes";
+  DVLOG(2) << "Writing " << batch_.TotalSize() << " bytes";
 
   // We drive partial writes ourselves instead of calling socket_->Write() so that every bit of
   // progress refreshes the send timestamps. This way slow-but-progressing sends are not
-  // reported as stuck. vecs_ is consumed in place - Flush() clears it right after Send().
-  iovec* v = vecs_.data();
-  iovec* const end = v + vecs_.size();
-  size_t remaining = total_size_;
+  // reported as stuck. Flush() resets the batch right after Send().
+  auto vecs = batch_.Vecs();
+  iovec* v = vecs.data();
+  iovec* const end = v + vecs.size();
+  size_t remaining = batch_.TotalSize();
 
   pending_list.push_back(pin);
   while (true) {
@@ -240,7 +211,7 @@ void SinkReplyBuilder::Send() {
       break;
 
     // Skip fully written iovecs and trim the partially written one. Since some bytes remain,
-    // the written prefix ends strictly inside vecs_, so v never reaches end here.
+    // the written prefix ends strictly inside vecs, so v never reaches end here.
     size_t done = *res;
     while (done >= v->iov_len) {
       done -= v->iov_len;
@@ -264,22 +235,50 @@ void SinkReplyBuilder::Send() {
   uint64_t after_cycles = base::CycleClock::Now();
   reply_stats.send_stats.count++;
   reply_stats.send_stats.total_duration += (after_cycles - start_cycles);
-  DVLOG(2) << "Finished writing " << total_size_ << " bytes";
+  DVLOG(2) << "Finished writing " << batch_.TotalSize() << " bytes";
 }
 
 void SinkReplyBuilder::FinishScope() {
   replies_recorded_++;
 
-  size_t ref_bytes = total_size_ - buffer_.InputLen();
+  size_t ref_bytes = batch_.ExternalBytes();
   if (!batched_ || ref_bytes * 2 >= kMaxBufferSize /* copying isn't worth it */)
     return Flush();
 
-  // Check if we have enough space to copy all refs to buffer
-  if (ref_bytes > buffer_.AppendLen())
+  if (ref_bytes > batch_.BufferAppendLen())
     return Flush(ref_bytes);
 
-  // Copy all external references to buffer to safely keep batching
-  for (size_t i = guaranteed_pieces_; i < vecs_.size(); i++) {
+  batch_.CopyExternalRefs();
+}
+
+bool SinkReplyBuilder::PendingBatch::IsVecFull() const {
+  return vecs_.size() >= IOV_MAX - 2;
+}
+
+char* SinkReplyBuilder::PendingBatch::PrepareInline(bool coalesce) {
+  auto iovec_end = [](const iovec& v) { return reinterpret_cast<char*>(v.iov_base) + v.iov_len; };
+  char* dest = reinterpret_cast<char*>(buffer_.AppendBuffer().data());
+  if (!coalesce || vecs_.empty() || iovec_end(vecs_.back()) != dest) {
+    if (IsVecFull())
+      return nullptr;
+    vecs_.push_back(iovec{dest, 0});
+  }
+  return dest;
+}
+
+void SinkReplyBuilder::PendingBatch::CommitInline(size_t written) {
+  buffer_.CommitWrite(written);
+  vecs_.back().iov_len += written;
+  total_size_ += written;
+}
+
+void SinkReplyBuilder::PendingBatch::AppendRef(std::string_view str) {
+  vecs_.push_back(iovec{const_cast<char*>(str.data()), str.size()});
+  total_size_ += str.size();
+}
+
+void SinkReplyBuilder::PendingBatch::CopyExternalRefs() {
+  for (size_t i = buffered_vec_cnt_; i < vecs_.size(); i++) {
     auto ib = buffer_.InputBuffer();
     if (vecs_[i].iov_base >= ib.data() && vecs_[i].iov_base <= ib.data() + ib.size())
       continue;  // this is a piece
@@ -290,7 +289,22 @@ void SinkReplyBuilder::FinishScope() {
     buffer_.CommitWrite(vecs_[i].iov_len);
     vecs_[i].iov_base = dest;
   }
-  guaranteed_pieces_ = vecs_.size();  // all vecs are pieces
+  buffered_vec_cnt_ = vecs_.size();
+}
+
+void SinkReplyBuilder::PendingBatch::Reset(size_t additional_bytes) {
+  size_t target_capacity = buffer_.Capacity();
+  if (additional_bytes > 0)
+    target_capacity = std::max(buffer_.Capacity() + additional_bytes, buffer_.Capacity() * 2);
+
+  total_size_ = 0;
+  buffer_.Clear();
+  vecs_.clear();
+  buffered_vec_cnt_ = 0;
+
+  target_capacity = std::min(target_capacity, kMaxBufferSize);
+  if (target_capacity != buffer_.Capacity())
+    buffer_.Reserve(target_capacity);
 }
 
 MCReplyBuilder::MCReplyBuilder(util::FiberSocketBase* socket) : SinkReplyBuilder(socket) {
