@@ -795,8 +795,26 @@ void ClusterFamily::StartNewSlotMigrations(const ClusterConfig& new_config,
 
   for (auto& m : in_migrations) {
     auto migration = make_shared<IncomingSlotMigration>(m.node_info.id, &server_family_->service(),
-                                                        m.slot_ranges);
+                                                        m.slot_ranges, m.paused);
     incoming_migrations_jobs_.emplace_back(migration);
+  }
+
+  // Apply pause changes, which don't make a migration new
+  for (const auto& m : new_config.GetOutgoingMigrations()) {
+    auto it = rng::find_if(outgoing_migration_jobs_, [&](const auto& job) {
+      return job->GetMigrationInfo().node_info.id == m.node_info.id;
+    });
+    if (it != outgoing_migration_jobs_.end())
+      (*it)->SetPaused(m.paused);
+  }
+  for (const auto& m : new_config.GetIncomingMigrations()) {
+    auto it =
+        rng::find(incoming_migrations_jobs_, m.node_info.id, &IncomingSlotMigration::GetSourceID);
+
+    // TODO: SetPaused() waits for state_mu_, which Stop() holds while waiting for the flows (up to
+    // migration_finalization_timeout_ms), so a concurrent re-INIT blocks this config and INFO.
+    if (it != incoming_migrations_jobs_.end())
+      (*it)->SetPaused(m.paused);
   }
 }
 
@@ -955,9 +973,13 @@ SlotRanges RemoveIncomingMigrationImpl(std::vector<std::shared_ptr<IncomingSlotM
   std::shared_ptr<IncomingSlotMigration> migration = *it;
 
   // Compute non-owned migration slots that need flushing.
+  // TODO (existing issue): use the ownership of the new config. Current() may not yet own the
+  // assigned slots.
   SlotSet migration_slots(migration->GetSlots());
   SlotSet removed = migration_slots.GetRemovedSlots(ClusterConfig::Current()->GetOwnedSlots());
 
+  // TODO (existing issue): Stop() under migration_mu_ can block INFO while a flow waits for a
+  // transaction.
   migration->Stop();
   // all migration fibers has migration shared_ptr so the object can be removed later
   jobs.erase(it);
@@ -1024,6 +1046,9 @@ void ClusterFamily::InitMigration(CmdArgParser parser, CommandContext* cmd_cntx)
     return cmd_cntx->SendError(paused_err);
   }
 
+  // TODO (existing issue): Stop() and the flush can block INFO, e.g. behind an atomic script
+  // that calls INFO. A stale INIT can also flush the slots after a concurrent removal (and now
+  // pause), because Stop() doesn't wait for readers that outlive its timeout.
   if (migration->GetState() != MigrationState::C_CONNECTING) {
     migration->Stop();
     auto slots = migration->GetSlots();
@@ -1091,6 +1116,7 @@ void ClusterFamily::DflyMigrateFlow(CmdArgParser parser, CommandContext* cmd_cnt
     }
   }
 
+  // TODO (existing issue): call MarkForClose() so the rest of the stream isn't parsed as commands.
   migration->StartFlow(shard_id, conn_cntx->conn()->socket());
 }
 
@@ -1169,6 +1195,7 @@ void ClusterFamily::DflyMigrateAck(CmdArgParser parser, CommandContext* cmd_cntx
   if (!migration)
     return cmd_cntx->SendError(kIdNotFound);
 
+  // TODO (existing issue): ACK must yield so a FLOW on the same thread can read the new LSN.
   if (!migration->Join(attempt)) {
     auto state = migration->GetState();
     if (state == MigrationState::C_PAUSED) {

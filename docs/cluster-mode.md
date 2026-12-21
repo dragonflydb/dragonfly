@@ -218,7 +218,7 @@ need the state to redirect clients via `-MOVED` and to participate in migration 
 | `migrations[]` | array | no | Outgoing slot migrations from this master. |
 | `migrations[].node_id`, `.ip`, `.port` | | yes | The **target** master node. Port is the target's admin port. |
 | `migrations[].slot_ranges` | | yes | Non-empty; must lie entirely inside this shard's `slot_ranges`. |
-| `migrations[].paused` | bool | no | Pause an unfinished migration. Omitted or `null` means `false`. |
+| `migrations[].paused` | bool | no | Pause an unfinished migration (§6.5). Omitted or `null` means `false`. |
 
 ### 4.2 Validation
 
@@ -252,8 +252,7 @@ A new config replaces the previous one atomically on each receiving node:
    that scans the local data and removes entries belonging to those slots. On the
    source side, migrated keys are permanently erased once the closing config takes
    their slots away.
-5. Start a migration fiber per newly added migration entry, and stop the fiber for
-   each removed entry.
+5. Start new migrations, stop removed ones and apply changes to `paused` (§6.5).
 
 These steps are local to the receiving node; cross-node consistency is the cluster
 manager's responsibility. The manager must apply a new config to every node before
@@ -459,7 +458,7 @@ walks the following sequence:
    2000).
 2. **INIT.** Send `DFLYMIGRATE INIT <source_id> <num_flows> <slot_start> <slot_end> ...`
    on that connection, where `<num_flows>` is the source's thread-shard count. The
-   target replies `+OK` once it has registered the migration. Two error replies are
+   target replies `+OK` once it has registered the migration. Three error replies are
    special:
    - `INCOMING_MIGRATION_OOM` — the target is out of memory. The source transitions
      to `C_FATAL` and stops retrying.
@@ -467,6 +466,8 @@ walks the following sequence:
      config. The source sleeps 500 ms and retries; if the situation persists for 30 s
      the source surfaces an error so the operator notices a cluster-manager
      misordering.
+   - `MIGRATION_PAUSED` — the source enters `C_PAUSED` if its own config also requests
+     a pause. Otherwise it retries after 500 ms.
 3. **Per-shard FLOW.** On every source thread-shard, open a fresh connection and send
    `DFLYMIGRATE FLOW <source_id> <shard_id>`. The target replies `+OK`, detaches the
    socket from its normal command dispatch loop, and hands it to a flow consumer
@@ -578,6 +579,24 @@ is the master's job — and it does not run its own slot deletion sweep. Slot-fl
 effects reach a replica through the master's normal replication stream, when the
 master writes a `DFLYCLUSTER FLUSHSLOTS` journal entry after slots leave its
 ownership (§5.3).
+
+### 6.5 Pausing and cancelling a migration
+
+Set `"paused": true` on the migration entry and push the config to all nodes.
+The source keeps streaming until the target refuses the migration. If the ACK
+succeeded first, the migration stays `FINISHED`.
+
+To cancel safely, poll `DFLYCLUSTER SLOT-MIGRATION-STATUS` before removing the entry.
+Use the result to assign the slots in the closing config.
+
+- If either node reports `PAUSED`, keep the slots on the source. The target deletes
+  its partial copy of slots it does not own.
+- If the **source** reports `FINISHED`, assign the slots to the target. The target's
+  `FINISHED` alone is insufficient because the ACK reply may have been lost.
+
+To resume, clear `paused` on all nodes. Updating the target first avoids rejected
+retries. The next INIT discards partial data and starts a fresh snapshot including
+writes made during the pause. Older nodes ignore the flag.
 
 ## 7. Failure Modes
 

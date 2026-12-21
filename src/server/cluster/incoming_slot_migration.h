@@ -19,7 +19,7 @@ class ClusterShardMigration;
 // manage migration process state and data
 class IncomingSlotMigration {
  public:
-  IncomingSlotMigration(std::string source_id, Service* se, SlotRanges slots);
+  IncomingSlotMigration(std::string source_id, Service* se, SlotRanges slots, bool paused);
   ~IncomingSlotMigration();
 
   // process data from FDLYMIGRATE FLOW cmd
@@ -36,6 +36,10 @@ class IncomingSlotMigration {
 
   // Init/Reinit migration, returns the new state (unchanged if the migration is paused)
   [[nodiscard]] MigrationState Init(uint32_t shards_num);
+
+  // Pausing cancels the flows without waiting and keeps the migrated data.
+  // After resuming, the next INIT flushes the partial data and restarts the migration.
+  void SetPaused(bool paused);
 
   MigrationState GetState() const {
     util::fb2::LockGuard lk(state_mu_);
@@ -65,6 +69,9 @@ class IncomingSlotMigration {
 
   void ReportError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(error_mu_) {
     errors_count_.fetch_add(1, std::memory_order_relaxed);
+
+    // TODO (existing issue): lock order error_mu_ -> state_mu_ (via GetState) is the reverse of
+    // ReportFatalError(), so concurrent calls can deadlock.
     util::fb2::LockGuard lk(error_mu_);
     if (GetState() != MigrationState::C_FATAL)
       last_error_ = std::move(err);

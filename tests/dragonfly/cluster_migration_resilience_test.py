@@ -286,6 +286,170 @@ async def test_cluster_migration_cancel(df_factory: DflyInstanceFactory):
         assert str(i) == await nodes[1].client.get(f"{{key50}}:{i}")
 
 
+async def prepare_migration(df_factory, size=1000):
+    """Populate slot 6686 on the source and prepare a migration without starting it."""
+    _, nodes = await create_cluster(df_factory, 2)
+    source, target = nodes
+    source.slots, target.slots = [(0, 8000)], [(8001, 16383)]
+    await apply_config(nodes)
+    await source.client.execute_command("DEBUG", "POPULATE", size, "{key50}", 10)
+    assert [size, 0] == [await node.client.dbsize() for node in nodes]
+    source.migrations = [
+        MigrationInfo("127.0.0.1", target.instance.admin_port, [(6000, 8000)], target.id)
+    ]
+    return nodes
+
+
+async def push_migration(nodes, paused, *targets):
+    """Update the target first by default so it accepts INIT on resume."""
+    nodes[0].migrations[0].paused = paused
+    config = json.dumps(generate_config(nodes))
+    for node in targets or reversed(nodes):
+        await asyncio.wait_for(push_config(config, [node.admin_client]), 10)
+
+
+async def wait_for_migration(nodes, state, timeout=10):
+    for node, peer in zip(nodes, reversed(nodes)):
+        await wait_for_status(node.admin_client, peer.id, state, timeout)
+
+
+def hold_migration_ack(proxy):
+    """Hold the ACK after the source pauses writes and finalizes its flows."""
+    ack_sent, release_ack = asyncio.Event(), asyncio.Event()
+
+    async def hold_ack(data):
+        if b"DFLYMIGRATE ACK" in data:
+            ack_sent.set()
+            await release_ack.wait()
+
+    proxy.on_data = hold_ack
+    return ack_sent, release_ack
+
+
+@pytest.mark.parametrize("target_first", [False, True], ids=["source_first", "target_first"])
+@dfly_args(
+    {
+        "proactor_threads": 4,
+        "cluster_mode": "yes",
+        # Keep the source in snapshot transfer.
+        "migration_buckets_serialization_threshold": 1,
+        "migration_buckets_sleep_usec": 10_000,
+    }
+)
+async def test_migration_pause_during_sync(df_factory: DflyInstanceFactory, target_first):
+    """Pausing stops the flows and preserves partial data until removal."""
+    SIZE = 5000
+    nodes = await prepare_migration(df_factory, SIZE)
+    source, target = nodes
+    await apply_config(nodes)
+
+    @assert_eventually
+    async def target_got_data():
+        assert 0 < await target.client.dbsize()
+
+    await target_got_data()
+    await wait_for_migration(nodes, "SYNC")
+
+    # Stop the target's flows from reading until the config pause cancels them.
+    await target.client.execute_command("DEBUG", "MIGRATION", "PAUSE")
+
+    first, second = reversed(nodes) if target_first else nodes
+    await push_migration(nodes, True, first)
+    if target_first:
+        await wait_for_status(source.admin_client, target.id, ["CONNECTING", "ERROR"])
+    await push_migration(nodes, True, second)
+    await wait_for_migration(nodes, "PAUSED")
+
+    # Writes stay on the source while the target retains its partial copy.
+    partial_size = await target.client.dbsize()
+    assert 0 < partial_size < SIZE
+    assert await source.client.set("{key50}:new", "new")
+    assert partial_size == await target.client.dbsize()
+
+    # A target-first pause can interrupt a flow before the source receives its config.
+    for node in [target] if target_first else nodes:
+        assert 0 == (await node.client.info("CLUSTER"))["migration_errors_total"]
+
+    source.migrations = []
+    await apply_config(nodes)
+
+    @assert_eventually
+    async def target_flushed():
+        assert 0 == await target.client.dbsize()
+
+    await target_flushed()
+    await check_for_no_state_status([node.admin_client for node in nodes])
+    assert SIZE + 1 == await source.client.dbsize()
+
+
+@dfly_args({"proactor_threads": 2, "cluster_mode": "yes"})
+async def test_migration_flow_error_during_pending_pause(df_factory, proxy_factory):
+    """A source-only pause must still report FLOW failures when the target accepts INIT."""
+    nodes = await prepare_migration(df_factory, 100)
+    source, target = nodes
+    proxy = await proxy_factory(target.instance.admin_port)
+
+    async def disconnect_flow(data):
+        if b"FLOW" in data:
+            raise ConnectionResetError
+
+    proxy.on_data = disconnect_flow
+    source.migrations[0].port = proxy.port
+    await push_migration(nodes, False, target)
+    await push_migration(nodes, True, source)
+    await wait_for_error(source.admin_client, target.id, "DFLYMIGRATE FLOW", exact=False)
+    assert (await source.client.info("CLUSTER"))["migration_errors_total"] > 0
+
+    await push_migration(nodes, True, target)
+    await wait_for_status(source.admin_client, target.id, "PAUSED")
+
+
+@dfly_args({"proactor_threads": 4, "cluster_mode": "yes"})
+async def test_migration_pause_during_finalization(df_factory: DflyInstanceFactory, proxy_factory):
+    """Pause before the first ACK, resume with new writes and preserve the finished migration."""
+    nodes = await prepare_migration(df_factory)
+    source, target = nodes
+
+    # A pending pause must still report connection failures.
+    source.migrations[0].port = next(next_port)
+    await push_migration(nodes, True, source)
+    await wait_for_error(source.admin_client, target.id, "Couldn't connect", exact=False)
+
+    proxy = await proxy_factory(target.instance.admin_port)
+    ack_sent, release_ack = hold_migration_ack(proxy)
+    source.migrations[0].port = proxy.port
+    await push_migration(nodes, True)
+    await wait_for_migration(nodes, "PAUSED")
+    assert 0 == await target.client.dbsize()
+
+    # Hold the ACK until both nodes have applied the pause. The source alone cannot stop it.
+    await push_migration(nodes, False)
+    await asyncio.wait_for(ack_sent.wait(), 10)
+    await push_migration(nodes, True, source)
+    await wait_for_migration(nodes, "SYNC")
+    await push_migration(nodes, True, target)
+    release_ack.set()
+    await wait_for_migration(nodes, "PAUSED")
+    assert await source.client.set("{key50}:new", "new")
+    capture = await DebugPopulateSeeder.capture(source.client)
+
+    # A delayed ACK must fail before the next INIT.
+    await push_migration(nodes, False, target)
+    with pytest.raises(aioredis.ResponseError):
+        ack = target.admin_client.execute_command("DFLYMIGRATE", "ACK", source.id, 100)
+        await asyncio.wait_for(ack, 5)
+
+    await push_migration(nodes, False, source)
+    await wait_for_migration(nodes, "FINISHED", timeout=20)
+    await push_migration(nodes, True)
+    await wait_for_migration(nodes, "FINISHED")
+    for node in nodes:
+        assert 0 == (await node.client.info("CLUSTER"))["migration_errors_total"]
+
+    await finalize_migration(nodes, 0, 1, [(0, 5999)], [(6000, 16383)])
+    assert capture == await DebugPopulateSeeder.capture(target.client)
+
+
 @dfly_args({"proactor_threads": 2, "cluster_mode": "yes"})
 @pytest.mark.opt_only
 @pytest.mark.exclude_epoll
