@@ -136,12 +136,12 @@ class ClusterFamily {
   std::vector<std::shared_ptr<OutgoingMigration>> outgoing_migration_jobs_
       ABSL_GUARDED_BY(migration_mu_);
 
-  // Recomputes migration_errors_cache_ and returns it
-  size_t UpdateMigrationErrorsCache() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(migration_mu_);
+  // Recomputes migration_errors_count_ and returns it
+  size_t CacheErrorCountsLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(migration_mu_);
 
   // Last error count of the migrations, returned by MigrationsErrorsCount() when migration_mu_
   // is busy. Refreshed by INFO, config changes, SLOT-MIGRATION-STATUS and migration finish.
-  mutable std::atomic<size_t> migration_errors_cache_ = 0;
+  mutable std::atomic<size_t> migration_errors_count_ = 0;
 
   std::optional<ClusterShardInfos> GetShardInfos(ConnectionContext* cntx) const;
 

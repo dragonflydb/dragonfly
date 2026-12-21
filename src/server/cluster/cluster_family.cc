@@ -597,7 +597,7 @@ void ClusterFamily::DflyClusterConfig(CmdArgParser parser, CommandContext* cmd_c
       }
 
       // Drop the errors of the migrations removed above
-      UpdateMigrationErrorsCache();
+      CacheErrorCountsLocked();
     }
 
     new_config = new_config->CloneWithChanges(enable_slots, disable_slots);
@@ -820,7 +820,7 @@ void ClusterFamily::StartNewSlotMigrations(const ClusterConfig& new_config,
     if (it != incoming_migrations_jobs_.end())
       (*it)->SetPaused(m.paused);
   }
-  UpdateMigrationErrorsCache();
+  CacheErrorCountsLocked();
 }
 
 static string_view StateToStr(MigrationState state) {
@@ -844,7 +844,7 @@ static string_view StateToStr(MigrationState state) {
 
 void ClusterFamily::DflySlotMigrationStatus(CmdArgParser parser, CommandContext* cmd_cntx) {
   util::fb2::LockGuard lk(migration_mu_);
-  UpdateMigrationErrorsCache();
+  CacheErrorCountsLocked();
 
   string_view node_id;
   if (parser.HasNext()) {
@@ -1129,7 +1129,7 @@ void ClusterFamily::ApplyMigrationSlotRangeToConfig(std::string_view node_id,
           << node_id;
   util::fb2::LockGuard gu(set_config_mu);
   util::fb2::LockGuard lk(migration_mu_);
-  UpdateMigrationErrorsCache();
+  CacheErrorCountsLocked();
 
   bool is_migration_valid = false;
   if (is_incoming) {
@@ -1228,14 +1228,14 @@ size_t ClusterFamily::MigrationsErrorsCount() const {
   // INFO must not block on migration_mu_, which can be held for long (e.g. Stop() waits for
   // flows), so return the last computed value if the lock is busy.
   if (!migration_mu_.try_lock())
-    return migration_errors_cache_.load(std::memory_order_relaxed);
+    return migration_errors_count_.load(std::memory_order_relaxed);
 
-  size_t error_num = UpdateMigrationErrorsCache();
+  size_t error_num = CacheErrorCountsLocked();
   migration_mu_.unlock();
   return error_num;
 }
 
-size_t ClusterFamily::UpdateMigrationErrorsCache() const {
+size_t ClusterFamily::CacheErrorCountsLocked() const {
   size_t error_num = 0;
 
   for (const auto& mj : incoming_migrations_jobs_) {
@@ -1246,7 +1246,7 @@ size_t ClusterFamily::UpdateMigrationErrorsCache() const {
     error_num += mj->GetErrorsCount();
   }
 
-  migration_errors_cache_.store(error_num, std::memory_order_relaxed);
+  migration_errors_count_.store(error_num, std::memory_order_relaxed);
   return error_num;
 }
 
