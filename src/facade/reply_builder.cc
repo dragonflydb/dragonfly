@@ -33,6 +33,7 @@ namespace facade {
 
 namespace {
 
+constexpr size_t kMaxBatchedBorrowedBytes = 64 * 1024 * 1024;
 constexpr char kCRLF[] = "\r\n";
 constexpr char kSimplePref[] = "+";
 constexpr char kLengthPrefix[] = "$";
@@ -145,9 +146,36 @@ void SinkReplyBuilder::WriteDecodedAscii(const cmn::BorrowedString& bs) {
 }
 
 void SinkReplyBuilder::WriteRef(std::string_view str) {
+  if (str.empty())
+    return;
   if (batch_.IsVecFull())
     Flush();
   batch_.AppendRef(str);
+}
+
+void SinkReplyBuilder::FlushIfBorrowWouldExceedLimit(const cmn::BorrowedString& str) {
+  if (str.IsEncoded() || borrowed_strings_.empty())
+    return;
+
+  DCHECK_LT(borrowed_bytes_, kMaxBatchedBorrowedBytes);
+  const size_t available = kMaxBatchedBorrowedBytes - borrowed_bytes_;
+  if (str.view().size() > available)
+    Flush();
+}
+
+void SinkReplyBuilder::WriteBorrowedLine(const cmn::BorrowedString& str) {
+  if (str.IsEncoded()) {
+    WriteDecodedAscii(str);
+  } else if (!str.view().empty()) {
+    WriteRef(str.view());
+    borrowed_strings_.push_back(str.Clone());
+    borrowed_bytes_ += str.view().size();
+  }
+  WritePieces(kCRLF);
+
+  // Nested replies do not run FinishScope. Flush full batches and oversized single values here.
+  if (borrowed_bytes_ >= kMaxBatchedBorrowedBytes)
+    Flush();
 }
 
 void SinkReplyBuilder::Flush(size_t additional_bytes) {
@@ -157,6 +185,8 @@ void SinkReplyBuilder::Flush(size_t additional_bytes) {
   if (!batch_.Empty())
     Send();
 
+  borrowed_strings_.clear();
+  borrowed_bytes_ = 0;
   batch_.Reset(additional_bytes);
 }
 
@@ -242,6 +272,12 @@ void SinkReplyBuilder::FinishScope() {
   replies_recorded_++;
 
   size_t ref_bytes = batch_.ExternalBytes();
+  if (batched_ && borrowed_bytes_ != 0) {
+    // A mixed batch may also contain caller-owned views that expire at scope exit.
+    if (ref_bytes != borrowed_bytes_)
+      Flush();
+    return;
+  }
   if (!batched_ || ref_bytes * 2 >= kMaxBufferSize /* copying isn't worth it */)
     return Flush();
 
@@ -310,10 +346,31 @@ void SinkReplyBuilder::PendingBatch::Reset(size_t additional_bytes) {
 MCReplyBuilder::MCReplyBuilder(util::FiberSocketBase* socket) : SinkReplyBuilder(socket) {
 }
 
-void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, std::string_view key,
-                               std::string_view value, uint64_t mc_token, uint32_t mc_flag,
-                               uint32_t ttl_sec) {
+void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, string_view key, string_view value,
+                               uint64_t mc_token, uint32_t mc_flag, uint32_t ttl_sec) {
+  SendValueImpl(cmd_flags, key, value, mc_token, mc_flag, ttl_sec);
+}
+
+void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, string_view key,
+                               const cmn::BorrowedString& value, uint64_t mc_token,
+                               uint32_t mc_flag, uint32_t ttl_sec) {
+  if (!cmd_flags.meta || cmd_flags.return_value)
+    FlushIfBorrowWouldExceedLimit(value);
+  SendValueImpl(cmd_flags, key, value, mc_token, mc_flag, ttl_sec);
+}
+
+template <typename T>
+void MCReplyBuilder::SendValueImpl(MemcacheCmdFlags cmd_flags, string_view key, const T& value,
+                                   uint64_t mc_token, uint32_t mc_flag, uint32_t ttl_sec) {
   ReplyScope scope(this);
+  const size_t size = [&] {
+    if constexpr (is_same_v<T, cmn::BorrowedString>) {
+      tl_facade_stats->reply_stats.borrowed_string_sent_cnt++;
+      return cmn::BorrowedStringOps::Get()->DecodedSize(value);
+    } else {
+      return value.size();
+    }
+  }();
   if (cmd_flags.meta) {
     string flags;
     if (cmd_flags.return_flags)
@@ -323,31 +380,26 @@ void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, std::string_view key,
     if (cmd_flags.return_ttl)
       absl::StrAppend(&flags, " t", ttl_sec);
 
-    if (cmd_flags.return_value) {
-      WritePieces("VA ", value.size(), flags, kCRLF);
-      if (value.size() <= kMaxInlineSize) {
-        WritePieces(value, kCRLF);
-      } else {
-        WriteRef(value);
-        WritePieces(kCRLF);
-      }
-    } else {
+    if (!cmd_flags.return_value) {
       WritePieces("HD ", flags, kCRLF);
+      return;
     }
+    WritePieces("VA ", size, flags, kCRLF);
   } else {
-    DCHECK_LE(key.size(), kMaxBufferSize);  // Memcached key bounds to 250 by hard protocol
-    WritePieces("VALUE ", key, " ", mc_flag, " ", value.size());
+    DCHECK_LE(key.size(), kMaxBufferSize);
+    WritePieces("VALUE ", key, " ", mc_flag, " ", size);
     if (cmd_flags.return_cas)
       WritePieces(" ", mc_token);
-
-    if (value.size() <= kMaxInlineSize) {
-      WritePieces(kCRLF, value, kCRLF);
-    } else {
-      WritePieces(kCRLF);
-      WriteRef(value);
-      WritePieces(kCRLF);
-    }
+    WritePieces(kCRLF);
   }
+  if constexpr (is_same_v<T, cmn::BorrowedString>) {
+    return WriteBorrowedLine(value);
+  } else if (size <= kMaxInlineSize) {
+    WritePieces(value);
+  } else {
+    WriteRef(value);
+  }
+  WritePieces(kCRLF);
 }
 
 void MCReplyBuilder::SendSimpleString(std::string_view str) {
@@ -511,13 +563,9 @@ void RedisReplyBuilder::SendBulkStringBorrowed(const cmn::BorrowedString& bs) {
   size_t total = ops->DecodedSize(bs);
 
   DVLOG(1) << "SendBulkBorrowed " << total << " enc=" << unsigned(bs.encoding());
+  FlushIfBorrowWouldExceedLimit(bs);
   WritePieces(kLengthPrefix, total, kCRLF);
-  if (bs.IsEncoded()) {
-    WriteDecodedAscii(bs);
-  } else {
-    WriteRef(bs.view());
-  }
-  WritePieces(kCRLF);
+  WriteBorrowedLine(bs);
 }
 
 void RedisReplyBuilder::SendBulkStringBorrowed(cmn::BorrowedString&& bs) {
