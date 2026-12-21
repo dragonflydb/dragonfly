@@ -237,8 +237,9 @@ bool IncomingSlotMigration::Join(long attempt) {
       return false;
     }
 
-    // If any of migration shards reported ERROR (OOM) we can return error
-    if (GetState() == MigrationState::C_FATAL) {
+    // Flows are stopped by OOM (FATAL) or by a pause and aren't restarted until the next INIT
+    if (auto state = GetState();
+        state == MigrationState::C_FATAL || state == MigrationState::C_PAUSED) {
       return false;
     }
 
@@ -271,12 +272,7 @@ void IncomingSlotMigration::Stop() {
   string_view log_state = state_ == MigrationState::C_FINISHED ? "Finishing" : "Cancelling";
   LOG(INFO) << log_state << " incoming migration of slots " << slots_.ToString();
   cntx_.Cancel();
-
-  for (auto& flow : shard_flows_) {
-    if (auto err = flow->Cancel(); err) {
-      VLOG(1) << "Error during flow Stop: " << err;
-    }
-  }
+  CancelFlows();
 
   // Don't wait if we reached FATAL state
   if (state_ == MigrationState::C_FATAL) {
@@ -302,8 +298,19 @@ void IncomingSlotMigration::Stop() {
   }
 }
 
-void IncomingSlotMigration::Init(uint32_t shards_num) {
+void IncomingSlotMigration::CancelFlows() {
+  for (auto& flow : shard_flows_) {
+    if (auto err = flow->Cancel(); err) {
+      VLOG(1) << "Error during flow Stop: " << err;
+    }
+  }
+}
+
+MigrationState IncomingSlotMigration::Init(uint32_t shards_num) {
   util::fb2::LockGuard lk(state_mu_);
+  if (state_ == MigrationState::C_PAUSED)
+    return state_;
+
   cntx_.Reset(nullptr);
   state_ = MigrationState::C_SYNC;
 
@@ -312,6 +319,7 @@ void IncomingSlotMigration::Init(uint32_t shards_num) {
   for (unsigned i = 0; i < shards_num; ++i) {
     shard_flows_[i].reset(new ClusterShardMigration(i, &service_, this, bc_));
   }
+  return state_;
 }
 
 void IncomingSlotMigration::StartFlow(uint32_t shard, util::FiberSocketBase* source) {
