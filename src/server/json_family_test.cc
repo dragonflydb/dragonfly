@@ -1301,6 +1301,68 @@ TEST_F(JsonFamilyTest, ArrInsertOutOfRange) {
 
   resp = Run({"JSON.GET", "arr"});
   EXPECT_EQ(resp, "[2]");
+
+  // One short array cancels the whole command, nothing is inserted into the other one.
+  for (string_view doc : {R"({"x":[],"y":[1]})", R"({"x":[1],"y":[]})"}) {
+    Run({"JSON.SET", "doc", "$", doc});
+    EXPECT_THAT(Run({"JSON.ARRINSERT", "doc", "$.*", "1", "2"}), ErrArg("index out of range"));
+    EXPECT_EQ(Run({"JSON.GET", "doc"}), doc);
+  }
+}
+
+// $..a also matches the values nested inside another match, which a change of the outer one moves
+// or drops.
+TEST_F(JsonFamilyTest, NestedMatches) {
+  CheckCompatibility({
+      {R"(JSON.SET json . {"a":[{"a":[1]},{"a":[2]}]})", Eq("OK")},
+      {"JSON.ARRAPPEND json $..a 3", "JSON.ARRAPPEND json ..a 3",
+       RespArray(ElementsAre(IntArg(3), IntArg(2), IntArg(2))), IntArg(2)},
+      {"JSON.GET json", Eq(R"({"a":[{"a":[1,3]},{"a":[2,3]},3]})")},
+      {"JSON.ARRINSERT json $..a 0 4", "JSON.ARRINSERT json ..a 0 4",
+       RespArray(ElementsAre(IntArg(4), IntArg(3), IntArg(3))), IntArg(3)},
+      {"JSON.GET json", Eq(R"({"a":[4,{"a":[4,1,3]},{"a":[4,2,3]},3]})")},
+      {"JSON.ARRPOP json $..a 0", "JSON.ARRPOP json ..a 0", RespArray(ElementsAre("4", "4", "4")),
+       Eq("4")},
+      {"JSON.ARRTRIM json $..a 0 1", "JSON.ARRTRIM json ..a 0 1",
+       RespArray(ElementsAre(IntArg(2), IntArg(2), IntArg(2))), IntArg(2)},
+      {"JSON.GET json", Eq(R"({"a":[{"a":[1,3]},{"a":[2,3]}]})")},
+
+      // The outer value is replaced together with the match inside it.
+      {R"(JSON.SET json . {"a":{"a":1},"b":{"a":2}})", Eq("OK")},
+      {R"(JSON.SET json $..a {"a":[3]})", R"(JSON.SET json ..a {"a":[3]})", Eq("OK"), Eq("OK")},
+      {"JSON.GET json", Eq(R"({"a":{"a":[3]},"b":{"a":{"a":[3]}}})")},
+      {"JSON.CLEAR json $..a", "JSON.CLEAR json ..a", IntArg(2), IntArg(2)},
+      {"JSON.GET json", Eq(R"({"a":{},"b":{"a":{}}})")},
+
+      // A merge keeps what the patch doesn't mention, so it goes on with the matches still there.
+      {R"(JSON.SET json . {"a":{"a":1,"b":{"a":{"c":2}}}})", Eq("OK")},
+      {R"(JSON.MERGE json $..a {"a":3,"d":{"a":4}})", R"(JSON.MERGE json ..a {"a":3,"d":{"a":4}})",
+       Eq("OK"), Eq("OK")},
+      {"JSON.GET json",
+       Eq(R"({"a":{"a":{"a":3,"d":{"a":4}},"b":{"a":{"a":3,"c":2,"d":{"a":4}}},"d":{"a":4}}})")},
+      {R"(JSON.MERGE json $..a {"b":null})", R"(JSON.MERGE json ..a {"b":null})", Eq("OK"),
+       Eq("OK")},
+      {"JSON.GET json", Eq(R"({"a":{"a":{"a":{},"d":{"a":{}}},"d":{"a":{}}}})")},
+  });
+}
+
+// Several descents reach the same value more than once, every time it gets one more change.
+TEST_F(JsonFamilyTest, RepeatedMatches) {
+  if (!absl::GetFlag(FLAGS_jsonpathv2))
+    GTEST_SKIP() << "The other engine drops the duplicates";
+
+  CheckCompatibility({
+      {R"(JSON.SET json . {"a":{"a":{"x":"v"}}})", Eq("OK")},
+      {R"(JSON.STRAPPEND json $..a..x "!")", R"(JSON.STRAPPEND json ..a..x "!")",
+       RespArray(ElementsAre(IntArg(2), IntArg(3))), IntArg(3)},
+      {"JSON.GET json", Eq(R"({"a":{"a":{"x":"v!!"}}})")},
+
+      // Nested and repeated at once.
+      {R"(JSON.SET json . {"a":{"a":[{"a":[]}]}})", Eq("OK")},
+      {"JSON.ARRAPPEND json $..a..a 1", "JSON.ARRAPPEND json ..a..a 1",
+       RespArray(ElementsAre(IntArg(2), IntArg(1), IntArg(2))), IntArg(2)},
+      {"JSON.GET json", Eq(R"({"a":{"a":[{"a":[1,1]},1]}})")},
+  });
 }
 
 TEST_F(JsonFamilyTest, ArrAppendCompatibility) {

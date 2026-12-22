@@ -6,6 +6,7 @@
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "facade/facade_test.h"
+#include "server/detail/wrapped_json_path.h"
 #include "server/test_utils.h"
 
 using namespace testing;
@@ -268,6 +269,28 @@ TEST_F(JsonFamilyMemoryTest, MergeMemoryTrackingCrash) {
 
   resp = Run("JSON.GET key");
   ASSERT_THAT(resp, "null");
+}
+
+// A legacy reply has only one value, so the others must not pile up while the matches are changed.
+TEST_F(JsonFamilyMemoryTest, LegacyReplyKeepsOneValue) {
+  optional<JsonType> json = ParseJsonUsingShardHeap(R"([{"a":1},{"a":2},{"a":3}])");
+  ASSERT_TRUE(json);
+
+  auto value = make_shared<string>("popped");
+  auto pop = [&](JsonType*) {
+    // One owner is the test itself.
+    EXPECT_LE(value.use_count(), 2);
+    return MutateCallbackResult<shared_ptr<string>>{.value = value};
+  };
+
+  for (string_view str : {"$..a", "$[*].a"}) {
+    WrappedJsonPath path{*json::ParsePath(str), cmn::StringOrView::FromView(str),
+                         JsonPathType::kLegacy};
+    auto res = path.ExecuteMutateCallback<shared_ptr<string>>(
+        &*json, pop, CallbackResultOptions::DefaultMutateOptions(), nullopt);
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->AsV1(), value);
+  }
 }
 
 TEST_F(JsonFamilyMemoryTestSingleThread, InternedStringSharedBlobAccounting) {
