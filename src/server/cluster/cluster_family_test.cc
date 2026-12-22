@@ -25,6 +25,7 @@
 #include "core/detail/gen_utils.h"
 #include "core/page_usage/page_usage_stats.h"
 #include "facade/facade_test.h"
+#include "server/cluster/incoming_slot_migration.h"
 #include "server/cluster_support.h"
 #include "server/db_slice.h"
 #include "server/engine_shard_set.h"
@@ -91,6 +92,28 @@ class ClusterFamilyTest : public BaseFamilyTest {
     EXPECT_EQ(RunPrivileged({"dflycluster", "config", config}), "OK");
   }
 };
+
+// Concurrent ReportError() and ReportFatalError() used to take the mutexes in opposite order
+TEST_F(ClusterFamilyTest, IncomingMigrationConcurrentErrorsNoDeadlock) {
+  IncomingSlotMigration migration("source", service_.get(), SlotRanges({{0, 16383}}), false);
+  constexpr int kIters = 20000;
+  auto fatal = pp_->at(0)->LaunchFiber([&] {
+    for (int i = 0; i < kIters; ++i) {
+      migration.ReportFatalError(GenericError("fatal"));
+    }
+  });
+  auto error = pp_->at(1)->LaunchFiber([&] {
+    for (int i = 0; i < kIters; ++i) {
+      migration.ReportError(GenericError("error"));
+    }
+  });
+  fatal.Join();
+  error.Join();
+
+  EXPECT_EQ(migration.GetState(), MigrationState::C_FATAL);
+  EXPECT_EQ(migration.GetErrorStr(), "fatal");
+  EXPECT_EQ(migration.GetErrorsCount(), 2 * kIters);
+}
 
 TEST_F(ClusterFamilyTest, ClusterConfigInvalidJSON) {
   EXPECT_THAT(RunPrivileged({"dflycluster", "config", "invalid JSON"}),
