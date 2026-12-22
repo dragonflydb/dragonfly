@@ -12,6 +12,8 @@
 #include "base/logging.h"
 #include "core/memory_accounting.h"
 #include "facade/facade_test.h"
+#include "facade/reply_builder.h"
+#include "facade/string_socket.h"
 #include "server/conn_context.h"
 #include "server/engine_shard_set.h"
 #include "server/error.h"
@@ -1175,6 +1177,33 @@ TEST_F(StringFamilyTest, GetLargeRawBorrowed) {
             initial_sent + 3);
 }
 
+TEST_F(StringFamilyTest, BatchRetainsBorrowedValuesAcrossOverwrite) {
+  pp_->at(0)->Await([] {
+    facade::StringSocket sink;
+    sink.set_max_write(1024);
+    facade::RedisReplyBuilder builder(&sink);
+    CompactValue value;
+    string data(16384, '\x80');
+    value.SetString(data);
+    {
+      facade::SinkReplyBuilder::ReplyAggregator batch(&builder);
+      builder.SendBulkStringBorrowed(*value.TryBorrow());
+      builder.SendBulkStringBorrowed(*value.TryBorrow());
+      value.SetString("new");
+      CompactObj::DrainPendingReads();
+      EXPECT_TRUE(sink.str().empty());
+
+      // A caller-owned view in the same batch must be consumed before it expires.
+      string transient(100, 'z');
+      builder.SendBulkString(transient);
+      EXPECT_FALSE(sink.str().empty());
+    }
+    string frame = StrCat("$16384\r\n", data, "\r\n");
+    EXPECT_EQ(sink.str(), StrCat(frame, frame, "$100\r\n", string(100, 'z'), "\r\n"));
+    CompactObj::DrainPendingReads();
+  });
+}
+
 // Same as GetLargeRawBorrowed, but executes the GETs through MULTI/EXEC so the
 // reply round-trips through MultiCommandSquasher's CapturingReplyBuilder.
 // Without the SendBulkStringBorrowed override the captured payload would
@@ -1364,8 +1393,7 @@ TEST_F(StringFamilyTest, MGetLargeBorrowed) {
   EXPECT_EQ(borrowed_sent(), initial_sent + 2);
 }
 
-// Zero-copy memcache multi-key GET: raw large values are borrowed, while ASCII-packed ones
-// fall back to copying because MCReplyBuilder needs a plain view of the bytes.
+// Both raw and packed values reach the Memcached builder as borrows.
 TEST_F(StringFamilyTest, MGetLargeBorrowedMC) {
   using MP = facade::MemcacheParser;
 
@@ -1387,8 +1415,7 @@ TEST_F(StringFamilyTest, MGetLargeBorrowedMC) {
   EXPECT_THAT(resp, ElementsAre(StrCat("VALUE raw 0 ", raw.size()), raw,
                                 StrCat("VALUE ascii 0 ", ascii.size()), ascii, "END"));
 
-  // MCReplyBuilder references borrowed bytes via plain views, so the counter does not move.
-  EXPECT_EQ(GetMetrics().facade_stats.reply_stats.borrowed_string_sent_cnt, initial_sent);
+  EXPECT_EQ(GetMetrics().facade_stats.reply_stats.borrowed_string_sent_cnt, initial_sent + 2);
 }
 
 // Drain on a non-orphaned entry (no mutation during the read window) just

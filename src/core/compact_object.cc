@@ -468,6 +468,10 @@ void PinnedMap::Drain(MemoryResource* mr) {
 }
 
 class CompactObjBorrowOps : public cmn::BorrowedStringOps {
+  void Retain(const cmn::BorrowedString& bs) noexcept override {
+    static_cast<PendingRead*>(bs.pin())->refcnt.fetch_add(1, std::memory_order_relaxed);
+  }
+
   void ReleaseInternal(cmn::BorrowedString& bs) noexcept override {
     static_cast<PendingRead*>(bs.pin())->UnpinRead();
   }
