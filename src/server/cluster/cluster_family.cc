@@ -595,6 +595,9 @@ void ClusterFamily::DflyClusterConfig(CmdArgParser parser, CommandContext* cmd_c
           disable_slots.Merge(m->GetSlots());
         }
       }
+
+      // Drop the errors of the migrations removed above
+      CacheErrorCountsLocked();
     }
 
     new_config = new_config->CloneWithChanges(enable_slots, disable_slots);
@@ -812,10 +815,12 @@ void ClusterFamily::StartNewSlotMigrations(const ClusterConfig& new_config,
         rng::find(incoming_migrations_jobs_, m.node_info.id, &IncomingSlotMigration::GetSourceID);
 
     // TODO: SetPaused() waits for state_mu_, which Stop() holds while waiting for the flows (up to
-    // migration_finalization_timeout_ms), so a concurrent re-INIT blocks this config and INFO.
+    // migration_finalization_timeout_ms), so a concurrent re-INIT blocks this config and other
+    // migration_mu_ users.
     if (it != incoming_migrations_jobs_.end())
       (*it)->SetPaused(m.paused);
   }
+  CacheErrorCountsLocked();
 }
 
 static string_view StateToStr(MigrationState state) {
@@ -839,6 +844,7 @@ static string_view StateToStr(MigrationState state) {
 
 void ClusterFamily::DflySlotMigrationStatus(CmdArgParser parser, CommandContext* cmd_cntx) {
   util::fb2::LockGuard lk(migration_mu_);
+  CacheErrorCountsLocked();
 
   string_view node_id;
   if (parser.HasNext()) {
@@ -978,8 +984,6 @@ SlotRanges RemoveIncomingMigrationImpl(std::vector<std::shared_ptr<IncomingSlotM
   SlotSet migration_slots(migration->GetSlots());
   SlotSet removed = migration_slots.GetRemovedSlots(ClusterConfig::Current()->GetOwnedSlots());
 
-  // TODO (existing issue): Stop() under migration_mu_ can block INFO while a flow waits for a
-  // transaction.
   migration->Stop();
   // all migration fibers has migration shared_ptr so the object can be removed later
   jobs.erase(it);
@@ -1046,8 +1050,7 @@ void ClusterFamily::InitMigration(CmdArgParser parser, CommandContext* cmd_cntx)
     return cmd_cntx->SendError(paused_err);
   }
 
-  // TODO (existing issue): Stop() and the flush can block INFO, e.g. behind an atomic script
-  // that calls INFO. A stale INIT can also flush the slots after a concurrent removal (and now
+  // TODO (existing issue): a stale INIT can flush the slots after a concurrent removal (and now
   // pause), because Stop() doesn't wait for readers that outlive its timeout.
   if (migration->GetState() != MigrationState::C_CONNECTING) {
     migration->Stop();
@@ -1126,6 +1129,7 @@ void ClusterFamily::ApplyMigrationSlotRangeToConfig(std::string_view node_id,
           << node_id;
   util::fb2::LockGuard gu(set_config_mu);
   util::fb2::LockGuard lk(migration_mu_);
+  CacheErrorCountsLocked();
 
   bool is_migration_valid = false;
   if (is_incoming) {
@@ -1221,8 +1225,17 @@ void ClusterFamily::PauseAllIncomingMigrations(bool pause) {
 }
 
 size_t ClusterFamily::MigrationsErrorsCount() const {
-  util::fb2::LockGuard lk(migration_mu_);
+  // INFO must not block on migration_mu_, which can be held for long (e.g. Stop() waits for
+  // flows), so return the last computed value if the lock is busy.
+  if (!migration_mu_.try_lock())
+    return migration_errors_count_.load(std::memory_order_relaxed);
 
+  size_t error_num = CacheErrorCountsLocked();
+  migration_mu_.unlock();
+  return error_num;
+}
+
+size_t ClusterFamily::CacheErrorCountsLocked() const {
   size_t error_num = 0;
 
   for (const auto& mj : incoming_migrations_jobs_) {
@@ -1233,6 +1246,7 @@ size_t ClusterFamily::MigrationsErrorsCount() const {
     error_num += mj->GetErrorsCount();
   }
 
+  migration_errors_count_.store(error_num, std::memory_order_relaxed);
   return error_num;
 }
 
