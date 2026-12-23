@@ -913,11 +913,11 @@ void EngineShard::RetireExpiredAndEvict() {
   // because SendMessages may suspend on connection backpressure (see issue #7052).
   // This also sends events that other code queued but left unsent.
   for (Namespace* ns : ns_snapshot) {
-    ns->GetDbSlice(shard_id()).SendQueuedExpiredKeyEvents();
+    DbSlice& db_slice = ns->GetDbSlice(shard_id());
+    db_slice.SendQueuedExpiredKeyEvents();
+    // Without it, tracking invalidations of the expired keys wait for a command on this shard.
+    db_slice.SendQueuedInvalidationMessagesAsync();
   }
-
-  // Without it, tracking invalidations of the expired keys wait for a command on this shard.
-  db_slice.SendQueuedInvalidationMessagesAsync();
 
   // Track deleted bytes only if we expect to lower memory
   if (eviction_state_.track_deleted_bytes) {
