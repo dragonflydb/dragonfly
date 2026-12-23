@@ -412,19 +412,23 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (const auto* error = get_if<ErrorReply>(&req))
     return cmd_cntx->SendError(*error);
 
-  const User& user = UpsertUser(username, std::move(get<User::UpdateRequest>(req)), &reg.registry);
+  const auto update = get<User::UpdateRequest>(req);
+  const bool channels_updated = !update.pub_sub.empty();
+  const User& user = UpsertUser(username, update, &reg.registry);
 
   // Reply first because the connection might get evicted.
   cmd_cntx->SendOk();
   if (!exists)
     return;
 
+  // First update the rules, then evict connections that are no longer allowed by the rules.
   StreamUpdatesToConnections([&](string_view name) { return name == username ? &user : nullptr; });
 
-  // First update the rules, then evict connections that are no longer allowed by the rules.
-  EvictConnections([&](const ConnectionContext& cntx) {
-    return cntx.authed_username == username && HasForbiddenSubscription(cntx, user.PubSub());
-  });
+  if (channels_updated) {
+    EvictConnections([&](const ConnectionContext& cntx) {
+      return cntx.authed_username == username && HasForbiddenSubscription(cntx, user.PubSub());
+    });
+  }
 }
 
 void AclFamily::DelUser(CmdArgParser parser, CommandContext* cmd_cntx) {
