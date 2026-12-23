@@ -65,7 +65,13 @@ class OutgoingMigration::SliceSlotMigration : private ProtocolClient {
     // (OutgoingMigration::OnAttemptError), which ResetError() joins at every attempt boundary.
     // A forwarder that fires late (after the boundary) injects an error into the new attempt
     // and costs one spurious retry - it cannot touch flows or migration state.
-    exec_st_.SwitchErrorHandler([om](auto ge) { om->exec_st_.ReportError(std::move(ge)); });
+    exec_st_.SwitchErrorHandler([this, om](auto ge) {
+      // The target closes active streams on pause. Connection and FLOW setup can still fail.
+      if (flow_ready_ && om->paused_ && FiberSocketBase::IsConnClosed(ge))
+        om->exec_st_.ReportCancelError();
+      else
+        om->exec_st_.ReportError(std::move(ge));
+    });
   }
 
   ~SliceSlotMigration() {
@@ -103,9 +109,12 @@ class OutgoingMigration::SliceSlotMigration : private ProtocolClient {
       return;
     }
 
-    if (!IsSimpleReply(*reply, "OK")) {
+    if (IsSimpleReply(*reply, "OK")) {
+      flow_ready_ = true;
+    } else if (IsSimpleError(*reply, kMigrationPaused)) {
+      exec_st_.ReportCancelError();
+    } else {
       exec_st_.ReportError(absl::StrCat("Incorrect response for FLOW cmd: ", FormatReply(*reply)));
-      return;
     }
   }
 
@@ -138,6 +147,10 @@ class OutgoingMigration::SliceSlotMigration : private ProtocolClient {
     streamer_.SendFinalize(attempt);
   }
 
+  void AbortFinalize() {
+    streamer_.AbortFinalize();
+  }
+
   dfly::GenericError GetError() const {
     return exec_st_.GetError();
   }
@@ -147,6 +160,7 @@ class OutgoingMigration::SliceSlotMigration : private ProtocolClient {
  private:
   ExecutionState exec_st_;
   SlotMigrationStreamer streamer_;
+  bool flow_ready_ = false;
   bool cancel_started_ = false;
   BlockingCounter cancel_done_{1};
 };
@@ -157,6 +171,7 @@ OutgoingMigration::OutgoingMigration(MigrationInfo info, ClusterFamily* cf, Serv
       slot_migrations_(shard_set->size()),
       server_family_(sf),
       cf_(cf),
+      paused_(migration_info_.paused),
       tx_(new Transaction{sf->service().FindCmd("DFLYCLUSTER")}) {
   tx_->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
 }
@@ -237,8 +252,9 @@ void OutgoingMigration::Finish(const GenericError& error) {
 }
 
 void OutgoingMigration::OnAttemptError(const GenericError& error) {
-  LOG(WARNING) << "Outgoing migration attempt error for " << cf_->MyID() << ": "
-               << migration_info_.node_info.id << ": " << error.Format();
+  LOG_IF(WARNING, !error.IsExplicitCancellation())
+      << "Outgoing migration attempt error for " << cf_->MyID() << ": "
+      << migration_info_.node_info.id << ": " << error.Format();
 
   {
     // Check-and-write in one critical section: never downgrade a terminal state. If Finish()
@@ -315,6 +331,15 @@ void OutgoingMigration::SyncFb() {
     }
 
     if (!IsSimpleReply(*reply, "OK")) {
+      if (IsSimpleError(*reply, kMigrationPaused) && paused_) {
+        if (!ChangeState(MigrationState::C_PAUSED))
+          break;
+        CloseSocket();
+        while (paused_ && GetState() == MigrationState::C_PAUSED)
+          ThisFiber::SleepFor(100ms);
+        continue;
+      }
+
       // Break outgoing migration if INIT from incoming node responded with OOM. Usually this will
       // happen on second iteration after first failed with OOM. Sending second INIT is required to
       // cleanup slots on incoming slot migration node.
@@ -425,14 +450,14 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
     ResetReplyParser();
   }
 
-  // Migration finalization has to be done via client pause because commands need to
+  // Migration finalization has to be done via client pause because writes need to
   // be blocked on coordinator level to avoid intializing transactions with stale cluster slot info
   // TODO implement blocking on migrated slots only
   bool is_block_active = true;
   auto is_pause_in_progress = [&is_block_active] { return is_block_active; };
   auto pause_fb_opt =
       dfly::Pause(server_family_->GetNonPriviligedListeners(), &namespaces->GetDefaultNamespace(),
-                  nullptr, ClientPause::ALL, is_pause_in_progress);
+                  nullptr, ClientPause::WRITE, is_pause_in_progress);
 
   if (!pause_fb_opt) {
     auto err = absl::StrCat("Migration finalization time out ", cf_->MyID(), " : ",
@@ -452,6 +477,13 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
 
   LOG(INFO) << "FINALIZE flows for " << cf_->MyID() << " : " << migration_info_.node_info.id;
   OnAllShards([attempt](auto& migration) { migration->Finalize(attempt); });
+
+  // Unless the target acknowledged this attempt, resume streaming before writes are unpaused.
+  bool acked = false;
+  absl::Cleanup abort_finalize([this, &acked] {
+    if (!acked)
+      OnAllShards([](auto& migration) { migration->AbortFinalize(); });
+  });
 
   auto cmd = absl::StrCat("DFLYMIGRATE ACK ", cf_->MyID(), " ", attempt);
   VLOG(1) << "send " << cmd;
@@ -489,6 +521,12 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
       return false;
     }
 
+    // Retry INIT so the source and target can agree on the pause.
+    if (IsSimpleError(*reply, kMigrationPaused)) {
+      exec_st_.ReportCancelError();
+      return false;
+    }
+
     auto ack_attempt = reply->As<int64_t>();
     if (!ack_attempt) {
       LOG(WARNING) << "Incorrect response type for " << cf_->MyID() << " : "
@@ -498,6 +536,7 @@ bool OutgoingMigration::FinalizeMigration(long attempt) {
     }
 
     if (*ack_attempt == attempt) {
+      acked = true;
       break;
     } else {
       LOG(WARNING) << "Incorrect attempt payload " << cf_->MyID() << " : "

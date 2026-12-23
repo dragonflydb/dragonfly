@@ -176,6 +176,9 @@ class Transaction {
     AWAKED_Q = 1 << 5,  // Whether it was awakened (by NotifySuspended())
   };
 
+  // These hops can run even when the transaction queue cannot advance.
+  static constexpr uint16_t kDirectPollMask = AWAKED_Q | WAS_SUSPENDED | OUT_OF_ORDER;
+
   struct Guard {
     explicit Guard(Transaction* tx);
     ~Guard();
@@ -239,15 +242,6 @@ class Transaction {
   // Must be called from coordinator thread.
   void CancelBlocking(const std::function<OpStatus(ArgSlice)>&);
 
-  // Attempt to cancel a scheduled transaction that has been armed (hop dispatched).
-  // Tries to atomically disarm all active shards. If all shards are successfully disarmed,
-  // the transaction is cancelled and removed from shard queues. If any shard already executed
-  // (couldn't be disarmed), re-arms the previously disarmed shards so the transaction
-  // completes normally.
-  // Returns true if the transaction was successfully cancelled.
-  // Must be called from the coordinator thread after DispatchHop() but before run_barrier_.Wait().
-  bool CancelScheduledTx();
-
   // Prepare a squashed hop on given shards.
   // Only compatible with multi modes that acquire all locks ahead - global and lock_ahead.
   void PrepareSquashedMultiHop(const CommandId* cid, absl::FunctionRef<bool(ShardId)> enabled);
@@ -295,10 +289,22 @@ class Transaction {
   // Returns if the transaction spans this shard. Safe only when the transaction is armed.
   bool IsActive(ShardId sid) const;
 
-  // Whether the transaction is armed on this shard while blocked (suspended or awakened).
-  bool IsBlockedInShard(ShardId sid) const {
+  // As in DisarmInShard, but leave the hop armed for a later poll.
+  uint16_t ArmedMaskInShard(ShardId sid) const {
     const auto& sd = shard_data_[SidToId(sid)];
-    return sd.is_armed.load(std::memory_order_acquire) && (sd.local_mask & WAS_SUSPENDED);
+    return sd.is_armed.load(std::memory_order_acquire) ? sd.local_mask : 0;
+  }
+
+  // Only the owning shard may access these links. Append after tail (null for an empty
+  // queue). Return false if this hop is already queued, preserving its original position.
+  [[nodiscard]] bool LinkDeferredPoll(ShardId sid, Transaction* tail);
+
+  // Remove this hop and return its predecessor, or null if the queue is now empty.
+  [[nodiscard]] Transaction* UnlinkDeferredPoll(ShardId sid);
+
+  // The successor of the tail is the first deferred transaction on this shard.
+  Transaction* NextDeferredPoll(ShardId sid) const {
+    return shard_data_[SidToId(sid)].deferred_poll.next;
   }
 
   // Whether shard sid woke this blocking transaction.
@@ -367,9 +373,7 @@ class Transaction {
     return global_;
   }
 
-  DbContext GetDbContext() const {
-    return DbContext{namespace_, db_index_, time_now_ms_};
-  }
+  DbContext GetDbContext() const;
 
   Namespace& GetNamespace() const {
     return *namespace_;
@@ -432,6 +436,20 @@ class Transaction {
   }
 
  private:
+  struct DeferredPoll {
+    Transaction* prev = nullptr;
+    Transaction* next = nullptr;
+
+    // A single queued hop links to itself. Only unqueued hops have null links.
+    bool IsLinked() const {
+      return next != nullptr;
+    }
+  };
+
+  DeferredPoll& GetDeferredPoll(ShardId sid) {
+    return shard_data_[SidToId(sid)].deferred_poll;
+  }
+
   struct alignas(64) PerShardData {
     PerShardData() {
     }
@@ -459,8 +477,7 @@ class Transaction {
       unsigned total_runs = 0;  // total number of runs
     } stats;
 
-    // Prevent "false sharing" between cache lines: occupy a full cache line (64 bytes)
-    char pad[64 - 7 * sizeof(uint32_t) - sizeof(Stats)];
+    DeferredPoll deferred_poll;
   };
 
   static_assert(sizeof(PerShardData) == 64);  // cacheline

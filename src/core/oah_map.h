@@ -14,6 +14,7 @@
 #include "core/oah_base.h"
 #include "core/oah_pair.h"
 #include "core/oah_table.h"
+#include "core/string_map.h"
 
 namespace dfly {
 
@@ -50,16 +51,16 @@ class OAHMap : public OAHTable<OAHPair> {
 
   // Removes `field` and returns it RAII-owned (freed on destruction), or empty if absent.
   OwnedOAHPair Extract(std::string_view field) {
-    if (entries_.empty())
+    if (!buckets_)
       return {};
     const ASCIIStr key(field);
     const uint64_t hash = Hash(key.content());
     const uint32_t bid = BucketId(hash, capacity_log_);
     const uint64_t ext_hash = CalcExtHash(hash, capacity_log_);
-    const LaneMasks masks = ProbeWindowShifted(&entries_[bid], ext_hash << oah::kExtHashShift);
+    const LaneMasks masks = ProbeWindowShifted(Slots() + bid, ext_hash << oah::kExtHashShift);
 
     TaggedPtr* matched = nullptr;
-    TaggedPtr* base = entries_.data();
+    TaggedPtr* base = Slots();
     for (uint32_t cand_bits = masks.candidates; cand_bits; cand_bits &= cand_bits - 1) {
       TaggedPtr* cell = &base[bid + std::countr_zero(cand_bits)];
       if (OAHPair(*cell).KeyMatches(key.content(), key.len())) {
@@ -102,6 +103,20 @@ class OAHMap : public OAHTable<OAHPair> {
   void RandomPairsUnique(unsigned count, std::vector<std::string>& keys,
                          std::vector<std::string>& vals, bool with_value);
 
+  // Appends `count` live pairs sampled uniformly with repetitions, copying them in one pass over
+  // the table; mirrors StringMap::RandomPairs. Appends nothing if no live pairs remain.
+  void RandomPairs(unsigned count, std::vector<std::string>& keys, std::vector<std::string>& vals,
+                   bool with_value);
+
+  // Like Scan, but reports each field together with its value as cb(field, value). Both views are
+  // valid for the duration of the callback.
+  template <typename PairCb> uint32_t ScanPairs(uint32_t cursor, const PairCb& cb) {
+    return ScanEntries(cursor, [&cb](OAHPair pair) {
+      const oah::key::Decoded key = DecodeKey(pair);
+      cb(key.view(), pair.Value());
+    });
+  }
+
  private:
   enum class AddMode { kReplace, kKeepTtl, kSkip };
 
@@ -139,7 +154,7 @@ class OAHMap : public OAHTable<OAHPair> {
 
     uint64_t hash = Hash(params.key.content());
     auto bucket_id = BucketId(hash, capacity_log_);
-    oah::PrefetchRead(entries_.data() + bucket_id);
+    __builtin_prefetch(Slots() + bucket_id, 0, 1);
 
     const uint64_t ext_hash = CalcExtHash(hash, capacity_log_);
     const uint64_t shifted_ext_hash = ext_hash << oah::kExtHashShift;
@@ -150,12 +165,12 @@ class OAHMap : public OAHTable<OAHPair> {
     }
 
     const uint32_t ext_bid = GetExtensionPoint(bucket_id);
-    oah::PrefetchRead(At(ext_bid).Raw());
+    __builtin_prefetch(At(ext_bid).Raw(), 0, 1);
 
-    const LaneMasks masks = ProbeWindowShifted(&entries_[bucket_id], shifted_ext_hash);
+    const LaneMasks masks = ProbeWindowShifted(Slots() + bucket_id, shifted_ext_hash);
 
     TaggedPtr* matched = nullptr;
-    TaggedPtr* base = entries_.data();
+    TaggedPtr* base = Slots();
     for (uint32_t cand_bits = masks.candidates; cand_bits; cand_bits &= cand_bits - 1) {
       TaggedPtr* cell = &base[bucket_id + std::countr_zero(cand_bits)];
       if (OAHPair(*cell).KeyMatches(params.key.content(), params.key.len())) {
@@ -211,5 +226,35 @@ class OAHMap : public OAHTable<OAHPair> {
     return true;
   }
 };
+
+// Snapshot of --use_oah_map captured once at startup.
+inline bool g_use_oah_map = false;
+
+// Dispatches a generic lambda over the runtime-selected map type (StringMap or OAHMap) backing
+// kEncodingStrMap2 HASHes; both expose the same surface.
+template <typename Fn> auto VisitMap(void* ptr, Fn&& fn) {
+  return g_use_oah_map ? fn(static_cast<OAHMap*>(ptr)) : fn(static_cast<StringMap*>(ptr));
+}
+
+// Current field from either iterator type. As with Key(OAHSet::iterator), callers keep the returned
+// object alive while using GetKeyView().
+inline std::string_view Key(StringMap::iterator it) {
+  sds s = it->first;
+  return {s, sdslen(s)};
+}
+
+inline oah::key::Decoded Key(OAHMap::iterator it) {
+  return OAHMap::DecodeKey(*it);
+}
+
+// Current value from either iterator type; valid until the field is modified or removed.
+inline std::string_view Value(StringMap::iterator it) {
+  sds s = it->second;
+  return {s, sdslen(s)};
+}
+
+inline std::string_view Value(OAHMap::iterator it) {
+  return (*it).Value();
+}
 
 }  // namespace dfly

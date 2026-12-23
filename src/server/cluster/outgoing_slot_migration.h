@@ -33,6 +33,11 @@ class OutgoingMigration : private ProtocolClient {
   // with retry is not done here - it is owned by OnAttemptError(), the exec_st_ error handler.
   void Finish(const GenericError& error = {}) ABSL_LOCKS_EXCLUDED(state_mu_);
 
+  // A pause takes effect when the target refuses INIT.
+  void SetPaused(bool paused) {
+    paused_ = paused;
+  }
+
   MigrationState GetState() const ABSL_LOCKS_EXCLUDED(state_mu_);
 
   const std::string& GetHostIp() const {
@@ -62,7 +67,7 @@ class OutgoingMigration : private ProtocolClient {
   }
 
   void SetLastError(dfly::GenericError err) ABSL_LOCKS_EXCLUDED(error_mu_) {
-    if (!err)
+    if (!err || err.IsExplicitCancellation())
       return;
     errors_count_.fetch_add(1, std::memory_order_relaxed);
     util::fb2::LockGuard lk(error_mu_);
@@ -116,6 +121,7 @@ class OutgoingMigration : private ProtocolClient {
 
   mutable util::fb2::Mutex state_mu_;
   MigrationState state_ ABSL_GUARDED_BY(state_mu_) = MigrationState::C_CONNECTING;
+  std::atomic_bool paused_;
 
   boost::intrusive_ptr<Transaction> tx_;
 

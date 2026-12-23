@@ -20,6 +20,7 @@
 #include "base/flags.h"
 #include "core/detail/listpack_wrap.h"
 #include "core/json/path.h"
+#include "core/oah_map.h"
 #include "core/overloaded.h"
 #include "core/search/search.h"
 #include "core/search/vector_utils.h"
@@ -40,10 +41,6 @@ namespace dfly {
 using namespace std;
 
 namespace {
-
-string_view SdsToSafeSv(sds str) {
-  return str != nullptr ? string_view{str, sdslen(str)} : ""sv;
-}
 
 // Encodes one JSON number `v` into `dst` at the native width of dtype DT. Returns false if the
 // value is out of range for an integer dtype. DT is a compile-time constant, so the per-dtype
@@ -202,7 +199,7 @@ StringMapAccessor::~StringMapAccessor() {
   // underlying StringMap.  If all fields expired during our lifetime,
   // delete the now-empty hash so a later SAVE does not skip it with an ERROR
   // for empty OBJ_HASH in rdb_save.cc.
-  if (cleanup_key_.empty() || !hset_ || !hset_->Empty())
+  if (cleanup_key_.empty() || !hset_ || !VisitMap(hset_, [](auto* map) { return map->Empty(); }))
     return;
 
   auto& db_slice = db_cntx_.ns->GetDbSlice(EngineShard::tlocal()->shard_id());
@@ -211,14 +208,20 @@ StringMapAccessor::~StringMapAccessor() {
 
 std::optional<BaseAccessor::StringList> StringMapAccessor::GetStrings(
     string_view active_field) const {
-  auto it = hset_->Find(active_field);
-  return it != hset_->end() ? StringList{SdsToSafeSv(it->second)} : StringList{};
+  return VisitMap(hset_, [active_field](auto* map) {
+    auto it = map->Find(active_field);
+    return it != map->end() ? StringList{Value(it)} : StringList{};
+  });
 }
 
 SearchDocData StringMapAccessor::SerializeAll() const {
   SearchDocData out{};
-  for (const auto& [kptr, vptr] : *hset_)
-    out[SdsToSafeSv(kptr)] = string{SdsToSafeSv(vptr)};
+  VisitMap(hset_, [&out](auto* map) {
+    for (auto it = map->begin(); it != map->end(); ++it) {
+      auto field = Key(it);
+      out[GetKeyView(field)] = string{Value(it)};
+    }
+  });
   return out;
 }
 

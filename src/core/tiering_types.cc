@@ -57,7 +57,7 @@ auto FragmentRef::GetDescr(const CompactValue* pv) -> SerializationDescr {
       if (!pv->HasAllocated())
         return {};
       auto strs = pv->GetRawString();
-      return {strs, CompactObj::ExternalRep::STRING};
+      return {strs, CompactObj::ExternalRep::STRING, pv->GetTieringHint()};
     }
     case OBJ_HASH: {
       if (pv->Encoding() == kEncodingListPack) {

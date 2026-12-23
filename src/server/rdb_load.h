@@ -7,6 +7,7 @@
 #include <functional>
 #include <source_location>
 #include <system_error>
+#include <tuple>
 
 extern "C" {
 #include "redis/rdb.h"
@@ -228,6 +229,7 @@ class RdbLoaderBase {
     bool append = false;          // Append chunk to existing object
     bool finalize = false;        // Last portion of chunked stream, finalize object
     bool deep_integrity = false;  // Validate every entry (untrusted RESTORE input)
+    uint64_t now_ms = 0;          // Clock for member expiry; 0 means wall clock
   };
 
   class OpaqueObjLoader;
@@ -455,6 +457,7 @@ class RdbLoader : protected RdbLoaderBase {
     bool is_sticky = false;
     bool has_mc_flags = false;
     uint32_t mc_flags = 0;
+    uint32_t stream_id = 0;
 
     LoadConfig load_config;
 
@@ -547,6 +550,9 @@ class RdbLoader : protected RdbLoaderBase {
   ScriptMgr* script_mgr_;
   std::vector<ItemsBuf> shard_buf_;
 
+  // Per shard: sets/hashes skipped because all their members expired.
+  std::vector<size_t> expired_skipped_;
+
   size_t keys_loaded_ = 0;
   double load_time_ = 0;
 
@@ -569,10 +575,8 @@ class RdbLoader : protected RdbLoaderBase {
   // A free pool of allocated unused items.
   base::MPSCIntrusiveQueue<Item> item_queue_;
 
-  // Map of currently chunked big values, keyed by (db index, key) to avoid
-  // collisions when the same key name exists in different databases, and we
-  // receive chunked data from >1 db with the same key name
-  using ChunkedKey = std::pair<DbIndex, std::string>;
+  // Key chunked values by database, key, and tagged stream.
+  using ChunkedKey = std::tuple<DbIndex, std::string, uint32_t>;
   std::unordered_map<ChunkedKey, std::unique_ptr<PrimeValue>, absl::Hash<ChunkedKey>> now_chunked_;
   base::SpinLock now_chunked_mu_;  // guards now_chunked_
 

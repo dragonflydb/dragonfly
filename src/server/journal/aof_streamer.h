@@ -113,6 +113,9 @@ class AofStreamer : public journal::JournalConsumerInterface {
   // fdatasyncs of the writers already retired, so the counters never go back.
   AofFsyncStats prev_fsync_;
 
+  // Retired writers whose write or fdatasync failed.
+  uint32_t prev_write_failures_ = 0;
+
   // Total time the shard was blocked by backpressure.
   uint64_t throttle_usec_ = 0;
 
@@ -166,15 +169,6 @@ class AofStreamer : public journal::JournalConsumerInterface {
     return {};
   }
 };
-
-// No-ops: checkpoints need --aof, rejected at startup.
-inline std::error_code AofSyncDir(const std::string& dir) {
-  return {};
-}
-
-inline std::error_code AofSyncFile(const std::string& path) {
-  return {};
-}
 
 #endif  // __linux__
 

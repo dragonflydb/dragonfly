@@ -147,6 +147,9 @@ struct Metrics {
   // True while any snapshot save runs: BGSAVE, SAVE, scheduled or shutdown save.
   bool save_in_progress = false;
 
+  // AOF checkpoints failed since startup. Set by ServerFamily, not merged.
+  uint32_t aof_checkpoint_failures = 0;
+
   absl::flat_hash_map<std::string, hdr_histogram*> cmd_latency_map;
 
   InternedStringStats interned_string_stats;
@@ -155,8 +158,8 @@ struct Metrics {
 
   TypeAttributedMemory type_attributed_memory_bytes{};
 
-  // With --aof, each shard's AOF stats, as (shard id, stats); GetMetrics() sorts them by shard.
-  std::vector<std::pair<ShardId, AofStats>> aof_stats;
+  // With --aof, the AOF stats summed over shards.
+  AofStats aof_stats;
 
   void InitFromThread(Namespace* ns, const CommandRegistry* registry, unsigned proactor_index,
                       const MetricsCollectOpts& opts, DflyCmd* dfly_cmd);

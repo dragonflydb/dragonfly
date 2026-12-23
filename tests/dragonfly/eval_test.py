@@ -296,31 +296,6 @@ async def test_one_interpreter(async_client: aioredis.Redis):
         await asyncio.gather(*(tm + ts))
 
 
-"""
-Tests migrate/close interaction for the connection
-Reproduces #2569
-"""
-
-
-@dfly_args({"proactor_threads": "4", "pipeline_squash": 0})
-async def test_migrate_close_connection(async_client: aioredis.Redis, df_server: DflyInstance):
-    sha = await async_client.script_load("return redis.call('GET', KEYS[1])")
-
-    async def run():
-        reader, writer = await asyncio.open_connection("localhost", df_server.port)
-
-        # write a EVALSHA that will ask for migration (75% it's on the wrong shard)
-        writer.write((f"EVALSHA {sha} 1 a\r\n").encode())
-        await writer.drain()
-
-        # disconnect the client connection
-        writer.close()
-        await writer.wait_closed()
-
-    tasks = [asyncio.create_task(run()) for _ in range(50)]
-    await asyncio.gather(*tasks)
-
-
 @pytest.mark.opt_only
 @dfly_args({"proactor_threads": 4, "interpreter_per_thread": 4, "lua_mem_gc_threshold": 60000000})
 async def test_fill_memory_gc(async_client: aioredis.Redis):
@@ -461,7 +436,7 @@ async def test_lua_schedule_during_bgsave(df_factory: DflyInstanceFactory):
 
     script = "redis.call('SET', KEYS[1], ARGV[1]); return 1"
 
-    # Warm up all connections so each migrates to its assigned shard thread.
+    # Warm up all connections.
     for c in eval_clients:
         await c.eval(script, 1, "warmup", "v")
 

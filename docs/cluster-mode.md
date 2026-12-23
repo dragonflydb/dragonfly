@@ -218,6 +218,7 @@ need the state to redirect clients via `-MOVED` and to participate in migration 
 | `migrations[]` | array | no | Outgoing slot migrations from this master. |
 | `migrations[].node_id`, `.ip`, `.port` | | yes | The **target** master node. Port is the target's admin port. |
 | `migrations[].slot_ranges` | | yes | Non-empty; must lie entirely inside this shard's `slot_ranges`. |
+| `migrations[].paused` | bool | no | Pause an unfinished migration (§6.5). Omitted or `null` means `false`. |
 
 ### 4.2 Validation
 
@@ -251,8 +252,7 @@ A new config replaces the previous one atomically on each receiving node:
    that scans the local data and removes entries belonging to those slots. On the
    source side, migrated keys are permanently erased once the closing config takes
    their slots away.
-5. Start a migration fiber per newly added migration entry, and stop the fiber for
-   each removed entry.
+5. Start new migrations, stop removed ones and apply changes to `paused` (§6.5).
 
 These steps are local to the receiving node; cross-node consistency is the cluster
 manager's responsibility. The manager must apply a new config to every node before
@@ -348,6 +348,10 @@ In real cluster mode (`--cluster_mode=yes`):
 - Multi-key commands and `MULTI/EXEC` blocks that span multiple slots return
   `-CROSSSLOT`. Lua scripts that touch multiple slots are likewise rejected (global-lock
   Lua scripts are not supported in cluster mode).
+- `SORT` and `SORT_RO` reject a `BY` pattern containing `*` and any `GET` pattern other
+  than `#`, unless all keys the pattern forms are in the sorted key's slot: a hash tag
+  must precede the first `*`, `?`, `[` or `\` (a pattern without them is hashed whole),
+  e.g. `SORT {u}ids BY {u}w_* GET {u}o_*->name`.
 
 `--cluster_mode=emulated` exposes the cluster commands on a single node that owns all
 16384 slots. In emulated mode `DFLYCLUSTER` is not available, global pub/sub still
@@ -424,13 +428,14 @@ Each migration — source and target — moves through the following state machi
 | `C_ERROR` | A transient failure (peer disconnect, INIT rejected, ACK timeout). After a 500 ms wait the migration rewinds to `C_CONNECTING` and starts the sequence over. | Same — recoverable. The source's next INIT reuses the existing migration object on the target. |
 | `C_FINISHED` | The ACK round-trip succeeded; the source has dropped the migrated slots from its local ownership. **Terminal.** | The ACK round-trip succeeded; the target has added the migrated slots to its local ownership. **Terminal.** |
 | `C_FATAL` | Reached directly from `C_CONNECTING` when an INIT reply reports the target is out of memory, or from `C_SYNC` when an ACK reply reports the same. The retry loop exits. **Terminal.** | Reached from `C_SYNC` when applying a streamed command returns out-of-memory. The partially migrated keys are flushed. **Terminal.** |
+| `C_PAUSED` | Keeps serving the slots and stops retrying until resumed. | Stops the flows, keeps partial data and rejects INIT, FLOW and ACK with `MIGRATION_PAUSED`. |
 
 There is no exit from `C_FATAL` or `C_FINISHED`. Recovering from `C_FATAL` requires
 the cluster manager to remove the migration entry, address the memory shortage, and
 add a fresh migration entry in a later config.
 
 `DFLYCLUSTER SLOT-MIGRATION-STATUS` exposes these states as the strings
-`CONNECTING | SYNC | ERROR | FINISHED | FATAL`, alongside the direction (`in` /
+`CONNECTING | SYNC | ERROR | FINISHED | FATAL | PAUSED`, alongside the direction (`in` /
 `out`), the peer id, the count of migrated keys so far, the last error message, and
 the slot ranges the migration covers (e.g. `[4096, 8191]`). The key count is a live,
 recomputed-on-every-call count of the local shard's keys for those slots while the
@@ -453,7 +458,7 @@ walks the following sequence:
    2000).
 2. **INIT.** Send `DFLYMIGRATE INIT <source_id> <num_flows> <slot_start> <slot_end> ...`
    on that connection, where `<num_flows>` is the source's thread-shard count. The
-   target replies `+OK` once it has registered the migration. Two error replies are
+   target replies `+OK` once it has registered the migration. Three error replies are
    special:
    - `INCOMING_MIGRATION_OOM` — the target is out of memory. The source transitions
      to `C_FATAL` and stops retrying.
@@ -461,6 +466,8 @@ walks the following sequence:
      config. The source sleeps 500 ms and retries; if the situation persists for 30 s
      the source surfaces an error so the operator notices a cluster-manager
      misordering.
+   - `MIGRATION_PAUSED` — the source enters `C_PAUSED` if its own config also requests
+     a pause. Otherwise it retries after 500 ms.
 3. **Per-shard FLOW.** On every source thread-shard, open a fresh connection and send
    `DFLYMIGRATE FLOW <source_id> <shard_id>`. The target replies `+OK`, detaches the
    socket from its normal command dispatch loop, and hands it to a flow consumer
@@ -472,14 +479,16 @@ walks the following sequence:
    are appended to the same socket so the target sees a single, ordered stream per
    shard.
 5. **Finalization.** Starting at `attempt = 1`, the source pauses non-admin client
-   traffic node-wide, marks the end of each flow's journal with an `LSN(attempt)`
+   writes node-wide, marks the end of each flow's journal with an `LSN(attempt)`
    opcode, then sends `DFLYMIGRATE ACK <source_id> <attempt>` and waits up to
    `--migration_finalization_timeout_ms` (default 30000) for the reply. The target's
    reply on success is the integer attempt number echoed back (RESP `:<attempt>`);
    the source only treats the attempt as succeeded when the echoed value equals the
    attempt it sent. If any flow has not yet quiesced at exactly that `LSN`, the
    target echoes a stale attempt and the source increments its counter, re-pauses,
-   and retries.
+   and retries. Entries journaled after the marker (reads still delete hashes and sets
+   whose last member expired) are dropped until the attempt fails; the target expires
+   those members itself.
 6. **C_FINISHED.** On a successful ACK, the source drops the migrated slots from its
    local ownership immediately. From that moment its routing logic redirects clients
    for those slots to the target (the migration entry in the local config provides
@@ -500,9 +509,10 @@ node id, with one independent consumer per source thread-shard:
 - **On FLOW.** Validate the source id, route the socket to the matching shard
   consumer, and reply `+OK`. The consumer takes over the socket and decodes the
   stream into commands that it executes against the target's local data, just like
-  any other command. During SYNC the migrating slots are **not** yet in the target's
-  owned-slot set, so client traffic for those slots is still redirected back to the
-  source.
+  any other command but without ACL checks; a non-write command such as `ACL`,
+  `CONFIG` or `EVAL` fails the migration. During SYNC the migrating slots are **not**
+  yet in the target's owned-slot set, so client traffic for those slots is still
+  redirected back to the source.
 - **Throttling.** When `--slot_migration_throttle_us > 0`, the consumer sleeps that
   many microseconds for every 100 µs of accumulated processing time, capping the CPU
   share that migration takes from foreground traffic.
@@ -529,6 +539,9 @@ to a migrated slot landing in this gap would be accepted by the source, journale
 its replicas, and then erased by the source's slot-flush on the closing config. The
 cluster manager hides this by not promoting any client-facing endpoint change until
 both sides report `FINISHED`.
+
+The source does not pause reads during finalization, so until it drops the slots, a
+read of a migrating slot may miss a write the target has already accepted.
 
 The closing `DFLYCLUSTER CONFIG` is still required after a successful ACK. Its job
 is to (a) inform replicas and any third-party nodes of the new ownership, and (b)
@@ -566,6 +579,24 @@ is the master's job — and it does not run its own slot deletion sweep. Slot-fl
 effects reach a replica through the master's normal replication stream, when the
 master writes a `DFLYCLUSTER FLUSHSLOTS` journal entry after slots leave its
 ownership (§5.3).
+
+### 6.5 Pausing and cancelling a migration
+
+Set `"paused": true` on the migration entry and push the config to all nodes.
+The source keeps streaming until the target refuses the migration. If the ACK
+succeeded first, the migration stays `FINISHED`.
+
+To cancel safely, poll `DFLYCLUSTER SLOT-MIGRATION-STATUS` before removing the entry.
+Use the result to assign the slots in the closing config.
+
+- If either node reports `PAUSED`, keep the slots on the source. The target deletes
+  its partial copy of slots it does not own.
+- If the **source** reports `FINISHED`, assign the slots to the target. The target's
+  `FINISHED` alone is insufficient because the ACK reply may have been lost.
+
+To resume, clear `paused` on all nodes. Updating the target first avoids rejected
+retries. The next INIT discards partial data and starts a fresh snapshot including
+writes made during the pause. Older nodes ignore the flag.
 
 ## 7. Failure Modes
 

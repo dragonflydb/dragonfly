@@ -15,7 +15,8 @@ using namespace facade;
 
 namespace dfly {
 
-MultiShardExecution::MultiShardExecution(uint32_t num_flows) : flows_(num_flows) {
+MultiShardExecution::MultiShardExecution(uint32_t num_flows)
+    : flows_(num_flows), initial_flows_(num_flows) {
 }
 
 #define RETURN_ON_CANCELED()  \
@@ -62,6 +63,7 @@ MultiShardExecution::Status MultiShardExecution::Execute(TxId txid,
   // The first flow to see the round complete runs it. Under the lock, so the others cannot pass
   // before it finished.
   round_result_ = apply() ? Status::kOk : Status::kFailed;
+  ran_without_all_flows_ |= flows_ < initial_flows_;
   arrived_ = 0;
   ++generation_;
   cv_.notify_all();

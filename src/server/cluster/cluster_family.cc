@@ -155,7 +155,8 @@ ClusterShardInfo ClusterFamily::GetEmulatedShardInfo(ConnectionContext* cntx) co
     info.master = {AnnouncedNodeInfo(cntx->conn(), id_), NodeHealth::ONLINE};
 
     if (cntx->conn()->IsPrivileged() || !absl::GetFlag(FLAGS_managed_service_info)) {
-      for (const auto& replica : server_family_->GetDflyCmd()->GetReplicasRoleInfo()) {
+      for (const auto& replica :
+           server_family_->GetDflyCmd()->GetReplicasRoleInfo(/*include_lag=*/false)) {
         info.replicas.push_back({{.id = replica.id,
                                   .ip = replica.address,
                                   .port = static_cast<uint16_t>(replica.listening_port)},
@@ -594,6 +595,9 @@ void ClusterFamily::DflyClusterConfig(CmdArgParser parser, CommandContext* cmd_c
           disable_slots.Merge(m->GetSlots());
         }
       }
+
+      // Drop the errors of the migrations removed above
+      CacheErrorCountsLocked();
     }
 
     new_config = new_config->CloneWithChanges(enable_slots, disable_slots);
@@ -794,9 +798,29 @@ void ClusterFamily::StartNewSlotMigrations(const ClusterConfig& new_config,
 
   for (auto& m : in_migrations) {
     auto migration = make_shared<IncomingSlotMigration>(m.node_info.id, &server_family_->service(),
-                                                        m.slot_ranges);
+                                                        m.slot_ranges, m.paused);
     incoming_migrations_jobs_.emplace_back(migration);
   }
+
+  // Apply pause changes, which don't make a migration new
+  for (const auto& m : new_config.GetOutgoingMigrations()) {
+    auto it = rng::find_if(outgoing_migration_jobs_, [&](const auto& job) {
+      return job->GetMigrationInfo().node_info.id == m.node_info.id;
+    });
+    if (it != outgoing_migration_jobs_.end())
+      (*it)->SetPaused(m.paused);
+  }
+  for (const auto& m : new_config.GetIncomingMigrations()) {
+    auto it =
+        rng::find(incoming_migrations_jobs_, m.node_info.id, &IncomingSlotMigration::GetSourceID);
+
+    // TODO: SetPaused() waits for state_mu_, which Stop() holds while waiting for the flows (up to
+    // migration_finalization_timeout_ms), so a concurrent re-INIT blocks this config and other
+    // migration_mu_ users.
+    if (it != incoming_migrations_jobs_.end())
+      (*it)->SetPaused(m.paused);
+  }
+  CacheErrorCountsLocked();
 }
 
 static string_view StateToStr(MigrationState state) {
@@ -811,6 +835,8 @@ static string_view StateToStr(MigrationState state) {
       return "FINISHED"sv;
     case MigrationState::C_FATAL:
       return "FATAL"sv;
+    case MigrationState::C_PAUSED:
+      return "PAUSED"sv;
   }
   DCHECK(false) << "Unknown State value " << static_cast<underlying_type_t<MigrationState>>(state);
   return "UNDEFINED_STATE"sv;
@@ -818,6 +844,7 @@ static string_view StateToStr(MigrationState state) {
 
 void ClusterFamily::DflySlotMigrationStatus(CmdArgParser parser, CommandContext* cmd_cntx) {
   util::fb2::LockGuard lk(migration_mu_);
+  CacheErrorCountsLocked();
 
   string_view node_id;
   if (parser.HasNext()) {
@@ -952,6 +979,8 @@ SlotRanges RemoveIncomingMigrationImpl(std::vector<std::shared_ptr<IncomingSlotM
   std::shared_ptr<IncomingSlotMigration> migration = *it;
 
   // Compute non-owned migration slots that need flushing.
+  // TODO (existing issue): use the ownership of the new config. Current() may not yet own the
+  // assigned slots.
   SlotSet migration_slots(migration->GetSlots());
   SlotSet removed = migration_slots.GetRemovedSlots(ClusterConfig::Current()->GetOwnedSlots());
 
@@ -1016,6 +1045,13 @@ void ClusterFamily::InitMigration(CmdArgParser parser, CommandContext* cmd_cntx)
     return cmd_cntx->SendSimpleString(kUnknownMigration);
   }
 
+  const auto paused_err = absl::StrCat("-", kMigrationPaused);
+  if (migration->GetState() == MigrationState::C_PAUSED) {
+    return cmd_cntx->SendError(paused_err);
+  }
+
+  // TODO (existing issue): a stale INIT can flush the slots after a concurrent removal (and now
+  // pause), because Stop() doesn't wait for readers that outlive its timeout.
   if (migration->GetState() != MigrationState::C_CONNECTING) {
     migration->Stop();
     auto slots = migration->GetSlots();
@@ -1033,7 +1069,9 @@ void ClusterFamily::InitMigration(CmdArgParser parser, CommandContext* cmd_cntx)
     return cmd_cntx->SendError(absl::StrCat("-", kIncomingMigrationOOM));
   }
 
-  migration->Init(flows_num);
+  if (migration->Init(flows_num) == MigrationState::C_PAUSED) {
+    return cmd_cntx->SendError(paused_err);
+  }
 
   return cmd_cntx->SendOk();
 }
@@ -1058,6 +1096,10 @@ void ClusterFamily::DflyMigrateFlow(CmdArgParser parser, CommandContext* cmd_cnt
     return cmd_cntx->SendError(kIdNotFound);
   }
 
+  if (migration->GetState() == MigrationState::C_PAUSED) {
+    return cmd_cntx->SendError(absl::StrCat("-", kMigrationPaused));
+  }
+
   auto* conn_cntx = cmd_cntx->server_conn_cntx();
   conn_cntx->slot_migration_conn = true;
   DCHECK(conn_cntx->sync_dispatch);
@@ -1077,6 +1119,7 @@ void ClusterFamily::DflyMigrateFlow(CmdArgParser parser, CommandContext* cmd_cnt
     }
   }
 
+  // TODO (existing issue): call MarkForClose() so the rest of the stream isn't parsed as commands.
   migration->StartFlow(shard_id, conn_cntx->conn()->socket());
 }
 
@@ -1086,6 +1129,7 @@ void ClusterFamily::ApplyMigrationSlotRangeToConfig(std::string_view node_id,
           << node_id;
   util::fb2::LockGuard gu(set_config_mu);
   util::fb2::LockGuard lk(migration_mu_);
+  CacheErrorCountsLocked();
 
   bool is_migration_valid = false;
   if (is_incoming) {
@@ -1155,8 +1199,12 @@ void ClusterFamily::DflyMigrateAck(CmdArgParser parser, CommandContext* cmd_cntx
   if (!migration)
     return cmd_cntx->SendError(kIdNotFound);
 
+  // TODO (existing issue): ACK must yield so a FLOW on the same thread can read the new LSN.
   if (!migration->Join(attempt)) {
-    if (migration->GetState() == MigrationState::C_FATAL) {
+    auto state = migration->GetState();
+    if (state == MigrationState::C_PAUSED) {
+      return cmd_cntx->SendError(absl::StrCat("-", kMigrationPaused));
+    } else if (state == MigrationState::C_FATAL) {
       return cmd_cntx->SendError(absl::StrCat("-", kIncomingMigrationOOM));
     } else {
       return cmd_cntx->SendError("Join timeout happened");
@@ -1177,8 +1225,17 @@ void ClusterFamily::PauseAllIncomingMigrations(bool pause) {
 }
 
 size_t ClusterFamily::MigrationsErrorsCount() const {
-  util::fb2::LockGuard lk(migration_mu_);
+  // INFO must not block on migration_mu_, which can be held for long (e.g. Stop() waits for
+  // flows), so return the last computed value if the lock is busy.
+  if (!migration_mu_.try_lock())
+    return migration_errors_count_.load(std::memory_order_relaxed);
 
+  size_t error_num = CacheErrorCountsLocked();
+  migration_mu_.unlock();
+  return error_num;
+}
+
+size_t ClusterFamily::CacheErrorCountsLocked() const {
   size_t error_num = 0;
 
   for (const auto& mj : incoming_migrations_jobs_) {
@@ -1189,6 +1246,7 @@ size_t ClusterFamily::MigrationsErrorsCount() const {
     error_num += mj->GetErrorsCount();
   }
 
+  migration_errors_count_.store(error_num, std::memory_order_relaxed);
   return error_num;
 }
 

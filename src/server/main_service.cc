@@ -631,11 +631,9 @@ string ConnectionLogContext(const facade::Connection* conn) {
   return absl::StrCat("(", conn->RemoteEndpointStr(), ")");
 }
 
-string FailedCommandToString(const CommandId& cid, const facade::ParsedArgs& args,
-                             std::string_view reason) {
+string CommandToString(const CommandId& cid, const facade::ParsedArgs& args) {
   constexpr size_t kMaxArgCount = 31;
   constexpr size_t kMaxArgLength = 128;
-  constexpr size_t kMaxReasonLength = 256;
 
   string result;
   absl::StrAppend(&result, " ", cid.name());
@@ -666,10 +664,17 @@ string FailedCommandToString(const CommandId& cid, const facade::ParsedArgs& arg
     }
   }
 
+  return result;
+}
+
+string FailedCommandToString(const CommandId& cid, const facade::ParsedArgs& args,
+                             std::string_view reason) {
+  constexpr size_t kMaxReasonLength = 256;
+  string result = CommandToString(cid, args);
   // Lua error messages for EVAL can contain user-supplied data (PII).
   // "Error running script (call to <sha>): <lua_error>" — strip everything after "): ".
   string_view safe_reason = reason.substr(0, kMaxReasonLength);
-  if (is_eval && absl::StartsWith(reason, "Error running script (call to ")) {
+  if (cid.IsEvalGroup() && absl::StartsWith(reason, "Error running script (call to ")) {
     auto sep = reason.find("): ");
     if (sep != string_view::npos)
       safe_reason = reason.substr(0, sep + 1);
@@ -754,9 +759,7 @@ OpResult<void> OpTrackKeys(const OpArgs slice_args, const facade::Connection::We
   DVLOG(2) << "Start tracking keys for client ID: " << conn_ref.GetClientId();
 
   // TODO: There is a bug here that we track all arguments instead of tracking only keys.
-  auto& db_slice = slice_args.GetDbSlice();
-  for (auto key : args)
-    db_slice.TrackKey(conn_ref, key);
+  slice_args.GetDbSlice().TrackKeys(conn_ref, args);
 
   return OpStatus::OK;
 }
@@ -788,13 +791,17 @@ void TrackIfNeeded(CommandContext* cmd_cntx) {
   }
 }
 
+// Whether CLIENT PAUSE WRITE holds the command. PUBLISH and writable EVAL/EVALSHA (not the *_RO
+// variants) count as writes, though they are not journaled.
+bool IsPauseWrite(const CommandId* cid) {
+  return cid->IsJournaled() || cid->IsPublish() || (cid->IsEvalGroup() && !cid->IsReadOnly());
+}
+
 // Blocks the command while CLIENT PAUSE holds it. Returns true if a pause was active.
 bool PauseConnection(const CommandId* cid, bool is_privileged, ConnectionContext* dfly_cntx) {
   auto& etl = *ServerState::tlocal();
   if (etl.IsPaused() && !is_privileged) {
-    bool is_write = cid->IsJournaled();
-    // PUBLISH and writable EVAL/EVALSHA (not the *_RO variants) count as writes here.
-    is_write |= cid->IsPublish() || (cid->IsEvalGroup() && !cid->IsReadOnly());
+    bool is_write = IsPauseWrite(cid);
     is_write |= cid->IsExec() && dfly_cntx->conn_state.exec_info.is_write;
 
     dfly_cntx->paused = true;
@@ -866,7 +873,7 @@ void StoreInMultiBlock(ConnectionContext* dfly_cntx, const CommandId* cid,
   }
 
   exec_info.stored_cmd_bytes += exec_info.body.back().UsedMemory();
-  exec_info.is_write |= cid->IsJournaled();
+  exec_info.is_write |= IsPauseWrite(cid);
   ServerState::tlocal()->stats.stored_cmd_bytes += exec_info.GetStoredCmdBytes() - old_size;
 }
 
@@ -1072,6 +1079,10 @@ void Service::Init(util::AcceptServer* acceptor, std::vector<facade::Listener*> 
   config_registry.RegisterMutable("table_growth_margin");
   config_registry.RegisterMutable("tcp_keepalive");
   config_registry.RegisterMutable("timeout");
+  config_registry.RegisterMutable("tracking_table_max_keys", [](const absl::CommandLineFlag& flag) {
+    auto res = flag.TryGet<int64_t>();
+    return res.has_value() && *res >= -1;
+  });
   config_registry.RegisterMutable("send_timeout");
   config_registry.RegisterMutable("managed_service_info");
 #ifdef WITH_SEARCH
@@ -1332,7 +1343,8 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
   // If there is no connection owner, it means the command it being called
   // from another command or used internally, therefore is always permitted.
   if (dfly_cntx.conn() != nullptr && !dfly_cntx.conn()->IsPrivileged() && cid.IsRestricted()) {
-    VLOG(1) << "Non-admin attempt to execute " << cid.name() << " " << tail_args << " "
+    VLOG(1) << "Non-admin attempt to execute"
+            << FailedCommandToString(cid, tail_args, "restricted command (admin only)") << " "
             << ConnectionLogContext(dfly_cntx.conn());
     return ErrorReply{"Cannot execute restricted command (admin only)", kRestrictDenied};
   }
@@ -1353,9 +1365,11 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
     case GlobalState::TAKEN_OVER:
       // Only PING, admin commands, and all commands via admin connections are allowed
       // we prohibit even read commands, because read commands running in pipeline can take a while
-      // to send all data to a client which leads to fail in takeover
-      allowed_by_state =
-          dfly_cntx.conn()->IsPrivileged() || (cid.opt_mask() & CO::ADMIN) || cid.name() == "PING";
+      // to send all data to a client which leads to fail in takeover.
+      // Replayed commands have no connection and are rejected as well, so an incoming slot
+      // migration fails instead of writing data that the new master never receives.
+      allowed_by_state = (dfly_cntx.conn() && dfly_cntx.conn()->IsPrivileged()) ||
+                         (cid.opt_mask() & CO::ADMIN) || cid.name() == "PING";
       break;
     default:
       break;
@@ -1409,6 +1423,13 @@ std::optional<ErrorReply> Service::VerifyCommandState(const CommandId& cid,
 
   if (!etl.is_master && is_write_cmd && !dfly_cntx.is_replicating)
     return ErrorReply{"-READONLY You can't write against a read only replica."};
+
+  // A master restarted after a crash during a full sync: its AOF logs nothing until a new base
+  // commits, so a write would be lost on the next restart.
+  if (etl.aof_rebasing && is_write_cmd && !dfly_cntx.is_replicating)
+    return ErrorReply{
+        "-MISCONF AOF is rebasing and does not log writes: send REPLICAOF to resync, or REPLICAOF "
+        "NO ONE to take a new base"};
 
   if (multi_active) {
     if (cmd_name == "WATCH" || cmd_name == "FLUSHALL" || cmd_name == "FLUSHDB" ||
@@ -1534,7 +1555,7 @@ DispatchResult Service::DispatchCommand(
     if (VLOG_IS_ON(2)) {
       bool under_script = bool(dfly_cntx->conn_state.script_info);
       LOG(INFO) << "Got (" << conn->GetClientId() << "): " << (under_script ? "LUA " : "")
-                << cid->name() << " " << args_no_cmd
+                << CommandToString(*cid, args_no_cmd)
                 << " in dbid=" << dfly_cntx->conn_state.db_index;
     }
 
@@ -1608,7 +1629,8 @@ DispatchResult Service::DispatchCommand(
 
   if ((res != DispatchResult::OK) && (res != DispatchResult::OOM)) {
     cmd_cntx->SendError("Internal Error");
-    dfly_cntx->conn()->MarkForClose();
+    if (auto* conn = dfly_cntx->conn(); conn /* replayed commands have no owner */)
+      conn->MarkForClose();
   }
 
   return res;
@@ -1656,7 +1678,8 @@ class ReplyGuard {
   }
 
   ~ReplyGuard() {
-    if (cmd_cntx_ && !cmd_cntx_->IsDeferredReply()) {
+    // A throwing handler is handled by the caller of InvokeCmd.
+    if (cmd_cntx_ && !cmd_cntx_->IsDeferredReply() && !std::uncaught_exceptions()) {
       auto* rb = cmd_cntx_->rb();
       DCHECK_GT(rb->RepliesRecorded(), replies_recorded_) << cid_name_ << " " << typeid(*rb).name();
     }
@@ -1696,13 +1719,13 @@ DispatchResult Service::InvokeCmd(const facade::ParsedArgs& tail_args, CommandCo
   TrackIfNeeded(cmd_cntx);
   auto* tx = cmd_cntx->tx();
 
-#ifndef NDEBUG
-  // Verifies that we reply to the client when needed.
-  ReplyGuard reply_guard(*cmd_cntx);
-#endif
   builder->ConsumeLastError();  // throw away last error
   DispatchResult res = DispatchResult::OK;
   try {
+#ifndef NDEBUG
+    // Verifies that we reply to the client when needed.
+    ReplyGuard reply_guard(*cmd_cntx);
+#endif
     cid->Invoke(tail_args, cmd_cntx);
   } catch (std::exception& e) {
     LOG(ERROR) << "Internal error, system probably unstable " << e.what();
@@ -1890,10 +1913,19 @@ bool RequirePrivilegedAuth() {
   return !GetFlag(FLAGS_admin_nopass);
 }
 
+// Whether a client connection that starts as the default user, with `cred`, must authenticate.
+static bool DefaultUserRequiresAuth(const acl::UserCredentials& cred) {
+  // External auth must gate connections even if the default user is nopass.
+  return acl::AuthValidator::IsEnabled() || !cred.nopass;
+}
+
 facade::ConnectionContext* Service::CreateContext(facade::Connection* owner) {
-  auto cred = user_registry_.GetCredentials("default");
-  ConnectionContext* res = new ConnectionContext{owner, std::move(cred)};
+  ConnectionContext* res = new ConnectionContext{owner, {}};
   res->ns = &namespaces->GetOrInsert("");
+
+  // Read last, in one snapshot: no yield until the caller installs the context, so ACL updates
+  // cannot miss it.
+  auto cred = user_registry_.GetCredentials("default");
 
   if (owner->socket()->IsUDS()) {
     res->req_auth = false;
@@ -1907,10 +1939,10 @@ facade::ConnectionContext* Service::CreateContext(facade::Connection* owner) {
       res->req_auth = false;
       res->authenticated = true;  // Automatically authenticated for Memcached protocol
     } else {
-      // External auth must gate connections even if the default user is nopass.
-      res->req_auth = acl::AuthValidator::IsEnabled() || !user_registry_.AuthUser("default", "");
+      res->req_auth = DefaultUserRequiresAuth(cred);
     }
   }
+  res->SetAclCredentials(std::move(cred));
 
   return res;
 }
@@ -1966,9 +1998,11 @@ void Service::Reset(CmdArgParser, CommandContext* cmd_cntx) {
 
   if (conn_state.subscribe_info) {
     if (!conn_state.subscribe_info->Channels().empty())
-      cntx->UnsubscribeAll(false, nullptr);
+      cntx->UnsubscribeAll(SubscriptionKind::kChannel, false, nullptr);
+    if (conn_state.subscribe_info && !conn_state.subscribe_info->ShardChannels().empty())
+      cntx->UnsubscribeAll(SubscriptionKind::kShardChannel, false, nullptr);
     if (conn_state.subscribe_info)
-      cntx->PUnsubscribeAll(false, nullptr);
+      cntx->UnsubscribeAll(SubscriptionKind::kPattern, false, nullptr);
   }
 
   DeactivateMonitoring(cntx);
@@ -1988,11 +2022,17 @@ void Service::Reset(CmdArgParser, CommandContext* cmd_cntx) {
 
   // Restore the default-user ACL identity, matching a freshly created connection.
   const auto* registry = ServerState::tlocal()->user_registry;
-  cntx->SetAclCredentials(registry->GetCredentials("default"));
   cntx->authed_username = "default";
   cntx->ns = &namespaces->GetOrInsert("");
+  auto cred = registry->GetCredentials("default");
   cntx->authenticated = false;
   cntx->auth_expires_at = std::chrono::steady_clock::time_point::max();
+
+  // Like Valkey, the default user's current password decides if the connection must authenticate.
+  const facade::Connection* owner = cntx->conn();
+  if (!owner->IsPrivileged() && !owner->socket()->IsUDS())
+    cntx->req_auth = DefaultUserRequiresAuth(cred);
+  cntx->SetAclCredentials(std::move(cred));
 
   rb->SendSimpleString("RESET");
 }
@@ -2316,6 +2356,56 @@ static bool CanRunSingleShardMulti(bool one_shard, Transaction::MultiMode multi_
   return one_shard && multi_mode == Transaction::LOCK_AHEAD;
 }
 
+bool Service::TryEvalDelex(const EvalArgs& args, CommandContext* cmd_cntx) {
+  // This script returns 0 on a GET mismatch and otherwise deletes the key and returns 1.
+  constexpr string_view kUnlockSha = "b65bebd12bc1a39c8be8c6403d3b774c2e8d5fdb";
+  auto* cntx = cmd_cntx->server_conn_cntx();
+  if (args.sha != kUnlockSha || args.num_keys != 1 || args.keys_args.size() != 2 ||
+      cntx->conn_state.exec_info.IsRunning() || cntx->conn_state.tracking_info_.IsTrackingOn())
+    return false;
+
+  string_view tail[] = {args.keys_args[0], "IFEQ", args.keys_args[1]};
+  ParsedArgs delex_args{facade::ArgSlice{tail}};
+  ParsedArgs key{facade::ArgSlice{tail, 1}};
+
+  // Fall back to Lua unless the script's own GET and DEL are allowed; DELEX does no more than
+  // they do. The script only needs DEL permission on a match, so a speculative check must not
+  // log an ACL denial.
+  acl::AclRulesView rules{cntx->acl_commands, cntx->keys, cntx->pub_sub, cntx->acl_db_idx};
+  auto allowed = [&](string_view name) {
+    const CommandId& cid = *registry_.Find(name);
+    return (cntx->skip_acl_validation || !acl::CheckCommand(rules, cntx->db_index(), cid, key)) &&
+           !VerifyCommandState(cid, key, *cntx);
+  };
+  if (!allowed("GET") || !allowed("DEL"))
+    return false;
+
+  const CommandId* delex = registry_.Find("DELEX");
+
+  // DELEX runs in its own single-hop transaction and journals DEL only on success.
+  // EVAL's transaction is never scheduled.
+  intrusive_ptr<Transaction> tx{new Transaction{delex}};
+  if (tx->InitByArgs(cntx->ns, cntx->db_index(), delex_args) != OpStatus::OK)
+    return false;
+
+  auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
+  CapturingReplyBuilder reply{ReplyMode::FULL, rb->GetRespVersion()};
+  CommandContext inner{&reply, cntx};
+  inner.SetupTx(delex, tx.get());
+  inner.SetTailArgs(delex_args);
+  if (InvokeCmd(delex_args, &inner) != DispatchResult::OK) {
+    cmd_cntx->SendError("Internal Error");
+    return true;
+  }
+
+  // A failed DELEX changes nothing, so Lua reruns the script and replies with its own error.
+  auto payload = reply.Take();
+  if (CapturingReplyBuilder::TryExtractError(payload))
+    return false;
+  CapturingReplyBuilder::Apply(std::move(payload), rb);
+  return true;
+}
+
 void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, bool read_only,
                            CommandContext* cmd_cntx) {
   const static size_t kShaSize = 40;
@@ -2331,6 +2421,9 @@ void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, 
   if (!params) {
     return cmd_cntx->SendError(facade::kScriptNotFound);
   }
+
+  if (!read_only && TryEvalDelex(eval_args, cmd_cntx))
+    return;
 
   if (!LoadScript(eval_args.sha, server_family_.script_mgr(), interpreter)) {
     return cmd_cntx->SendError(facade::kScriptNotFound);
@@ -2431,13 +2524,6 @@ void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, 
       conn_cntx->transaction = tx;
       return OpStatus::OK;
     });
-
-    // Migration only makes sense if there are distinct shards
-    if (sid.has_value() && *sid != ss->thread_index()) {
-      VLOG(2) << "Migrating connection " << conn_cntx->conn() << " from "
-              << ProactorBase::me()->GetPoolIndex() << " to " << real_sid;
-      conn_cntx->conn()->RequestAsyncMigration(shard_set->pool()->at(real_sid), false);
-    }
   } else {
     Transaction::MultiMode tx_mode = tx->GetMultiMode();
     bool scheduled = false;
@@ -2665,24 +2751,30 @@ void Service::Exec(CmdArgParser, CommandContext* cmd_cntx) {
     } else {
       DCHECK_EQ(cmd_cntx->cid(), exec_cid_);
 
+      // Like MultiCommandSquasher, reply to every queued command to fill the array.
       for (const auto& scmd : exec_info.body) {
+        OpStatus st = OpStatus::OK;
         if (scmd.Cid()->IsTransactional()) {
           cmd_cntx->tx()->MultiSwitchCmd(scmd.Cid());
-          OpStatus st =
-              cmd_cntx->tx()->InitByArgs(cntx->ns, cntx->conn_state.db_index, scmd.Args());
-          if (st != OpStatus::OK) {
-            cmd_cntx->SendError(st);
-            break;
-          }
+          st = cmd_cntx->tx()->InitByArgs(cntx->ns, cntx->conn_state.db_index, scmd.Args());
         }
 
-        // TODO: we will have to create a CommandContext per command if we want to support async
-        // execution inside exec.
-        cmd_cntx->UpdateCid(scmd.Cid());
-        cmd_cntx->SetTailArgs(scmd.Args());
-        auto invoke_res = InvokeCmd(scmd.Args(), cmd_cntx);
-        if ((invoke_res != DispatchResult::OK) ||
-            rb->GetError())  // checks for i/o error, not logical error.
+        if (st != OpStatus::OK) {
+          cmd_cntx->SendError(st);
+        } else {
+          // TODO: we will have to create a CommandContext per command if we want to support async
+          // execution inside exec.
+          cmd_cntx->UpdateCid(scmd.Cid());
+          cmd_cntx->SetTailArgs(scmd.Args());
+
+          // A handler that threw before replying would leave the array short.
+          size_t replies_before = rb->RepliesRecorded();
+          if (InvokeCmd(scmd.Args(), cmd_cntx) == DispatchResult::ERROR &&
+              rb->RepliesRecorded() == replies_before)
+            cmd_cntx->SendError("Internal Error");
+        }
+
+        if (rb->GetError())  // checks for i/o error, not logical error.
           break;
       }
       cmd_cntx->UpdateCid(exec_cid_);
@@ -2711,7 +2803,8 @@ void Service::Publish(CmdArgParser parser, CommandContext* cmd_cntx) {
   string_view channel = parser.Next();
   string_view messages[] = {parser.Next()};
 
-  cmd_cntx->SendLong(channel_store->SendMessages(channel, messages, sharded));
+  auto channel_set = sharded ? channel_store->ShardChannels() : channel_store->Channels();
+  cmd_cntx->SendLong(channel_set.SendMessages(channel, messages));
 }
 
 void Service::Subscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -2721,7 +2814,8 @@ void Service::Subscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
   auto* conn_cntx = cmd_cntx->server_conn_cntx();
-  conn_cntx->ChangeSubscription(true /*add*/, true /* reply*/, sharded, parser.UnparsedArgs(), rb);
+  auto kind = sharded ? SubscriptionKind::kShardChannel : SubscriptionKind::kChannel;
+  conn_cntx->ChangeSubscription(kind, true /*add*/, true /* reply*/, parser.UnparsedArgs(), rb);
 }
 
 void Service::Unsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -2731,11 +2825,12 @@ void Service::Unsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!sharded && IsClusterEnabled())
     return rb->SendError("UNSUBSCRIBE is not supported in cluster mode yet");
 
+  auto kind = sharded ? SubscriptionKind::kShardChannel : SubscriptionKind::kChannel;
   ParsedArgs channels = parser.UnparsedArgs();
   if (channels.empty()) {
-    conn_cntx->UnsubscribeAll(true, rb);
+    conn_cntx->UnsubscribeAll(kind, true, rb);
   } else {
-    conn_cntx->ChangeSubscription(false, true, sharded, channels, rb);
+    conn_cntx->ChangeSubscription(kind, false, true, channels, rb);
   }
 }
 
@@ -2745,7 +2840,8 @@ void Service::PSubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (IsClusterEnabled()) {
     return rb->SendError("PSUBSCRIBE is not supported in cluster mode yet");
   }
-  cmd_cntx->server_conn_cntx()->ChangePSubscription(true, true, parser.UnparsedArgs(), rb);
+  cmd_cntx->server_conn_cntx()->ChangeSubscription(SubscriptionKind::kPattern, true, true,
+                                                   parser.UnparsedArgs(), rb);
 }
 
 void Service::PUnsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -2756,9 +2852,9 @@ void Service::PUnsubscribe(CmdArgParser parser, CommandContext* cmd_cntx) {
   auto* conn_cntx = cmd_cntx->server_conn_cntx();
   ParsedArgs patterns = parser.UnparsedArgs();
   if (patterns.empty()) {
-    conn_cntx->PUnsubscribeAll(true, rb);
+    conn_cntx->UnsubscribeAll(SubscriptionKind::kPattern, true, rb);
   } else {
-    conn_cntx->ChangePSubscription(false, true, patterns, rb);
+    conn_cntx->ChangeSubscription(SubscriptionKind::kPattern, false, true, patterns, rb);
   }
 }
 
@@ -2775,9 +2871,10 @@ void Service::Function(CmdArgParser parser, CommandContext* cmd_cntx) {
   return cmd_cntx->SendError(err, kSyntaxErrType);
 }
 
-void Service::PubsubChannels(string_view pattern, SinkReplyBuilder* builder) {
+void Service::PubsubChannels(ChannelStore::ChannelSet channel_set, string_view pattern,
+                             SinkReplyBuilder* builder) {
   auto* rb = static_cast<RedisReplyBuilder*>(builder);
-  rb->SendBulkStrArr(channel_store->ListChannels(pattern));
+  rb->SendBulkStrArr(channel_set.ListChannels(pattern));
 }
 
 void Service::PubsubPatterns(SinkReplyBuilder* builder) {
@@ -2785,12 +2882,13 @@ void Service::PubsubPatterns(SinkReplyBuilder* builder) {
   builder->SendLong(pattern_count);
 }
 
-void Service::PubsubNumSub(ParsedArgs channels, SinkReplyBuilder* builder) {
+void Service::PubsubNumSub(ChannelStore::ChannelSet channel_set, ParsedArgs channels,
+                           SinkReplyBuilder* builder) {
   auto* rb = static_cast<RedisReplyBuilder*>(builder);
   rb->StartArray(channels.size() * 2);
   for (string_view channel : channels) {
     rb->SendBulkString(channel);
-    rb->SendLong(channel_store->FetchSubscribers(channel).size());
+    rb->SendLong(channel_set.NumSubscribers(channel));
   }
 }
 
@@ -2836,19 +2934,16 @@ void Service::Pubsub(CmdArgParser parser, CommandContext* cmd_cntx) {
     return;
   }
 
-  // Don't allow SHARD subcommands in non cluster mode
-  if (!IsClusterEnabledOrEmulated() && ((subcmd == "SHARDCHANNELS") || (subcmd == "SHARDNUMSUB"))) {
-    auto err = absl::StrCat("PUBSUB ", subcmd, " is not supported in non cluster mode");
-    return rb->SendError(err);
-  }
-
-  if (subcmd == "CHANNELS" || subcmd == "SHARDCHANNELS") {
-    string_view pattern = parser.NextOrDefault();
-    PubsubChannels(pattern, rb);
+  if (subcmd == "CHANNELS") {
+    PubsubChannels(channel_store->Channels(), parser.NextOrDefault(), rb);
+  } else if (subcmd == "SHARDCHANNELS") {
+    PubsubChannels(channel_store->ShardChannels(), parser.NextOrDefault(), rb);
   } else if (subcmd == "NUMPAT") {
     PubsubPatterns(rb);
-  } else if (subcmd == "NUMSUB" || subcmd == "SHARDNUMSUB") {
-    PubsubNumSub(parser.UnparsedArgs(), rb);
+  } else if (subcmd == "NUMSUB") {
+    PubsubNumSub(channel_store->Channels(), parser.UnparsedArgs(), rb);
+  } else if (subcmd == "SHARDNUMSUB") {
+    PubsubNumSub(channel_store->ShardChannels(), parser.UnparsedArgs(), rb);
   } else {
     rb->SendError(UnknownSubCmd(subcmd, "PUBSUB"));
   }
@@ -3075,12 +3170,16 @@ void Service::OnConnectionClose(facade::ConnectionContext* cntx) {
 
   if (conn_state.subscribe_info) {  // Clean-ups related to PUBSUB
     if (!conn_state.subscribe_info->Channels().empty()) {
-      server_cntx->UnsubscribeAll(false, nullptr);
+      server_cntx->UnsubscribeAll(SubscriptionKind::kChannel, false, nullptr);
+    }
+
+    if (conn_state.subscribe_info && !conn_state.subscribe_info->ShardChannels().empty()) {
+      server_cntx->UnsubscribeAll(SubscriptionKind::kShardChannel, false, nullptr);
     }
 
     if (conn_state.subscribe_info) {
       DCHECK(!conn_state.subscribe_info->Patterns().empty());
-      server_cntx->PUnsubscribeAll(false, nullptr);
+      server_cntx->UnsubscribeAll(SubscriptionKind::kPattern, false, nullptr);
     }
 
     DCHECK(!conn_state.subscribe_info);

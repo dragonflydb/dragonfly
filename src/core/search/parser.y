@@ -106,6 +106,7 @@ string UnescapeTerm(string_view src);
   WEIGHT      "$WEIGHT"
   ISMISSING   "ismissing"
   GLUE        "glue"
+  PERCENT     "%"
 ;
 
 %token AND_OP
@@ -138,7 +139,7 @@ string UnescapeTerm(string_view src);
 %nterm <std::unique_ptr<AstKnnNode>> knn_query
 %nterm <std::string> opt_knn_alias
 %nterm <KnnAttributes> opt_knn_attrs knn_attrs knn_attr
-%nterm <std::string> geounit vec_blob
+%nterm <std::string> geounit vec_blob fuzzy_word
 %nterm <std::optional<uint32_t>> opt_ef_runtime
 %nterm <AstExpr> vector_range_query
 %nterm <VectorRangeAttributes> vector_range_attrs vector_range_attr vector_range_attrs_clause
@@ -374,6 +375,14 @@ term_atom:
   | WILDCARD  { $$ = make_unique<AstWildcardNode>(std::move($1)); }
   | UINT32    { $$ = make_unique<AstTermNode>(std::move($1));   }
   | DOUBLE    { $$ = make_unique<AstTermNode>(std::move($1));   }
+  | PERCENT fuzzy_word PERCENT                                 { $$ = make_unique<AstFuzzyNode>(std::move($2), 1); }
+  | PERCENT PERCENT fuzzy_word PERCENT PERCENT                 { $$ = make_unique<AstFuzzyNode>(std::move($3), 2); }
+  | PERCENT PERCENT PERCENT fuzzy_word PERCENT PERCENT PERCENT { $$ = make_unique<AstFuzzyNode>(std::move($4), 3); }
+
+fuzzy_word:
+  TERM        { $$ = std::move($1); }
+  | UINT32    { $$ = std::move($1); }
+  | DOUBLE    { $$ = std::move($1); }
 
 // Word atoms joined by separators without whitespace (example.com): AND of the atoms.
 glued_word:

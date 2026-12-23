@@ -32,6 +32,9 @@ using AstInfixNode = AstAffixNode<TagType::INFIX>;
 // characters, `?` matches exactly one, `\` escapes the next character to a literal.
 using AstWildcardNode = AstAffixNode<TagType::WILDCARD>;
 
+// `%term%` to `%%%term%%%`: the text terms within `distance` Levenshtein edits of `affix`.
+using AstFuzzyNode = AstAffixNode<TagType::FUZZY>;
+
 struct AstStarNode;
 struct AstStarFieldNode;
 struct AstPhraseNode;
@@ -74,6 +77,7 @@ struct AstNode {
     SUFFIX,
     INFIX,
     WILDCARD,
+    FUZZY,
     PHRASE,
     RANGE,
     GEO,
@@ -156,7 +160,7 @@ namespace detail {
 
 using AstNodeTypes =
     std::tuple<AstStarNode, AstStarFieldNode, AstTermNode, AstPrefixNode, AstSuffixNode,
-               AstInfixNode, AstWildcardNode, AstPhraseNode, AstRangeNode, AstGeoNode,
+               AstInfixNode, AstWildcardNode, AstFuzzyNode, AstPhraseNode, AstRangeNode, AstGeoNode,
                AstNegateNode, AstOptionalNode, AstAttributeNode, AstLogicalNode, AstFieldNode,
                AstTagsNode, AstKnnNode, AstVectorRangeNode, AstIsMissingNode>;
 
@@ -230,6 +234,8 @@ constexpr AstNode::Type AstAffixType(TagType type) {
       return AstNode::Type::INFIX;
     case TagType::WILDCARD:
       return AstNode::Type::WILDCARD;
+    case TagType::FUZZY:
+      return AstNode::Type::FUZZY;
   }
   ABSL_UNREACHABLE();
 }
@@ -239,6 +245,16 @@ template <TagType T> struct AstAffixNode final : TypedAstNode<AstAffixNode<T>, A
   }
 
   std::string affix;
+};
+
+template <>
+struct AstAffixNode<TagType::FUZZY> final
+    : TypedAstNode<AstAffixNode<TagType::FUZZY>, AstNode::Type::FUZZY> {
+  AstAffixNode(std::string affix, uint32_t distance) : affix{std::move(affix)}, distance{distance} {
+  }
+
+  std::string affix;
+  uint32_t distance;
 };
 
 // Quoted multi-word phrase. `raw` is the verbatim content between quotes; the

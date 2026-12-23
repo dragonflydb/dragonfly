@@ -1,6 +1,8 @@
 import asyncio
 import os
 import re
+import struct
+import time
 
 import async_timeout
 import pytest
@@ -43,9 +45,33 @@ async def test_replay_restores_data(df_factory: DflyInstanceFactory, tmp_path):
     assert await SeederV2.capture(client) == before
 
 
-# TODO: a test with TTLs: keys whose deadline passes during replay must survive until a later
-# record (PERSIST, PEXPIRE) changes them. Deadlines that passed while the server was down need the
-# time-based commands fix first, see docs/aof.md.
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2})
+async def test_replay_keeps_expired_keys(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+
+    # Before the deadline: k becomes 15 expiring at it, p loses its TTL and dst copies src.
+    deadline_ms = int(time.time() * 1000) + 1500
+    await client.execute_command(f"SET k 10 PXAT {deadline_ms}")
+    await client.incrby("k", 5)
+    await client.execute_command(f"SET p 1 PXAT {deadline_ms}")
+    await client.persist("p")
+    await client.sadd("src", "x")
+    await client.execute_command(f"PEXPIREAT src {deadline_ms}")
+    await client.execute_command("SUNIONSTORE dst src")
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    # Replayed past the deadline, each key still sees the others as they were.
+    await asyncio.sleep(max(0.0, deadline_ms / 1000 - time.time()) + 0.5)
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.get("k") is None
+    assert await client.get("p") == "1"
+    assert await client.ttl("p") == -1
+    assert await client.smembers("dst") == {"x"}
 
 
 @pytest.mark.exclude_epoll
@@ -111,6 +137,40 @@ async def test_replay_global_commands(df_factory: DflyInstanceFactory, tmp_path)
     client = df.client()
     assert await client.dbsize() == 1
     assert await client.get("last") == "1"
+
+
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2, "num_shards": 2})
+async def test_replay_global_command_missing_from_a_log(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+    await client.mset({f"old{i}": i for i in range(100)})
+    await wait_log_written(client)
+    shard0 = tmp_path / "appendonly-0-0.aof"
+    size_before = shard0.stat().st_size
+    await client.flushall()
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    # A crash before FLUSHALL reached shard 0's log: its log ends cleanly before the command.
+    os.truncate(shard0, size_before)
+
+    # Shard 1 runs FLUSHALL alone. The logs now disagree on it, so the restart checkpoints before
+    # it serves writes.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.dbsize() == 0
+    await wait_for_aof_base(client, "appendonly-base-1-summary.dfs")
+    await client.mset({f"new{i}": i for i in range(100)})
+    await client.connection_pool.disconnect()
+    df.stop()
+
+    # Without the checkpoint, this replay would run shard 1's FLUSHALL again after shard 0's new
+    # writes, erasing them.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.dbsize() == 100
 
 
 def crc32c(data: bytes) -> int:
@@ -250,12 +310,12 @@ async def test_deleted_base_refuses_start(df_factory: DflyInstanceFactory, tmp_p
 
 
 async def wait_log_written(client):
-    # So a kill loses nothing: every record is sealed and written. The buffered bytes, listed per
-    # shard, include the open block.
+    # So a kill loses nothing: every record is sealed and written. The buffered bytes, summed over
+    # shards, include the open block.
     async with async_timeout.timeout(10):
         while True:
             info = await client.info("persistence")
-            if all(int(v) == 0 for v in str(info["aof_buffered_bytes"]).split(",")):
+            if info["aof_buffered_bytes"] == 0:
                 return
             await asyncio.sleep(0.05)
 
@@ -414,16 +474,45 @@ async def test_checkpoint_then_log_restores_data(df_factory: DflyInstanceFactory
     assert await SeederV2.capture(df.client()) == before
 
 
-# TODO: test a record cut at the end of the log, once replay can resume after it: kill during a
-# burst, so the last written block ends mid-record, and check that the restart keeps every whole
-# record and that a later restart still replays the resumed segment.
+@pytest.mark.exclude_epoll
+@dfly_args({"proactor_threads": 2, "num_shards": 1})
+async def test_resume_after_cut_record(df_factory: DflyInstanceFactory, tmp_path):
+    df = df_factory.create(aof=True, dir=str(tmp_path))
+    await start_and_wait_available_async(df)
+    client = df.client()
+    await client.set("before", "1")
+
+    # Larger than two blocks, so its record spans three.
+    await client.set("big", "x" * 20_000)
+    df.stop()
+
+    # A crash before the big record's last block reached the disk: that block, over 3 KB, is torn,
+    # and the block before it ends inside the record.
+    seg = max(tmp_path.glob("appendonly-0-*.aof"), key=lambda p: int(p.stem.split("-")[2]))
+    os.truncate(seg, seg.stat().st_size - 3000)
+
+    # The restart keeps every whole record and drops the cut one.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.get("before") == "1"
+    assert await client.get("big") is None
+    await client.set("after", "1")
+    df.stop()
+
+    # The next replay reads past the cut record into the segment that resumed the log.
+    await start_and_wait_available_async(df)
+    client = df.client()
+    assert await client.get("before") == "1"
+    assert await client.get("big") is None
+    assert await client.get("after") == "1"
+
+
 @pytest.mark.exclude_epoll
 @pytest.mark.debug_only
 @dfly_args({"proactor_threads": 2, "num_shards": 1})
 async def test_kill_loses_only_unwritten_tail(df_factory: DflyInstanceFactory, tmp_path):
     # The bulk is written before the kill; the batch fits one block, so it stays in memory until
-    # the next heartbeat seals it. Every record is whole: a size seal could split one across blocks,
-    # and replay cannot resume after a record cut at the end of the log yet.
+    # the next heartbeat seals it.
     bulk, batch = 50_000, 100
     keys = [f"key:{i}" for i in range(bulk + batch)]
 
@@ -596,6 +685,10 @@ async def test_restart_while_rebasing_starts_empty(df_factory: DflyInstanceFacto
     assert (await client.info("persistence"))["aof_state"] == "rebasing"
     assert all((tmp_path / name).exists() for name in old_files)
 
+    # Appending is paused, so a write would be lost on the next restart: it is rejected.
+    with pytest.raises(redis.exceptions.ResponseError, match="AOF is rebasing"):
+        await client.set("lost", 1)
+
     # A full sync gives the node its base; only then do the old files go.
     master = df_factory.create(proactor_threads=2)
     await start_and_wait_available_async(master)
@@ -605,6 +698,10 @@ async def test_restart_while_rebasing_starts_empty(df_factory: DflyInstanceFacto
     assert "base dfs owned appendonly-base-1-summary.dfs\n" in read_manifest(tmp_path)
     assert not any((tmp_path / name).exists() for name in old_files)
     assert await client.get("new") == "1"
+
+    # The base committed, so a promoted node logs writes again.
+    await client.execute_command("REPLICAOF NO ONE")
+    assert await client.set("after", 1)
 
 
 # Release builds replay too fast to observe -LOADING.
@@ -675,3 +772,92 @@ async def test_replicaof_cancels_aof_restore(df_factory: DflyInstanceFactory, tm
     await client.connection_pool.disconnect()
     node.stop()
     assert node.is_in_logs("AOF restore cancelled by REPLICAOF")
+
+
+def plant_mismatched_shard_count_segment(aof_dir, shard_id: int, shard_count: int):
+    # A header-only segment past the chain's last one, stamped with another shard count: what a
+    # start with a new shard count leaves when it crashes before its checkpoint commits.
+    seqs = [int(p.stem.split("-")[2]) for p in aof_dir.glob(f"appendonly-{shard_id}-*.aof")]
+    seq = max(seqs) + 1
+    hdr = b"DFAOF1" + struct.pack("<IIQQ", shard_id, shard_count, seq, 1)
+    hdr += b"\0" * (60 - len(hdr))
+    (aof_dir / f"appendonly-{shard_id}-{seq}.aof").write_bytes(hdr + struct.pack("<I", crc32c(hdr)))
+
+
+@pytest.mark.exclude_epoll
+async def test_replay_into_different_shard_count(df_factory: DflyInstanceFactory, tmp_path):
+    def create(shards):
+        return df_factory.create(aof=True, dir=str(tmp_path), proactor_threads=4, num_shards=shards)
+
+    df = create(4)
+    await start_and_wait_available_async(df)
+    client = df.client()
+    # A global command in the log, so the chains still meet at the barrier.
+    await SeederV2(key_target=10_000).run(client, target_deviation=0.1)
+    await client.flushall()
+    seeder = SeederV2(key_target=20_000)
+    await seeder.run(client, target_deviation=0.1)
+    before = await SeederV2.capture(client)
+    df.stop()
+
+    # An earlier change to 3 shards crashed before its checkpoint committed.
+    plant_mismatched_shard_count_segment(tmp_path, 0, 3)
+
+    # Fewer shards, then more: each start replays the old chains, then a checkpoint replaces them.
+    for shards in (2, 3):
+        df = create(shards)
+        await start_and_wait_available_async(df)
+        client = df.client()
+        assert await SeederV2.capture(client) == before
+        assert f"shard_count {shards}\n" in read_manifest(tmp_path)
+        assert all(int(p.name.split("-")[1]) < shards for p in tmp_path.glob("appendonly-*-*.aof"))
+
+        # The new chains log what comes next.
+        await client.set(f"after:{shards}", 1)
+        before = await SeederV2.capture(client)
+        df.stop()
+
+    df = create(3)
+    await start_and_wait_available_async(df)
+    assert await SeederV2.capture(df.client()) == before
+
+
+@pytest.mark.exclude_epoll
+@pytest.mark.parametrize("master_shards, replica_shards", [(4, 2), (2, 4)])
+async def test_replica_with_different_shard_count(
+    df_factory: DflyInstanceFactory, tmp_path, master_shards, replica_shards
+):
+    master = df_factory.create(proactor_threads=4, num_shards=master_shards)
+    replica = df_factory.create(
+        proactor_threads=4, num_shards=replica_shards, aof=True, dir=str(tmp_path)
+    )
+    df_factory.start_all([master, replica])
+    c_master, c_replica = master.client(), replica.client()
+    seeder = SeederV2(key_target=20_000)
+    await seeder.run(c_master, target_deviation=0.1)
+
+    # DB 1 is flushed during stable sync, so DB 0 keeps the full-sync data through the restart.
+    await master.client(db=1).set("flushed", 1)
+
+    # The replica's AOF follows its own shard count, whatever the master's is.
+    await c_replica.execute_command(f"REPLICAOF localhost {master.port}")
+    await wait_for_replicas_state(c_replica)
+    await wait_for_aof_base(c_replica, "appendonly-base-1-summary.dfs")
+    assert f"shard_count {replica_shards}\n" in read_manifest(tmp_path)
+    await check_all_replicas_finished([c_replica], c_master)
+    assert await SeederV2.capture(c_replica) == await SeederV2.capture(c_master)
+
+    # Stable sync, global commands included, reaches the replica's AOF.
+    await master.client(db=1).flushdb()
+    await seeder.run(c_master, target_ops=5_000)
+    await check_all_replicas_finished([c_replica], c_master)
+    assert await SeederV2.capture(c_replica) == await SeederV2.capture(c_master)
+    assert await replica.client(db=1).dbsize() == 0
+
+    await c_replica.execute_command("REPLICAOF NO ONE")
+    await c_replica.set("after_promotion", 1)
+    before = await SeederV2.capture(c_replica)
+    replica.stop()
+    await start_and_wait_available_async(replica)
+    assert await SeederV2.capture(replica.client()) == before
+    assert await replica.client(db=1).dbsize() == 0

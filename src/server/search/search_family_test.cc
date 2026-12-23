@@ -1490,6 +1490,28 @@ TEST_F(SearchFamilyTest, DeeplyNestedQueryNoStackOverflow) {
   // LIMITED keeps the reply shallow while still profiling the deep tree.
   Run({"FT.PROFILE", "i1", "SEARCH", "LIMITED", "QUERY", deep});
 
+  // FILTER and APPLY expressions are walked iteratively too, also when parsing fails.
+  string sum = "1", power = "1", ors = "0", calls;
+  for (int i = 1; i < 5000; ++i) {
+    sum += "+1";
+    power += "^1";
+  }
+  for (int i = 0; i < 3000; ++i)
+    ors += "||0";
+  ors += "||1";
+  for (int i = 0; i < 2000; ++i)
+    calls += "abs(";
+  calls += "1" + string(2000, ')');
+  const string negs = string(10000, '-') + "1", nots = string(10000, '!') + "1";
+
+  EXPECT_THAT(Run({"FT.AGGREGATE", "i1", "*", "FILTER", "(" + nots + ")+"}),
+              ErrArg("FILTER expression error"));
+  EXPECT_THAT(Run({"FT.AGGREGATE", "i1", "*", "APPLY", sum, "AS", "x", "APPLY", power, "AS", "y",
+                   "APPLY", negs, "AS", "z", "APPLY", calls, "AS", "w"}),
+              IsUnordArrayWithSize(IsMap("x", "5000", "y", "1", "z", "1", "w", "1")));
+  EXPECT_THAT(Run({"FT.AGGREGATE", "i1", "*", "LOAD", "1", "@t", "FILTER", nots, "FILTER", ors}),
+              IsUnordArrayWithSize(IsMap("t", "hello")));
+
   EXPECT_EQ(Run({"PING"}), "PONG");
 }
 
@@ -1578,6 +1600,7 @@ TEST_F(SearchFamilyTest, JsonArrayValues) {
 {
   "name": "Caren",
   "plays" : [
+    {"game": "Doom", "score": 20},
     {"game": "Mario", "score": 9},
     {"game": "Doom", "score": 20}
   ],
@@ -2666,6 +2689,62 @@ TEST_P(SortTest, BasicSort) {
 
 INSTANTIATE_TEST_SUITE_P(Sortable, SortTest, testing::Values(true));
 INSTANTIATE_TEST_SUITE_P(NotSortable, SortTest, testing::Values(false));
+
+TEST_F(SearchFamilyTest, FuzzySearch) {
+  Run("FT.CREATE idx ON HASH PREFIX 1 d: SCHEMA email TEXT NOSTEM rcv NUMERIC rtv NUMERIC "
+      "e TEXT INDEXEMPTY vec VECTOR FLAT 6 TYPE FLOAT32 DIM 1 DISTANCE_METRIC L2");
+  Run({"HSET", "d:1", "email", "jane@example.com", "rcv", "10", "rtv", "50", "vec", FloatVec(1)});
+  Run({"HSET", "d:2", "email", "jayne@example.com", "rcv", "90", "rtv", "50"});
+  Run({"HSET", "d:3", "email", "dev@test.dev", "rcv", "10", "rtv", "50"});
+  Run({"HSET", "d:4", "e", "", "rcv", "10"});
+
+  // A page of a fuzzy e-mail word within numeric ranges: jayne is out of the range, and every word
+  // of d:3 is four edits away.
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "@email:%%%jane%%% @rcv:[-inf 42] @rtv:[(42 +inf]",
+                   "NOCONTENT", "LIMIT", "0", "25"}),
+              AreNoContentDocIds("d:1"));
+
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "%$p%", "NOCONTENT", "PARAMS", "2", "p", "JANE"}),
+              AreNoContentDocIds("d:1", "d:2"));
+  EXPECT_THAT(Run({"FT.AGGREGATE", "idx", "%jane%", "LOAD", "1", "@rcv"}),
+              IsUnordArrayWithSize(IsMap("rcv", "10"), IsMap("rcv", "90")));
+  // Only d:1 has a vector, so d:2 comes from the fuzzy text query.
+  auto hybrid = Run({"FT.HYBRID", "idx", "SEARCH", "%jane%", "VSIM", "@vec", "$v", "KNN", "1",
+                     "PARAMS", "2", "v", FloatVec(1)});
+  ASSERT_HYBRID_RESP(hybrid);
+  EXPECT_THAT(HybridKeys(hybrid), UnorderedElementsAre("d:1", "d:2"));
+
+  // An empty value is as many edits away as the lowercase word has letters (İ gives two).
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "@e:%%ab%%", "NOCONTENT"}), AreNoContentDocIds("d:4"));
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "@e:%ab%", "NOCONTENT"}), kNoResults);
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "@e:%İ%", "NOCONTENT"}), kNoResults);
+
+  // A fuzzy match scores as the same word found by prefix, also through a synonym group.
+  auto d1_score = [this](string_view query) {
+    auto resp = Run({"FT.SEARCH", "idx", query, "WITHSCORES", "NOCONTENT"});
+    const auto& v = resp.GetVec();
+    for (size_t i = 1; i + 1 < v.size(); i += 2) {
+      if (v[i].GetString() == "d:1")
+        return stod(string{v[i + 1].GetString()});
+    }
+    return 0.0;
+  };
+  EXPECT_GT(d1_score("@email:%jane%"), 0);
+  EXPECT_EQ(d1_score("@email:%jane%"), d1_score("@email:jane*"));
+  Run({"FT.SYNUPDATE", "idx", "g1", "jane", "joanna"});
+  EXPECT_GT(d1_score("@email:%jane%"), 0);
+  EXPECT_EQ(d1_score("@email:%jane%"), d1_score("@email:jane*"));
+
+  // A typo reaches the synonym group of the word it is an edit away from.
+  EXPECT_EQ(d1_score("@email:%jand%"), d1_score("@email:%jane%"));
+
+  // The key of a synonym group is no word to match.
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "%g1%", "NOCONTENT"}), kNoResults);
+
+  // A group name that is not text does not hang the search.
+  Run({"FT.SYNUPDATE", "idx", "\xff", "jane"});
+  EXPECT_THAT(Run({"FT.SEARCH", "idx", "%jane%", "NOCONTENT"}), AreNoContentDocIds("d:1", "d:2"));
+}
 
 TEST_F(SearchFamilyTest, FtProfile) {
   Run({"ft.create", "i1", "schema", "name", "text"});
@@ -5979,6 +6058,11 @@ TEST_F(SearchFamilyTest, AggregateWithLoadFromSyntaxErrors) {
       ErrArg("bad arguments for LOAD_FROM: one of the field must be from the current index 'idx3'. "
              "Got 'idx2.str2' and 'idx1.str1'"));
 
+  // Test when both fields are from the same index
+  EXPECT_THAT(Run({"ft.aggregate", "idx1", "*", "LOAD_FROM", "idx2", "1", "idx2.num2=idx2.str2"}),
+              ErrArg("bad arguments for LOAD_FROM: fields must be from different indexes. "
+                     "Got 'idx2.num2' and 'idx2.str2'"));
+
   // Test when field of index does not exist
   EXPECT_THAT(Run({"ft.aggregate", "idx1", "*", "LOAD", "2", "idx1.num1", "idx1.str1", "LOAD_FROM",
                    "idx2", "1", "idx2.num2=idx1.nonexistent_field"}),
@@ -8398,6 +8482,13 @@ TEST_F(SearchFamilyTest, NumericIndexRejectsNonFiniteValues) {
   // Non-finite docs are not in the numeric index; only doc:5 should match the range query.
   auto resp = Run({"FT.SEARCH", "idx", "@val:[-inf +inf]"});
   EXPECT_THAT(resp, RespArray(ElementsAre(IntArg(1), "doc:5", _)));
+
+  // JSON follows the same rule; 1e400 does not fit a double and is stored as inf.
+  Run({"FT.CREATE", "jidx", "ON", "JSON", "PREFIX", "1", "j:", "SCHEMA", "$.val[*]", "AS", "val",
+       "NUMERIC"});
+  Run({"JSON.SET", "j:1", "$", R"({"val": [7, 1e400]})"});
+  Run({"JSON.SET", "j:2", "$", R"({"val": [42]})"});
+  EXPECT_THAT(Run({"FT.SEARCH", "jidx", "@val:[-inf +inf]"}), AreDocIds("j:2"));
 }
 
 class HnswRaceTest : public BaseFamilyTest {

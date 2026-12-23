@@ -64,7 +64,7 @@ struct DbStats : public DbTableStats {
 };
 
 struct SliceEvents {
-  // evictions that were performed when we have a negative memory budget.
+  // evictions done by inserts when the table can not grow.
   size_t hard_evictions = 0;
   size_t garbage_checked = 0;
   size_t garbage_collected = 0;
@@ -92,6 +92,15 @@ struct SliceEvents {
 
   // how many times the forced snapshot serialization was skipped (superset of journal_omit)
   size_t serialize_skip = 0;
+
+  // Number of keys in the client tracking table. Filled by DbSlice::GetStats().
+  size_t tracking_keys = 0;
+
+  // Estimated bytes of the client tracking table: tracked keys and their connection sets.
+  size_t tracking_keys_conn_mem = 0;
+
+  // Tracked keys dropped and invalidated because of tracking_table_max_keys.
+  size_t tracking_evicted_keys = 0;
 
   SliceEvents& operator+=(const SliceEvents& o);
 };
@@ -485,7 +494,7 @@ class DbSlice {
   }
 
   enum class ExpireResult : uint8_t {
-    Valid,         // Not expired, or expired on a replica that does not delete expired keys.
+    Valid,         // Not expired, or expired and looked up by a replicated or replayed write.
     ExpiryPaused,  // Expired, but expiry is paused. The caller decides whether to hide it.
     Deleted,       // Expired, journaled and deleted. 'it' is invalidated.
     Deferred,      // Expired, but its bucket is mid-serialization. Left as is; hide it from reads.
@@ -616,10 +625,18 @@ class DbSlice {
     expire_allowed_ = is_allowed;
   }
 
+  // Returns true if deletion of expired entries is allowed (i.e., expiry is not paused
+  // and this is not a replica that leaves expiry to its master)
+  bool AllowExpiredDeletions() const;
+
   // Track keys for the client represented by the the weak reference to its connection.
-  void TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key) {
-    client_tracking_map_[key].insert(conn_ref);
-  }
+  // If the tracking table exceeds its limit, drops other tracked keys and invalidates them.
+  void TrackKeys(const facade::ConnectionRef& conn_ref, const ShardArgs& keys);
+
+  // Drops tracked keys other than `keep` over the limit, a bounded number per call, and sends
+  // their invalidations. Called by the heartbeat as well, to apply a lowered limit and to shrink a
+  // sparse table.
+  void TrimTrackingTable(const ShardArgs* keep = nullptr);
 
   // Set while a CLIENT TRACKING NOLOOP client runs a command: its own changes do not notify it.
   void SetTrackingNoLoopClient(uint32_t client_id) {
@@ -745,10 +762,6 @@ class DbSlice {
     kMutable,
   };
 
-  // Returns true if deletion of expired entries is allowed (i.e., expiry is not paused
-  // and this is not a replica that leaves expiry to its master)
-  bool AllowExpiredDeletions() const;
-
   OpResult<PrimeIterator> FindInternal(const Context& cntx, std::string_view key,
                                        std::optional<unsigned> req_obj_type, LookupMode mode) const;
   OpResult<ItAndUpdater> FindMutableInternal(const Context& cntx, std::string_view key,
@@ -759,6 +772,10 @@ class DbSlice {
   }
 
   void CallChangeCallbacks(DbIndex id, const ChangeReq& cr) const;
+
+  // Bumps up a fetched cache-mode entry, if it still exists, after running the change callbacks
+  // for the buckets the bump touches. May suspend while waiting for those buckets.
+  void BumpFetchedItem(DbIndex db_index, uint64_t key_hash);
 
   ShardId shard_id_;
   uint8_t cache_mode_ : 1;
@@ -844,8 +861,24 @@ class DbSlice {
                           absl::container_internal::hash_default_hash<std::string>,
                           absl::container_internal::hash_default_eq<std::string>, AllocatorType>;
   TrackingMap client_tracking_map_, pending_send_map_;
+
+  // Estimated memory of client_tracking_map_, see TrackedKeyConnMem.
+  size_t tracking_keys_conn_mem_ = 0;
+
+  // Key at which TrimTrackingTable resumes its eviction scan.
+  std::string tracking_trim_cursor_;
+
   uint32_t tracking_noloop_client_ = 0;
   util::fb2::detail::FiberInterface* tracking_noloop_fiber_ = nullptr;
+
+  // Adds `clients` to the invalidation messages of `key` in pending_send_map_.
+  void QueueInvalidation(std::string_view key, ConnectionHashSet clients);
+
+  // Estimated memory of a connection in a client set: a slot with its control byte.
+  static constexpr size_t kTrackedConnMem = sizeof(facade::ConnectionRef) + 1;
+
+  // Estimated memory of a client_tracking_map_ entry of `key` tracked by `conns` connections.
+  static size_t TrackedKeyConnMem(std::string_view key, size_t conns);
 
   // Expired events queued by QueueExpiredKeyEvent, sent by SendQueuedExpiredKeyEvents.
   // Consecutive events of the same db share one entry.

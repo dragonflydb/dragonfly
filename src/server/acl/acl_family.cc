@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/flags/commandlineflag.h"
 #include "absl/numeric/bits.h"
@@ -42,6 +43,7 @@
 #include "server/acl/validator.h"
 #include "server/config_registry.h"
 #include "server/conn_context.h"
+#include "server/namespaces.h"
 #include "server/server_state.h"
 #include "util/proactor_pool.h"
 
@@ -341,19 +343,20 @@ void AclFamily::List(CmdArgParser parser, CommandContext* cmd_cntx) {
     rb->SendSimpleString(UserToString(username, user, false, family_commands_));
 }
 
-void AclFamily::StreamUpdatesToConnections(string_view username, const User& user) {
+void AclFamily::StreamUpdatesToConnections(
+    absl::FunctionRef<const User*(string_view username)> find_user) {
   auto update = [&](unsigned, util::Connection* conn) {
     auto* connection = static_cast<facade::Connection*>(conn);
     if (connection->IsHttp() || !connection->cntx())
       return;
 
     auto* cntx = static_cast<ConnectionContext*>(connection->cntx());
-    if (cntx->authed_username == username) {
-      cntx->SetAclCredentials({.acl_commands = user.AclCommands(),
-                               .keys = user.Keys(),
-                               .pub_sub = user.PubSub(),
+    if (const User* user = find_user(cntx->authed_username)) {
+      cntx->SetAclCredentials({.acl_commands = user->AclCommands(),
+                               .keys = user->Keys(),
+                               .pub_sub = user->PubSub(),
                                .ns = {},
-                               .db = user.Db()});
+                               .db = user->Db()});
     }
   };
   for (auto* listener : listeners_)
@@ -422,7 +425,8 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
     EvictConnections(
         [username](const ConnectionContext& cntx) { return cntx.authed_username == username; });
   else
-    StreamUpdatesToConnections(username, user);
+    StreamUpdatesToConnections(
+        [&](string_view name) { return name == username ? &user : nullptr; });
 }
 
 void AclFamily::DelUser(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -558,21 +562,40 @@ void AclFamily::Load(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   // Reply first because the connection might get evicted.
   cmd_cntx->SendOk();
-  EvictConnections([&reg](const ConnectionContext& cntx) {
-    return cntx.authed_username != "default" && reg.registry.contains(cntx.authed_username);
-  });
+
   reg.registry.clear();
   registry_->ResetStats();
   AddUsers(std::move(requests), &reg.registry);
 
-  // Default user connections stay open, so they must pick up its reloaded rules.
-  const User& default_user = reg.registry.at("default");
-  StreamUpdatesToConnections("default", default_user);
+  auto find_user = [&reg](string_view name) -> const User* {
+    auto it = reg.registry.find(name);
+    return it == reg.registry.end() ? nullptr : &it->second;
+  };
 
-  // Like Valkey, drop the ones holding subscriptions that the reloaded rules forbid.
-  EvictConnections([&default_user](const ConnectionContext& cntx) {
-    return cntx.authed_username == "default" &&
-           HasForbiddenSubscription(cntx, default_user.PubSub());
+  // Null for a namespace that was never created, so no connection is in it yet.
+  absl::flat_hash_map<string_view, const Namespace*> user_namespaces;
+  for (const auto& [name, user] : reg.registry)
+    user_namespaces.emplace(name, namespaces->Find(user.Namespace()));
+  const Namespace* default_ns = &namespaces->GetDefaultNamespace();
+
+  // Drop connections of removed users, and of users in another namespace since it is set on AUTH.
+  EvictConnections([&](const ConnectionContext& cntx) {
+    auto it = user_namespaces.find(cntx.authed_username);
+    if (it == user_namespaces.end())
+      return true;
+
+    // New default connections start in the default namespace, so dropping these is pointless.
+    if (cntx.authed_username == "default" && cntx.ns == default_ns)
+      return false;
+    return cntx.ns != it->second;
+  });
+  StreamUpdatesToConnections(find_user);
+
+  // Like Valkey, drop the ones holding subscriptions that the reloaded rules forbid. Checked after
+  // the update, so subscriptions made with the old rules in between are caught too.
+  EvictConnections([&](const ConnectionContext& cntx) {
+    const User* user = find_user(cntx.authed_username);
+    return user && HasForbiddenSubscription(cntx, user->PubSub());
   });
 }
 

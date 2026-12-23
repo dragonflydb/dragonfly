@@ -71,6 +71,13 @@ static constexpr bool kHasClmul = false;
 inline constexpr auto kSupportsClmul = [] {
   return __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("ssse3");
 };
+#elif defined(DFLY_CRC16_HAS_CLMUL) && defined(__aarch64__) && defined(__linux__)
+#define DFLY_CRC16_CLMUL_TARGET
+
+// The build targets +crypto, but some CPUs (e.g. Rockchip RK3588) lack PMULL, see #8970.
+extern const bool kCpuHasPmull;
+
+inline constexpr auto kSupportsClmul = [] { return kCpuHasPmull; };
 #else
 #define DFLY_CRC16_CLMUL_TARGET
 

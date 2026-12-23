@@ -186,6 +186,7 @@ SlotMigrationStreamer::SlotMigrationStreamer(DbSlice* slice, cluster::SlotSet sl
 
   cmd_serializer_ = std::make_unique<CmdSerializer>(
       [&](std::string s) {
+        ++migration_stats_.commands;
         writer_.Write(std::move(s));
         writer_.Throttle();
       },
@@ -277,7 +278,7 @@ void SlotMigrationStreamer::SendFinalize(long attempt) {
           << ", iter_skips: " << migration_stats_.iter_skips;
 
   // Drain all pending journal data before sending the finalize marker.
-  // At this point client pause is active, so no new entries can arrive.
+  // At this point client writes are paused.
   writer_.WaitForInflightToComplete(true);
 
   journal::Entry entry(journal::Op::LSN, attempt);
@@ -286,6 +287,11 @@ void SlotMigrationStreamer::SendFinalize(long attempt) {
   JournalWriter writer{&sink};
   writer.Write(entry);
   writer_.Write(std::move(sink).str());
+
+  // The target may own the slots once it reads the LSN, so nothing may follow it on success.
+  // Writes and key expiry are paused, but reads still delete hashes/sets whose last member expired.
+  // Drop those deletions: the target expires the members itself.
+  drop_entries_ = true;
 
   // DFLYMIGRATE ACK command has a timeout so we want to send it only when LSN is ready to be sent
   ThrottleIfNeeded();
@@ -327,7 +333,8 @@ void SlotMigrationStreamer::ConsumeJournalChange(const journal::JournalChangeIte
   }
 
   DCHECK_GT(item.journal_item.lsn, last_lsn_writen_);
-  writer_.Write(item.journal_item.data);
+  if (!drop_entries_)
+    writer_.Write(item.journal_item.data);
   last_lsn_writen_ = item.journal_item.lsn;
 }
 
@@ -344,7 +351,8 @@ bool SlotMigrationStreamer::ShouldWrite(const journal::JournalChangeItem& item) 
     return false;
   }
 
-  if (!item.slot.has_value()) {
+  // Skip slotless entries and PING, which JSON.MSET journals when it stores nothing.
+  if (!item.slot.has_value() || item.cmd == "PING") {
     return false;
   }
 
@@ -367,8 +375,7 @@ void SlotMigrationStreamer::SerializeEntryLocked(DbIndex db_index, const PrimeKe
                                                  const PrimeValue& pv, time_t expire,
                                                  uint32_t mc_flags) {
   ++EngineShard::tlocal()->stats().total_migrated_keys;
-  migration_stats_.commands +=
-      cmd_serializer_->SerializeEntry(db_index, pk.ToString(), pk, pv, expire);
+  cmd_serializer_->SerializeEntry(db_index, pk, pv, expire);
 }
 
 }  // namespace dfly

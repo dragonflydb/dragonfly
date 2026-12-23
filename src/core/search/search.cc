@@ -70,6 +70,7 @@ struct ProfileBuilder {
         [](const AstSuffixNode& n) { return absl::StrCat("Suffix{", n.affix, "}"); },
         [](const AstInfixNode& n) { return absl::StrCat("Infix{", n.affix, "}"); },
         [](const AstWildcardNode& n) { return absl::StrCat("Wildcard{", n.affix, "}"); },
+        [](const AstFuzzyNode& n) { return absl::StrCat("Fuzzy{", n.affix, ",", n.distance, "}"); },
         [](const AstPhraseNode& n) { return absl::StrCat("Phrase{", n.raw, "}"); },
         [](const AstRangeNode& n) { return absl::StrCat("Range{", n.lo, "<>", n.hi, "}"); },
         [](const AstLogicalNode& n) {
@@ -152,20 +153,31 @@ template <TagType T> bool MatchesAffix(string_view term, string_view affix) {
 // Group tokens of the synonym terms matching the affix, deduplicated. Which grouped keys the
 // local walk reaches differs per shard while the synonym terms are the same everywhere, so every
 // shard records this superset. Prefix and wildcard patterns narrow the scan to a sorted range.
-template <TagType T> vector<string_view> GroupTokensForAffix(const Synonyms& syn, string_view raw) {
+template <TagType T>
+vector<string_view> GroupTokensForAffix(const Synonyms& syn, const AstAffixNode<T>& node) {
   // Text indices fold the pattern the same way (NormalizeQueryWord).
-  const string affix = una::cases::to_lowercase_utf8(raw);
+  const string affix = una::cases::to_lowercase_utf8(node.affix);
   string prefix;
   if constexpr (T == TagType::PREFIX)
     prefix = affix;
   else if constexpr (T == TagType::WILDCARD)
     prefix = GlobLiteralPrefix(affix);
 
+  // A fuzzy word is decoded once for the whole scan.
+  optional<EditDistanceMatcher> fuzzy;
+  if constexpr (T == TagType::FUZZY)
+    fuzzy.emplace(affix, node.distance);
+
   const auto& terms = syn.TermTokens();
   vector<string_view> tokens;
   for (auto it = terms.lower_bound(prefix); it != terms.end() && it->first.starts_with(prefix);
        ++it) {
-    if (MatchesAffix<T>(it->first, affix))
+    bool matches;
+    if constexpr (T == TagType::FUZZY)
+      matches = fuzzy->Matches(it->first);
+    else
+      matches = MatchesAffix<T>(it->first, affix);
+    if (matches)
       tokens.insert(tokens.end(), it->second.begin(), it->second.end());
   }
   rng::sort(tokens);
@@ -363,7 +375,7 @@ struct BasicSearch {
     // every shard (as in StatsCollector).
     vector<string_view> group_tokens;
     if (const Synonyms* syn = indices_->GetSynonyms(); scorer_ && syn)
-      group_tokens = GroupTokensForAffix<T>(*syn, node.affix);
+      group_tokens = GroupTokensForAffix(*syn, node);
     vector<IndexResult> sub_results;
     sub_results.reserve(indices.size());
     for (auto* index : indices) {
@@ -384,6 +396,14 @@ struct BasicSearch {
         index->MatchInfixWithTerm(node.affix, term_cb);
       else if constexpr (T == TagType::WILDCARD)
         index->MatchWildcardWithTerm(node.affix, term_cb);
+      else if constexpr (T == TagType::FUZZY) {
+        index->MatchFuzzyWithTerm(node.affix, node.distance, term_cb);
+
+        // The empty value is as many edits away as the normalized word has letters.
+        cmn::StringOrView word = index->NormalizeQueryWord(node.affix);
+        if (EditDistanceMatcher{word.view(), node.distance}.Matches(""))
+          Merge(IndexResult{index->GetEmptyDocs()}, &per_index, LogicOp::OR);
+      }
       for (string_view group_token : group_tokens) {
         if (scored_terms.insert(string{group_token}).second)
           AddMatchedTerm(index, string{group_token},
@@ -639,6 +659,8 @@ struct BasicSearch {
           return CollectMatches(tag_index, tag.affix, &TagIndex::MatchInfix);
         case TagType::WILDCARD:
           return CollectMatches(tag_index, tag.affix, &TagIndex::MatchWildcard);
+        case TagType::FUZZY:  // text only
+          break;
       }
       ABSL_UNREACHABLE();
     };
@@ -1153,7 +1175,7 @@ struct StatsCollector {
     static_assert(T != TagType::REGULAR);
     vector<string_view> group_tokens;
     if (const Synonyms* syn = indices_->GetSynonyms(); syn)
-      group_tokens = GroupTokensForAffix<T>(*syn, node.affix);
+      group_tokens = GroupTokensForAffix(*syn, node);
     ForEachTextIndex(active_field, [&](TextIndex* idx) {
       RecordField(idx);
       auto cb = [this, idx](string_view term, const auto* container) {
@@ -1168,6 +1190,9 @@ struct StatsCollector {
         idx->MatchInfixWithTerm(node.affix, cb);
       else if constexpr (T == TagType::WILDCARD)
         idx->MatchWildcardWithTerm(node.affix, cb);
+      else if constexpr (T == TagType::FUZZY)
+        idx->MatchFuzzyWithTerm(node.affix, node.distance, cb);
+
       // Grouped terms are scored through their group tokens (mirrors BasicSearch).
       for (string_view group_token : group_tokens)
         Record(idx, string{group_token}, idx->Matching(group_token, /*strip_whitespace=*/false));

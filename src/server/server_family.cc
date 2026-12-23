@@ -45,12 +45,12 @@ extern "C" {
 #include "base/logging.h"
 #include "core/compact_object.h"
 #include "core/dense_set.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "facade/cmd_arg_parser.h"
 #include "facade/dragonfly_connection.h"
 #include "facade/dragonfly_listener.h"
 #include "facade/reply_builder.h"
-#include "facade/string_socket.h"
 #include "facade/tls_helpers.h"
 #include "io/file_util.h"
 #include "io/proc_reader.h"
@@ -825,7 +825,7 @@ void ClientMigrate(facade::ParsedArgs args, absl::Span<facade::Listener*> listen
       facade::Connection* dconn = static_cast<facade::Connection*>(conn);
       if (dconn->GetClientId() == id) {
         migrated.fetch_add(1, std::memory_order_relaxed);
-        dconn->RequestAsyncMigration(shard_set->pool()->at(tid), true /* force */);
+        dconn->RequestAsyncMigration(shard_set->pool()->at(tid));
       }
     };
 
@@ -855,55 +855,6 @@ std::string_view GetOSString() {
 
 string_view GetRedisMode() {
   return IsClusterEnabledOrEmulated() ? "cluster"sv : "standalone"sv;
-}
-
-struct ReplicaOfArgs {
-  string host;
-  uint16_t port;
-  std::optional<cluster::SlotRange> slot_range;
-  static nonstd::expected<ReplicaOfArgs, ErrorReply> FromCmdArgs(facade::ParsedArgs args);
-  bool IsReplicaOfNoOne() const {
-    return port == 0;
-  }
-  friend std::ostream& operator<<(std::ostream& os, const ReplicaOfArgs& args) {
-    if (args.IsReplicaOfNoOne()) {
-      return os << "NO ONE";
-    }
-    os << args.host << ":" << args.port;
-    if (args.slot_range.has_value()) {
-      os << " SLOTS [" << args.slot_range.value().start << "-" << args.slot_range.value().end
-         << "]";
-    }
-    return os;
-  }
-};
-
-nonstd::expected<ReplicaOfArgs, ErrorReply> ReplicaOfArgs::FromCmdArgs(facade::ParsedArgs args) {
-  ReplicaOfArgs replicaof_args;
-  CmdArgParser parser(args);
-
-  if (parser.Check("NO")) {
-    parser.ExpectTag("ONE");
-    replicaof_args.port = 0;
-  } else {
-    replicaof_args.host = parser.Next<string>();
-    replicaof_args.port = parser.Next<Positive<uint16_t>>("port is out of range");
-    if (auto err = parser.TakeError(); err) {
-      return nonstd::make_unexpected(ErrorReply("port is out of range"));
-    }
-    if (parser.HasNext()) {
-      auto [slot_start, slot_end] = parser.Next<SlotId, SlotId>();
-      replicaof_args.slot_range = cluster::SlotRange{slot_start, slot_end};
-      if (auto err = parser.TakeError(); err || !replicaof_args.slot_range->IsValid()) {
-        return nonstd::make_unexpected(ErrorReply("Invalid slot range"));
-      }
-    }
-  }
-
-  if (auto err = parser.TakeError(); err) {
-    return nonstd::make_unexpected(err.MakeReply());
-  }
-  return replicaof_args;
 }
 
 // Rewrite the configuration file with runtime modified settings
@@ -1042,36 +993,11 @@ GenericError RewriteConfigFile() {
   return {};
 }
 
-// Returns {acked, running} for the supplied replica snapshot, reading ACKs on their owning shards.
-pair<uint32_t, uint32_t> CountAckedReplicas(
-    const vector<shared_ptr<DflyCmd::ReplicaInfo>>& replicas, const vector<LSN>& target_lsns,
-    atomic<bool>* role_changed) ABSL_NO_THREAD_SAFETY_ANALYSIS {
-  size_t n = replicas.size();
-  vector<vector<bool>> shard_acked(target_lsns.size(), vector<bool>(n, true));
-
-  shard_set->RunBriefInParallel([&](EngineShard* shard) ABSL_NO_THREAD_SAFETY_ANALYSIS {
-    if (!ServerState::IsMaster()) {
-      role_changed->store(true, std::memory_order_relaxed);
-      return;
-    }
-    uint32_t sid = shard->shard_id();
-    if (!shard->journal() || target_lsns[sid] == 0)
-      return;
-
-    for (size_t i = 0; i < n; i++) {
-      shard_acked[sid][i] = replicas[i]->GetFlow(sid).last_acked_lsn >= target_lsns[sid];
-    }
-  });
-
-  uint32_t acked = 0, running = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (!replicas[i]->GetExecState().IsRunning())
-      continue;
-    ++running;
-    if (rng::all_of(shard_acked, [i](const auto& shard) { return shard[i]; }))
-      ++acked;
-  }
-  return {acked, running};
+string GenerateMasterReplId() {
+  absl::InsecureBitGen eng;
+  string master_replid = GetRandomHex(eng, CONFIG_RUN_ID_SIZE);
+  DCHECK_EQ(CONFIG_RUN_ID_SIZE, master_replid.size());
+  return master_replid;
 }
 
 void SendSaveHelp(RedisReplyBuilder* rb, bool is_bgsave) {
@@ -1216,7 +1142,8 @@ optional<size_t> CommitAofCheckpoint(const string& base_file, bool owned,
       streamer->OnCheckpoint(cuts[shard->shard_id()].lsn);
   });
   // Also deletes the previous base if the AOF owned it.
-  if (error_code ec = CollectAofGarbage(dir, *manifest, /*remove_discarded=*/true); ec)
+  AofGcOptions gc{.remove_discarded = true};
+  if (error_code ec = CollectAofGarbage(dir, *manifest, gc); ec)
     LOG(WARNING) << "Failed to remove AOF segments below the cut: " << ec.message();
   return AofBaseSize(dir, manifest->base_path);
 }
@@ -1239,7 +1166,8 @@ bool StartStreamers(string_view dir, const vector<AofResume>& resume) {
   return !failed;
 }
 
-// Turns expiry and eviction on or off on every shard.
+// Turns expiry and eviction on or off on every shard. While off, replayed commands see expired
+// keys, which stay until the log deletes them.
 void AllowExpiryOnAllShards(bool allowed) {
   shard_set->RunBriefInParallel([allowed](EngineShard* shard) {
     namespaces->GetDefaultNamespace().GetDbSlice(shard->shard_id()).SetExpireAllowed(allowed);
@@ -1288,6 +1216,9 @@ optional<string> BootstrapAof(string_view dir, const string& adopt_path, const A
   if (error_code ec = WriteAofManifest(dir, manifest); ec)
     ErrorAndExit(absl::StrCat("failed to write the AOF manifest: ", ec.message()));
 
+  // No expiry or eviction until the streamers run, so the dump's expired keys go with a logged DEL.
+  AllowExpiryOnAllShards(false);
+
   if (!adopt_path.empty()) {
     // TODO: record the dump's identity, in case it is replaced before the next start.
     manifest.base_path = filesystem::path(adopt_path).filename().string();
@@ -1300,6 +1231,7 @@ optional<string> BootstrapAof(string_view dir, const string& adopt_path, const A
     return nullopt;
   if (!StartStreamers(dir, vector<AofResume>(shard_set->size())))
     ErrorAndExit("failed to open AOF segments");
+  AllowExpiryOnAllShards(true);
 
   // Committed once the cut segments exist, so an active manifest always has them.
   manifest.state = AofManifest::State::kActive;
@@ -1357,21 +1289,30 @@ enum class AofResumeResult : uint8_t {
 
   // A REPLICAOF cancelled it, see CancelAofRestore().
   kCancelled,
+
+  // The log was written by another shard count: the old chains cannot continue, so appending is
+  // paused and a checkpoint must replace them before serving.
+  kNeedsCheckpoint,
 };
 
 // Loads the manifest's base, replays the log on top and resumes it. The caller holds LOADING.
+// Sets needs_checkpoint as ReplayAof() does.
 AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service* service,
-                          const AofRestoreState* restore, const AofLoadFn& load) {
-  if (error_code ec = CollectAofGarbage(dir, manifest); ec)
+                          const AofRestoreState* restore, const AofLoadFn& load,
+                          bool* needs_checkpoint) {
+  // A crash during a shard count change can leave empty segments whose header has another shard
+  // count than the manifest. Set them aside, or replay refuses them.
+  if (error_code ec = DiscardMismatchedShardCountSegments(dir, manifest); ec)
+    ErrorAndExit(absl::StrCat("failed to discard AOF segments: ", ec.message()));
+  AofGcOptions gc{.remove_tmp = true};
+  if (error_code ec = CollectAofGarbage(dir, manifest, gc); ec)
     ErrorAndExit(absl::StrCat("failed to remove stale AOF files: ", ec.message()));
 
   // No expiry or eviction from the base load until the streamers run: a key may pass its deadline
-  // before a later record, such as PERSIST, changes it, and commands allowed while LOADING (SCAN)
-  // would expire it. Resumed once the streamers run, so every expiry is logged.
+  // before a later record, such as PERSIST, changes it. Resumed once the streamers run, so every
+  // expiry is logged.
   AllowExpiryOnAllShards(false);
 
-  // TODO(#8410): RdbLoader still drops keys whose TTL passed (ShouldDiscardKey), so a key the log
-  // later PERSISTs is lost. The base must load as it was, as Valkey does for AOF preambles.
   if (!manifest.base_path.empty() && !LoadAofBase(dir, manifest.base_path, load))
     return AofResumeResult::kStopped;
 
@@ -1379,7 +1320,9 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
   if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
     return AofResumeResult::kStopped;
   vector<AofResume> resume;
-  if (error_code ec = ReplayAof(dir, manifest, service, &restore->cancel, &resume); ec) {
+  if (error_code ec =
+          ReplayAof(dir, manifest, service, &restore->cancel, &resume, needs_checkpoint);
+      ec) {
     if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
       return AofResumeResult::kStopped;
     if (ec != errc::operation_canceled)
@@ -1391,6 +1334,12 @@ AofResumeResult ResumeAof(string_view dir, const AofManifest& manifest, Service*
   // A replay that ended without noticing a shutdown, e.g. an empty log.
   if (ServerState::tlocal()->gstate() == GlobalState::SHUTTING_DOWN)
     return AofResumeResult::kStopped;
+  if (resume.empty()) {
+    LOG(INFO) << "AOF replayed " << manifest.cuts.size() << " chains into " << shard_set->size()
+              << " shards; a checkpoint replaces them before serving";
+    StartPausedStreamers(dir, manifest);
+    return AofResumeResult::kNeedsCheckpoint;
+  }
   if (!StartStreamers(dir, resume))
     ErrorAndExit("failed to open AOF segments");
 
@@ -1412,6 +1361,11 @@ struct AofBase {
 
   // A shutdown stopped the restore: nothing was appended and no streamer runs.
   bool cancelled = false;
+
+  // A checkpoint must cover the replayed data before serving: the log was written by another
+  // shard count (appending is then paused and expiry is off), or its logs disagree on a global
+  // command.
+  bool needs_checkpoint = false;
 };
 
 // How startup restores the AOF, decided before the server listens.
@@ -1499,7 +1453,7 @@ AofBase RunAof(const string& dir, const AofStartPlan& plan, Service* service,
       base.rebasing = true;
       break;
     case AofStartPlan::Kind::kResume:
-      switch (ResumeAof(dir, plan.manifest, service, restore, load)) {
+      switch (ResumeAof(dir, plan.manifest, service, restore, load, &base.needs_checkpoint)) {
         case AofResumeResult::kResumed:
           base_path = plan.manifest.base_path;
           break;
@@ -1508,6 +1462,10 @@ AofBase RunAof(const string& dir, const AofStartPlan& plan, Service* service,
           break;
         case AofResumeResult::kCancelled:
           base.rebasing = true;
+          break;
+        case AofResumeResult::kNeedsCheckpoint:
+          base_path = plan.manifest.base_path;
+          base.needs_checkpoint = true;
           break;
       }
       break;
@@ -1548,45 +1506,27 @@ void AppendAofInfo(const SaveInfoData& save_info, const Metrics& m, string* info
   if (!aof_enabled)
     return;
 
-  // Collected by GetMetrics() in its pass over the shards, sorted by shard id.
-  vector<AofStats> per_shard;
-  for (const auto& [sid, st] : m.aof_stats)
-    per_shard.push_back(st);
-
-  // The log size is summed; the write status is ok only if every shard's is.
-  bool write_ok = true;
-  uint64_t log_size = 0;
-  for (const AofStats& st : per_shard) {
-    write_ok &= st.write_ok;
-    log_size += st.log_size;
-  }
-
-  // Listed in shard order, so a shard that falls behind can be found.
-  auto per_shard_list = [&](auto get) {
-    return absl::StrJoin(per_shard, ",",
-                         [get](string* out, const AofStats& st) { absl::StrAppend(out, get(st)); });
-  };
+  const AofStats& st = m.aof_stats;
 
   // rebasing: no committed base covers the data in memory yet (a replica's full sync).
   append("aof_state", save_info.aof_rebase == AofRebase::kNone ? "active" : "rebasing");
   append("aof_rewrite_in_progress", static_cast<int>(save_info.aof_checkpoint_in_progress));
   append("aof_last_bgrewrite_status", save_info.aof_last_checkpoint_ok ? "ok" : "err");
-  append("aof_last_write_status", write_ok ? "ok" : "err");
-  append("aof_current_size", log_size);
+  append("aof_last_write_status", st.write_ok ? "ok" : "err");
+  append("aof_current_size", st.log_size);
   append("aof_base_size", save_info.aof_base_size);
   append("aof_base_file", save_info.aof_base_file);
   append("aof_rewrite_trigger_size", AofRewriteThreshold(save_info.aof_base_size));
   append("aof_checkpoint_failures", save_info.aof_checkpoint_failures);
-  append("aof_buffered_bytes",
-         per_shard_list([](const AofStats& st) { return st.buffered_bytes; }));
-  append("aof_unsynced_bytes",
-         per_shard_list([](const AofStats& st) { return st.unsynced_bytes; }));
-  append("aof_throttle_usec", per_shard_list([](const AofStats& st) { return st.throttle_usec; }));
+  append("aof_write_failures", st.write_failures);
+  append("aof_buffered_bytes", st.buffered_bytes);
+  append("aof_unsynced_bytes", st.unsynced_bytes);
+  append("aof_throttle_usec", st.throttle_usec);
 
   // Cumulative, so a scraper sees every sync: rate(usec) / rate(count) is the mean latency.
-  append("aof_fsync_count", per_shard_list([](const AofStats& st) { return st.fsync.count; }));
-  append("aof_fsync_usec_total", per_shard_list([](const AofStats& st) { return st.fsync.usec; }));
-  append("aof_delayed_fsync", per_shard_list([](const AofStats& st) { return st.fsync.delayed; }));
+  append("aof_fsync_count", st.fsync.count);
+  append("aof_fsync_usec_total", st.fsync.usec);
+  append("aof_delayed_fsync", st.fsync.delayed);
 }
 
 }  // namespace
@@ -1791,24 +1731,19 @@ std::optional<fb2::Fiber> Pause(std::vector<facade::Listener*> listeners, Namesp
                     });
 }
 
-ServerFamily::ServerFamily(Service* service) : service_(*service) {
+ServerFamily::ServerFamily(Service* service)
+    : service_(*service),
+      replica_manager_(service, GenerateMasterReplId(), [this] { UnblockAllClients(); }),
+      dfly_cmd_(make_unique<DflyCmd>(this)),
+      replication_family_(&replica_manager_, dfly_cmd_.get(), &aof_restore_) {
   start_time_ = time(NULL);
   thread_safe_save_info_.Update([this](SaveInfoData* data) { data->save_time = start_time_; });
   script_mgr_.reset(new ScriptMgr());
-
-  {
-    absl::InsecureBitGen eng;
-    string master_replid = GetRandomHex(eng, CONFIG_RUN_ID_SIZE);
-    DCHECK_EQ(CONFIG_RUN_ID_SIZE, master_replid.size());
-    replica_manager_ = make_unique<ReplicaManager>(service, std::move(master_replid),
-                                                   [this] { UnblockAllClients(); });
-  }
 
   // Note: startup flag validation (TLS + snapshot filename) runs in main() before the proactor
   // pool starts. Calling exit() here - after pool->Run() - would tear down the live fiber
   // runtime and can abort (SIGABRT). Keep these checks out of this ctor.
 
-  dfly_cmd_ = make_unique<DflyCmd>(this);
   legacy_format_metrics_ = GetFlag(FLAGS_keep_legacy_memory_metrics);
 }
 
@@ -1935,6 +1870,20 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
             data->aof_base_size = base.size;
             data->aof_rebase = base.rebasing ? AofRebase::kSyncing : AofRebase::kNone;
           });
+
+          // Still LOADING, so no client write lands before the new base covers the replayed data.
+          // A failure exits: the old manifest and chains stay, so the next start retries.
+          if (base.needs_checkpoint) {
+            if (GenericError ec = DoAofCheckpoint(/*ignore_state=*/true);
+                ec && ServerState::tlocal()->gstate() != GlobalState::SHUTTING_DOWN) {
+              ErrorAndExit(absl::StrCat("AOF checkpoint after replay failed: ", ec.Format()));
+            }
+            AllowExpiryOnAllShards(true);
+          }
+          if (base.rebasing) {
+            shard_set->pool()->AwaitBrief(
+                [](unsigned, auto*) { ServerState::tlocal()->aof_rebasing = true; });
+          }
           aof_checkpoint_fb_ = service_.proactor_pool().GetNextProactor()->LaunchFiber(
               "aof_checkpoint", [this] { AofCheckpointScheduling(); });
           service_.RemoveLoadingState();
@@ -1943,7 +1892,7 @@ void ServerFamily::Init(util::AcceptServer* acceptor, std::vector<facade::Listen
   } else if (ReplicaOfFlag flag = GetFlag(FLAGS_replicaof); flag.has_value()) {
     // check for '--replicaof' before loading anything
     service_.proactor_pool().GetNextProactor()->Await(
-        [this, &flag]() { this->Replicate(flag.host, flag.port); });
+        [this, &flag]() { replication_family_.Replicate(flag.host, flag.port); });
   } else {
     LoadFromSnapshot();
   }
@@ -2041,7 +1990,7 @@ void ServerFamily::Shutdown() {
     auto ec = journal::Close();
     LOG_IF(ERROR, ec) << "Error closing journal " << ec;
 
-    replica_manager_->Shutdown();
+    replica_manager_.Shutdown();
 
     dfly_cmd_->CancelReplicas();
     DebugCmd::Shutdown();
@@ -2216,7 +2165,7 @@ fb2::Future<GenericError> ServerFamily::Load(const std::string& path,
       LOG(INFO) << "Load finished, num keys read: " << aggregated_result->keys_read;
 
       // Loaded data bypasses the journal, so force replicas into full sync.
-      ForceReplicasToFullSync();
+      dfly_cmd_->ForceReplicasToFullSync();
     }
 
     future.Resolve(*(aggregated_result->first_error));
@@ -2287,6 +2236,10 @@ void ServerFamily::AofCheckpointScheduling() {
         if (data->aof_rebase_epoch == epoch)
           data->aof_rebase = AofRebase::kNone;
       });
+
+      // Writes are accepted again once a base covers them.
+      shard_set->pool()->AwaitBrief(
+          [](unsigned, auto*) { ServerState::tlocal()->aof_rebasing = false; });
       continue;
     }
 
@@ -2358,7 +2311,7 @@ void ServerFamily::StartAofRebaseCheckpoint() {
     aof_checkpoint_wake_.Notify();
 }
 
-GenericError ServerFamily::DoAofCheckpoint() {
+GenericError ServerFamily::DoAofCheckpoint(bool ignore_state) {
 #ifdef __linux__
   // A failure before the save starts is a failed checkpoint too; the save records its own.
   auto fail = [this](GenericError ec) {
@@ -2388,12 +2341,12 @@ GenericError ServerFamily::DoAofCheckpoint() {
   CHECK_NOTNULL(cid);
   boost::intrusive_ptr<Transaction> trans(new Transaction{cid});
   trans->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
-  DoSaveCheckAndStartOpts opts{.aof_owned_base = true};
+  DoSaveCheckAndStartOpts opts{.ignore_state = ignore_state, .aof_owned_base = true};
   if (GenericError ec = DoSaveCheckAndStart(SaveCmdOptions{true, {}, basename}, trans.get(), opts);
       ec) {
     return ec;
   }
-  return WaitUntilSaveFinished(trans.get());
+  return WaitUntilSaveFinished(trans.get(), ignore_state);
 #else
   return GenericError(make_error_code(errc::not_supported), "--aof is supported only on Linux");
 #endif
@@ -2470,15 +2423,6 @@ vector<facade::Listener*> ServerFamily::GetNonPriviligedListeners() const {
     }
   }
   return listeners;
-}
-
-bool ServerFamily::AreAllReplicasInStableSync() const {
-  auto roles = dfly_cmd_->GetReplicasRoleInfo();
-  if (roles.empty()) {
-    return true;
-  }
-  auto match = SyncStateName(DflyCmd::SyncState::STABLE_SYNC);
-  return rng::all_of(roles, [&match](auto& elem) { return elem.state == match; });
 }
 
 void ServerFamily::OnClose(ConnectionContext* cntx) {
@@ -2677,7 +2621,7 @@ GenericError ServerFamily::WaitUntilSaveFinished(Transaction* trans, bool ignore
     data->aof_checkpoint_in_progress = false;
     if (aof_checkpoint) {
       data->aof_last_checkpoint_ok = aof_base_size.has_value();
-      data->aof_checkpoint_failures = aof_base_size ? 0 : data->aof_checkpoint_failures + 1;
+      data->aof_checkpoint_failures += aof_base_size ? 0 : 1;
     }
     if (aof_base_size) {
       data->aof_base_file = filesystem::path(save_info.file_name).filename().string();
@@ -3135,8 +3079,8 @@ void ServerFamily::Shrink(facade::CmdArgParser parser, CommandContext* cmd_cntx)
   auto cb = [key](Transaction* t, EngineShard* shard) -> OpResult<int64_t> {
     auto& db_slice = t->GetDbSlice(shard->shard_id());
 
-    // SET with --use_oah_set uses OAHSet; HASH (StringMap) and SET-without-OAH
-    // (StringSet) both inherit DenseSet, so the original code path covers them.
+    // SET with --use_oah_set uses OAHSet and HASH with --use_oah_map uses OAHMap; otherwise
+    // StringSet and StringMap both inherit DenseSet, so the original code path covers them.
     auto shrink = [&]<typename Set>() -> OpResult<int64_t> {
       // First, do a read-only check: validate type/encoding and decide whether
       // shrink is needed.  This avoids bumping the key version, firing WATCH
@@ -3188,7 +3132,7 @@ void ServerFamily::Shrink(facade::CmdArgParser parser, CommandContext* cmd_cntx)
       // delta. DenseSet buckets are DensePtr (pointer-sized); OAHSet buckets are
       // OAHEntry-sized and the entries vector includes displacement slots.
       auto bucket_bytes = [](Set* s) -> size_t {
-        if constexpr (std::is_same_v<Set, OAHSet>)
+        if constexpr (std::is_same_v<Set, OAHSet> || std::is_same_v<Set, OAHMap>)
           return size_t{s->Capacity()} * sizeof(uint64_t);
         else
           return s->BucketCount() * sizeof(void*);
@@ -3212,14 +3156,18 @@ void ServerFamily::Shrink(facade::CmdArgParser parser, CommandContext* cmd_cntx)
       return bytes_before - bytes_after;
     };
 
-    bool use_oah;
+    unsigned obj_type;
     {
       auto it = db_slice.FindReadOnly(t->GetDbContext(), key);
       if (!IsValid(it))
         return OpStatus::KEY_NOTFOUND;
-      use_oah = it->second.ObjType() == OBJ_SET && g_use_oah_set;
+      obj_type = it->second.ObjType();
     }
-    return use_oah ? shrink.template operator()<OAHSet>() : shrink.template operator()<DenseSet>();
+    if (obj_type == OBJ_SET && g_use_oah_set)
+      return shrink.template operator()<OAHSet>();
+    if (obj_type == OBJ_HASH && g_use_oah_map)
+      return shrink.template operator()<OAHMap>();
+    return shrink.template operator()<DenseSet>();
   };
 
   OpResult<int64_t> result = cmd_cntx->tx()->ScheduleSingleHopT(std::move(cb));
@@ -3376,7 +3324,6 @@ Metrics ServerFamily::GetMetrics(Namespace* ns, const MetricsCollectOpts& opts) 
   // Fold per-thread partials into the aggregate result on this thread.
   for (const Metrics& partial : partials)
     result.Merge(partial);
-  rng::sort(result.aof_stats, {}, &pair<ShardId, AofStats>::first);
 
   // The per-thread deltas are read at slightly different moments, so the sum can transiently
   // dip below zero; a large negative value however means an accounting leak.
@@ -3404,7 +3351,7 @@ Metrics ServerFamily::GetMetrics(Namespace* ns, const MetricsCollectOpts& opts) 
   result.delete_ttl_per_sec /= 6;
 
   if (!ServerState::IsMaster()) {
-    result.replica_side_info = replica_manager_->GetSummary();
+    result.replica_side_info = replica_manager_.GetSummary();
   }
 
   {
@@ -3412,7 +3359,9 @@ Metrics ServerFamily::GetMetrics(Namespace* ns, const MetricsCollectOpts& opts) 
     result.loading_stats = loading_stats_;
   }
 
-  result.save_in_progress = thread_safe_save_info_.Get().save_in_progress;
+  SaveInfoData save_info = thread_safe_save_info_.Get();
+  result.save_in_progress = save_info.save_in_progress;
+  result.aof_checkpoint_failures = save_info.aof_checkpoint_failures;
 
   result.migration_errors_total = service_.cluster_family().MigrationsErrorsCount();
   result.acl_stats = service_.user_registry().GetAclStats();
@@ -3496,6 +3445,7 @@ string ServerFamily::FormatInfoMetrics(
     append("arch_bits", 64);
     // Add process_id for Redis compatibility (same order as Redis INFO output).
     append("process_id", getpid());
+    append("run_id", replica_manager_.master_replid());
 
     if (show_managed_info) {
       append("os", GetOSString());
@@ -3683,6 +3633,9 @@ string ServerFamily::FormatInfoMetrics(
 
     append("total_journal_omits", m.events.journal_omit);
     append("total_serialize_skips", m.events.serialize_skip);
+    append("tracking_total_keys", m.events.tracking_keys);
+    append("tracking_keys_conn_mem", m.events.tracking_keys_conn_mem);
+    append("tracking_evicted_keys", m.events.tracking_evicted_keys);
   };
 
   auto add_tiered_info = [&] {
@@ -3818,7 +3771,7 @@ string ServerFamily::FormatInfoMetrics(
 
   auto add_repl_info = [&] {
     if (!m.replica_side_info) {
-      vector<ReplicaRoleInfo> replicas_info = dfly_cmd_->GetReplicasRoleInfo();
+      vector<ReplicaRoleInfo> replicas_info = dfly_cmd_->GetReplicasRoleInfo(/*include_lag=*/true);
       append("role", "master");
       append("connected_slaves", replicas_info.size());
 
@@ -3830,7 +3783,7 @@ string ServerFamily::FormatInfoMetrics(
                                             ",state=", r.state, ",lag=", r.lsn_lag));
         }
       }
-      append("master_replid", replica_manager_->master_replid());
+      append("master_replid", replica_manager_.master_replid());
     } else {
       append("role", GetFlag(FLAGS_info_replication_valkey_compatible) ? "slave" : "replica");
 
@@ -4052,7 +4005,7 @@ void ServerFamily::Info(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
     }
     metrics = GetMetrics(cmd_cntx->server_conn_cntx()->ns, opts);
   } else if (!ServerState::IsMaster()) {
-    metrics.replica_side_info = replica_manager_->GetSummary();
+    metrics.replica_side_info = replica_manager_.GetSummary();
   }
 
   std::string info;
@@ -4179,365 +4132,6 @@ void ServerFamily::Hello(CmdArgParser parser, CommandContext* cmd_cntx) {
   }
 }
 
-void ServerFamily::AddReplicaOf(CmdArgParser parser, CommandContext* cmd_cntx) {
-  if (!replica_manager_->IsReplica()) {
-    return cmd_cntx->SendError(
-        "Calling ADDREPLICAOFF allowed only after server is already a replica");
-  }
-
-  // Each source's full sync would rebase the AOF at the same time.
-  if (GetFlag(FLAGS_aof))
-    return cmd_cntx->SendError("ADDREPLICAOF is not supported with --aof");
-
-  auto replicaof_args = ReplicaOfArgs::FromCmdArgs(parser.UnparsedArgs());
-  if (!replicaof_args.has_value()) {
-    return cmd_cntx->SendError(replicaof_args.error());
-  }
-  if (replicaof_args->IsReplicaOfNoOne()) {
-    return cmd_cntx->SendError("ADDREPLICAOF does not support no one");
-  }
-  LOG(INFO) << "Add Replica " << *replicaof_args;
-
-  GenericError ec = replica_manager_->AddClusterReplica(replicaof_args->host, replicaof_args->port,
-                                                        replicaof_args->slot_range);
-  if (ec) {
-    return cmd_cntx->SendError(ec.Format());
-  }
-  cmd_cntx->rb()->SendOk();
-}
-
-void ServerFamily::ReplicaOf(CmdArgParser parser, CommandContext* cmd_cntx) {
-  ReplicaOfInternal(parser.UnparsedArgs(), cmd_cntx, ReplicaManager::kReturnOnError);
-}
-
-void ServerFamily::Replicate(string_view host, string_view port) {
-  StringVec replicaof_params{string(host), string(port)};
-
-  CmdArgVec args_vec;
-  for (auto& s : replicaof_params) {
-    args_vec.emplace_back(MutableSlice{s.data(), s.size()});
-  }
-  CmdArgList args_list = absl::MakeSpan(args_vec);
-  facade::StringSocket sock;
-  sock.set_null(true);
-  facade::RedisReplyBuilder rb(&sock);
-  CommandContext cmd_cntx{&rb, nullptr};
-  ReplicaOfInternal(args_list, &cmd_cntx, ReplicaManager::kContinueReplication);
-}
-
-void ServerFamily::ForceReplicasToFullSync() {
-  dfly_cmd_->CancelReplicas();
-  shard_set->RunBriefInParallel([](EngineShard* shard) {
-    if (shard->journal())
-      journal::ClearBuffer();
-  });
-}
-
-void ServerFamily::ReplicaOfInternal(facade::ParsedArgs args, CommandContext* cmd_cntx,
-                                     ReplicaManager::ActionOnConnectionFail on_error) {
-  auto replicaof_args = ReplicaOfArgs::FromCmdArgs(args);
-  if (!replicaof_args.has_value()) {
-    return cmd_cntx->SendError(replicaof_args.error());
-  }
-
-  LOG(INFO) << "Initiate replication with: " << *replicaof_args;
-  // This is a "weak" check. For example, if the node is already a replica,
-  // it could be the case that one of the flows disconnects. The MainReplicationFiber
-  // will then loop and if it can't partial sync it will enter LOADING state because of
-  // full sync. Note that the fiber is not aware of the replica manager mutex so even
-  // if that mutex is locked below before any state check we can't really enforce
-  // that the old replication fiber won't try to full sync and update the state to LOADING.
-  // What is more here is that we always call `replica->Stop()`. So even if we end up in the
-  // scenario described, the semantics are well defined. First, cancel the old replica and
-  // move on with the new one. Cancelation will be slower and ReplicaOf() will
-  // induce higher latency -- but that's ok because it's an highly improbable flow with
-  // well defined semantics.
-  ServerState* ss = ServerState::tlocal();
-
-  // During an AOF restore, whatever the role (an accepted REPLICAOF already made the node a
-  // replica), only REPLICAOF <host> may start: its full sync cancels the restore. NO ONE would end
-  // LOADING mid-restore, and a slot range would flush the other slots.
-  if (!aof_restore_.done.IsCompleted()) {
-    if (replicaof_args->IsReplicaOfNoOne() || replicaof_args->slot_range)
-      return cmd_cntx->SendError(kLoadingErr);
-  } else if (ServerState::IsMaster() && ss->gstate() == GlobalState::LOADING) {
-    return cmd_cntx->SendError(kLoadingErr);
-  }
-
-  // replicaof no one
-  if (replicaof_args->IsReplicaOfNoOne()) {
-    replica_manager_->PromoteToMaster();
-    return cmd_cntx->rb()->SendOk();
-  }
-
-  GenericError ec = replica_manager_->StartReplication(replicaof_args->host, replicaof_args->port,
-                                                       replicaof_args->slot_range, on_error);
-  if (ec) {
-    return cmd_cntx->SendError(ec.Format());
-  }
-
-  cmd_cntx->rb()->SendOk();
-}
-
-// REPLTAKEOVER <seconds> [SAVE]
-// SAVE is used only by tests.
-void ServerFamily::ReplTakeOver(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
-  VLOG(1) << "ReplTakeOver start";
-
-  int timeout_sec = parser.Next<int>();
-  bool save_flag = static_cast<bool>(parser.Check("SAVE"));
-
-  auto* builder = cmd_cntx->rb();
-  if (parser.HasNext())
-    return cmd_cntx->SendError(absl::StrCat("Unsupported option:", string_view(parser.Next())));
-
-  RETURN_ON_PARSE_ERROR(parser, cmd_cntx);
-
-  // We allow zero timeouts for tests.
-  if (timeout_sec < 0) {
-    return cmd_cntx->SendError("timeout is negative");
-  }
-
-  GenericError ec = replica_manager_->TakeOver(timeout_sec, save_flag);
-  if (ec) {
-    return cmd_cntx->SendError(ec.Format());
-  }
-  return builder->SendOk();
-}
-
-void ServerFamily::ReplConf(CmdArgParser parser, CommandContext* cmd_cntx) {
-  facade::ParsedArgs args = parser.UnparsedArgs();
-  auto* builder = cmd_cntx->rb();
-
-  // Replicating a replica (cascaded replication) is only supported behind the experimental flag.
-  if (!absl::GetFlag(FLAGS_experimental_cascaded_partial_sync)) {
-    if (replica_manager_->IsReplica()) {
-      return cmd_cntx->SendError("Replicating a replica is unsupported");
-    }
-  }
-
-  auto err_cb = [&]() mutable {
-    LOG(ERROR) << "Error in receiving command, num args: " << args.size();
-    cmd_cntx->SendError(kSyntaxErr);
-  };
-
-  if (args.size() % 2 == 1)
-    return err_cb();
-
-  ConnectionContext* cntx = cmd_cntx->server_conn_cntx();
-  for (unsigned i = 0; i < args.size(); i += 2) {
-    DCHECK_LT(i + 1, args.size());
-
-    string cmd = absl::AsciiStrToUpper(args[i]);
-    std::string_view arg = args[i + 1];
-    if (cmd == "CAPA") {
-      if (arg == "dragonfly" && args.size() == 2 && i == 0) {
-        auto [sid, flow_count] = dfly_cmd_->CreateSyncSession(&cntx->conn_state);
-        cntx->conn()->SetName(absl::StrCat("repl_ctrl_", sid));
-
-        string sync_id = absl::StrCat("SYNC", sid);
-        cntx->conn_state.replication_info.repl_session_id = sid;
-
-        cntx->replica_conn = true;
-
-        // The response for 'capa dragonfly' is <master_repl_id> <syncid> <num_shards> <version>
-        // <lineage_id> <announced_ip> <announced_port>. It may only grow at the end, and the ip
-        // is a bulk string because it is operator-supplied.
-        std::string lineage_id = replica_manager_->GetLineageId();
-        auto announced = cluster::ClusterFamily::AnnouncedNodeInfo(cntx->conn());
-
-        auto* rb = static_cast<RedisReplyBuilder*>(builder);
-        rb->StartArray(7);
-        rb->SendSimpleString(replica_manager_->master_replid());
-        rb->SendSimpleString(sync_id);
-        rb->SendLong(flow_count);
-        rb->SendLong(unsigned(DflyVersion::CURRENT_VER));
-        rb->SendSimpleString(lineage_id);
-        rb->SendBulkString(announced.ip);
-        rb->SendLong(announced.port);
-        return;
-      }
-    } else if (cmd == "LISTENING-PORT") {
-      uint32_t replica_listening_port;
-      if (!absl::SimpleAtoi(arg, &replica_listening_port)) {
-        return cmd_cntx->SendError(kInvalidIntErr);
-      }
-      cntx->conn_state.replication_info.repl_listening_port = replica_listening_port;
-      // We set a default value of ip_address here, because LISTENING-PORT is a mandatory field
-      // but IP-ADDRESS is optional
-      if (cntx->conn_state.replication_info.repl_ip_address.empty()) {
-        cntx->conn_state.replication_info.repl_ip_address = cntx->conn()->RemoteEndpointAddress();
-      }
-    } else if (cmd == "IP-ADDRESS") {
-      cntx->conn_state.replication_info.repl_ip_address = arg;
-    } else if (cmd == "CLIENT-ID" && args.size() == 2) {
-      auto info = dfly_cmd_->GetReplicaInfoFromConnection(&cntx->conn_state);
-      DCHECK(info != nullptr);
-      if (info) {
-        info->SetId(arg);
-      }
-    } else if (cmd == "CLIENT-VERSION" && args.size() == 2) {
-      unsigned version;
-      if (!absl::SimpleAtoi(arg, &version)) {
-        return cmd_cntx->SendError(kInvalidIntErr);
-      }
-      dfly_cmd_->SetDflyClientVersion(&cntx->conn_state, DflyVersion(version));
-    } else if (cmd == "ACK" && args.size() == 2) {
-      // Don't send error/Ok back through the socket, because we don't want to interleave with
-      // the journal writes that we write into the same socket.
-
-      if (!cntx->master_repl_flow) {
-        LOG(ERROR) << "No replication flow assigned";
-        return;
-      }
-
-      uint64_t ack;
-      if (!absl::SimpleAtoi(arg, &ack)) {
-        LOG(ERROR) << "Bad int in REPLCONF ACK command! arg=" << arg;
-        return;
-      }
-      VLOG(2) << "Received client ACK=" << ack;
-      cntx->master_repl_flow->last_acked_lsn = ack;
-      return;
-    } else {
-      VLOG(1) << "Error " << cmd << " " << arg << " " << args.size();
-      return err_cb();
-    }
-  }
-
-  return builder->SendOk();
-}
-
-// WAIT <num_replicas> <timeout_ms>
-void ServerFamily::Wait(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
-  const auto start = chrono::steady_clock::now();
-  auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
-
-  if (!ServerState::IsMaster()) {
-    return cmd_cntx->SendError("WAIT cannot be used with replica instances.");
-  }
-
-  using NonNegInt = facade::FInt<int64_t{0}, std::numeric_limits<int64_t>::max()>;
-  auto [num_replicas_arg, timeout_arg] = parser.Next<NonNegInt, NonNegInt>();
-  RETURN_ON_PARSE_ERROR(parser, cmd_cntx);
-
-  const int64_t num_replicas = num_replicas_arg;
-  const int64_t timeout_ms = timeout_arg;
-
-  // WAIT does not use Transaction's cancellation machinery; bound even an infinite timeout.
-  constexpr auto kMaxWaitDuration = chrono::minutes(10);
-  const auto timeout = timeout_ms == 0 ? kMaxWaitDuration : chrono::milliseconds(timeout_ms);
-
-  // Clamp before converting milliseconds to the clock's finer-grained duration.
-  const auto max_timeout =
-      chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::time_point::max() - start);
-  const auto deadline = start + min(timeout, max_timeout);
-
-  auto replicas = dfly_cmd_->GetReplicaInfoSnapshot();
-  if (replicas.empty())
-    return rb->SendLong(0);
-
-  uint32_t shard_count = shard_set->size();
-  std::vector<LSN> target_lsns(shard_count, 0);
-  std::atomic<bool> role_changed{false};
-
-  auto* tx = cmd_cntx->tx();
-  bool can_block = !tx || !tx->IsMulti();
-
-  // Global shard LSNs cover at least this connection's writes without per-write bookkeeping.
-  // Role changes update threads independently, so check the role on each shard before access.
-  shard_set->RunBriefInParallel([&](EngineShard* shard) {
-    if (!ServerState::IsMaster()) {
-      role_changed.store(true, std::memory_order_relaxed);
-      return;
-    }
-    if (!shard->journal())
-      return;
-
-    LSN last_sent_lsn = journal::GetLsn();
-    // Record the currently issued LSN for this shard.
-    target_lsns[shard->shard_id()] = last_sent_lsn;
-
-    // Check if all replicas are already caught up to the last sent LSN for this shard.
-    ShardId sid = shard->shard_id();
-    bool acked = rng::all_of(replicas, [sid, last_sent_lsn](const auto& replica) {
-      return replica->GetFlow(sid).last_acked_lsn >= last_sent_lsn;
-    });
-
-    // MULTI never blocks, so there is no point in expediting ACKs.
-    if (!acked && can_block) {
-      // PING accelerates ACKs. Try to expedite the acknowledgment from replicas.
-      // If the queue is full, then we rely on periodic replica ACKs to eventually catch up.
-      shard->GetSecondaryQueue()->TryAdd([] {
-        if (ServerState::IsMaster() && EngineShard::tlocal()->journal())
-          journal::RecordEntry(0, journal::Op::PING, 0, nullopt, {});
-      });
-    }
-  });
-
-  while (true) {
-    auto [count, running] = CountAckedReplicas(replicas, target_lsns, &role_changed);
-
-    // A role change invalidates the captured journal epoch, even if this thread is still master.
-    if (role_changed.load(std::memory_order_relaxed)) {
-      return cmd_cntx->SendError("WAIT cannot be used with replica instances.");
-    }
-
-    // MULTI never blocks. Once all running replicas in our fixed snapshot ACK, no more can join.
-    auto now = chrono::steady_clock::now();
-    if (!can_block || count >= num_replicas || count == running || now >= deadline)
-      return rb->SendLong(count);
-
-    // Do not hold up takeover/shutdown, including demotion through a partial sync.
-    if (!ServerState::IsMaster() || ServerState::tlocal()->gstate() != GlobalState::ACTIVE)
-      return rb->SendLong(count);
-
-    ThisFiber::SleepUntil(min(deadline, now + 100ms));
-  }
-}
-
-void ServerFamily::Role(facade::CmdArgParser /*parser*/, CommandContext* cmd_cntx) {
-  auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
-
-  // is_master alone is insufficient here: the summary is taken under the replica manager lock.
-  auto replica_info = replica_manager_->GetSummary();
-  if (!replica_info) {
-    rb->StartArray(2);
-    rb->SendBulkString("master");
-    auto vec = dfly_cmd_->GetReplicasRoleInfo();
-    rb->StartArray(vec.size());
-    for (auto& data : vec) {
-      rb->StartArray(3);
-      rb->SendBulkString(data.address);
-      rb->SendBulkString(absl::StrCat(data.listening_port));
-      rb->SendBulkString(data.state);
-    }
-
-  } else {
-    rb->StartArray(4 + replica_info->cl_repl_summary.size() * 3);
-    rb->SendBulkString(GetFlag(FLAGS_info_replication_valkey_compatible) ? "slave" : "replica");
-
-    auto send_replica_info = [rb](const Replica::Summary& rinfo) {
-      rb->SendBulkString(rinfo.host);
-      rb->SendBulkString(absl::StrCat(rinfo.port));
-      if (rinfo.full_sync_done) {
-        rb->SendBulkString(GetFlag(FLAGS_info_replication_valkey_compatible) ? "online"
-                                                                             : "stable_sync");
-      } else if (rinfo.full_sync_in_progress) {
-        rb->SendBulkString("full_sync");
-      } else if (rinfo.master_link_established) {
-        rb->SendBulkString("preparation");
-      } else {
-        rb->SendBulkString("connecting");
-      }
-    };
-    send_replica_info(replica_info->summary);
-    for (const auto& summary : replica_info->cl_repl_summary) {
-      send_replica_info(summary);
-    }
-  }
-}
-
 void ServerFamily::Script(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
   script_mgr_->Run(parser, cmd_cntx->tx(), cmd_cntx->rb(), cmd_cntx->server_conn_cntx());
 }
@@ -4606,10 +4200,6 @@ void ServerFamily::ShutdownCmd(facade::CmdArgParser parser, CommandContext* cmd_
 
   // Reset flag for any subsequent restarts (mainly for tests).
   facade::g_shutdown_fast.store(false, std::memory_order_seq_cst);
-}
-
-void ServerFamily::Dfly(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
-  dfly_cmd_->Run(parser, cmd_cntx);
 }
 
 void ServerFamily::SlowLog(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -4766,21 +4356,12 @@ constexpr uint32_t kMemoryAdmin = ADMIN | SLOW | DANGEROUS;
 constexpr uint32_t kShrink = WRITE | FAST;
 constexpr uint32_t kSave = ADMIN | SLOW | DANGEROUS;
 constexpr uint32_t kShutDown = ADMIN | SLOW | DANGEROUS;
-constexpr uint32_t kSlaveOf = ADMIN | SLOW | DANGEROUS;
-constexpr uint32_t kReplicaOf = ADMIN | SLOW | DANGEROUS;
-constexpr uint32_t kReplTakeOver = DANGEROUS;
-constexpr uint32_t kReplConf = ADMIN | SLOW | DANGEROUS;
-constexpr uint32_t kRole = ADMIN | FAST | DANGEROUS;
-constexpr uint32_t kWait = SLOW | CONNECTION | BLOCKING;
 constexpr uint32_t kSlowLog = ADMIN | SLOW | DANGEROUS;
 constexpr uint32_t kScript = SLOW | SCRIPTING;
 constexpr uint32_t kModule = ADMIN | SLOW | DANGEROUS;
-// TODO(check this)
-constexpr uint32_t kDfly = ADMIN;
 }  // namespace acl
 
 void ServerFamily::Register(CommandRegistry* registry) {
-  constexpr auto kReplicaOpts = CO::LOADING | CO::ADMIN | CO::GLOBAL_TRANS;
   constexpr auto kMemOpts = CO::LOADING | CO::READONLY;
   registry->StartFamily();
   *registry
@@ -4800,7 +4381,7 @@ void ServerFamily::Register(CommandRegistry* registry) {
       << CI{"FLUSHALL", CO::JOURNALED | CO::GLOBAL_TRANS | CO::DANGEROUS, -1, 0, 0, acl::kFlushAll}
              .HFUNC(FlushDb)
       << CI{"INFO", CO::LOADING, -1, 0, 0, acl::kInfo}.HFUNC(Info)
-      << CI{"HELLO", CO::LOADING | CO::FAST, -1, 0, 0, acl::kHello}.HFUNC(Hello)
+      << CI{"HELLO", CO::NOSCRIPT | CO::LOADING | CO::FAST, -1, 0, 0, acl::kHello}.HFUNC(Hello)
       << CI{"LASTSAVE", CO::LOADING | CO::FAST, 1, 0, 0, acl::kLastSave}.HFUNC(LastSave)
       << CI{"LATENCY", CO::NOSCRIPT | CO::LOADING, -2, 0, 0, acl::kLatency}.HFUNC(Latency)
       << CI{"MEMORY", kMemOpts, -2, 0, 0, acl::kMemory}.HFUNC(Memory)
@@ -4813,19 +4394,15 @@ void ServerFamily::Register(CommandRegistry* registry) {
       << CI{"SAVE", CO::ADMIN | CO::GLOBAL_TRANS, -1, 0, 0, acl::kSave}.HFUNC(Save)
       << CI{"SHUTDOWN",    CO::ADMIN | CO::NOSCRIPT | CO::LOADING | CO::DANGEROUS, -1, 0, 0,
             acl::kShutDown}
-             .HFUNC(ShutdownCmd)
-      << CI{"SLAVEOF", kReplicaOpts, 3, 0, 0, acl::kSlaveOf}.HFUNC(ReplicaOf)
-      << CI{"REPLICAOF", kReplicaOpts, -3, 0, 0, acl::kReplicaOf}.HFUNC(ReplicaOf)
-      << CI{"ADDREPLICAOF", kReplicaOpts, 5, 0, 0, acl::kReplicaOf}.HFUNC(AddReplicaOf)
-      << CI{"REPLTAKEOVER", CO::ADMIN | CO::GLOBAL_TRANS, -2, 0, 0, acl::kReplTakeOver}.HFUNC(
-             ReplTakeOver)
-      << CI{"REPLCONF", CO::ADMIN | CO::LOADING, -1, 0, 0, acl::kReplConf}.HFUNC(ReplConf)
-      << CI{"WAIT", CO::NOSCRIPT | CO::BLOCKING, 3, 0, 0, acl::kWait}.HFUNC(Wait)
-      << CI{"ROLE", CO::LOADING | CO::FAST | CO::NOSCRIPT, 1, 0, 0, acl::kRole}.HFUNC(Role)
-      << CI{"SLOWLOG", CO::ADMIN | CO::LOADING, -2, 0, 0, acl::kSlowLog}.HFUNC(SlowLog)
-      << CI{"SCRIPT", CO::NOSCRIPT | CO::NO_KEY_TRANSACTIONAL, -2, 0, 0, acl::kScript}.HFUNC(Script)
-      << CI{"DFLY", CO::ADMIN | CO::GLOBAL_TRANS | CO::HIDDEN, -2, 0, 0, acl::kDfly}.HFUNC(Dfly)
-      << CI{"MODULE", CO::ADMIN, 2, 0, 0, acl::kModule}.HFUNC(Module);
+             .HFUNC(ShutdownCmd);
+
+  // Same ACL family as the server commands.
+  replication_family_.Register(registry);
+
+  *registry << CI{"SLOWLOG", CO::ADMIN | CO::LOADING, -2, 0, 0, acl::kSlowLog}.HFUNC(SlowLog)
+            << CI{"SCRIPT", CO::NOSCRIPT | CO::NO_KEY_TRANSACTIONAL, -2, 0, 0, acl::kScript}.HFUNC(
+                   Script)
+            << CI{"MODULE", CO::ADMIN, 2, 0, 0, acl::kModule}.HFUNC(Module);
 }
 
 }  // namespace dfly

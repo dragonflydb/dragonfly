@@ -7,7 +7,7 @@
 namespace dfly {
 namespace search {
 
-enum class TagType { PREFIX, SUFFIX, INFIX, REGULAR, WILDCARD };
+enum class TagType { PREFIX, SUFFIX, INFIX, REGULAR, WILDCARD, FUZZY };
 
 }  // namespace search
 }  // namespace dfly

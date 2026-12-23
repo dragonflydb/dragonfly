@@ -48,6 +48,29 @@ TEST_F(SmallBinsTest, SimpleStashRead) {
   }
 }
 
+TEST_F(SmallBinsTest, ExactFitFillsPage) {
+  // Each entry takes kEntryHeaderSize bytes plus its value, after a 2-byte entry count:
+  // 2 + 2 * (12 + 2035) = 4096, so both values fit exactly into a single page.
+  const size_t kValueSize = (kPageSize - 2) / 2 - SmallBins::kEntryHeaderSize;
+  ASSERT_EQ(2 + 2 * (SmallBins::kEntryHeaderSize + kValueSize), kPageSize);
+
+  const string v0(kValueSize, 'x'), v1(kValueSize, 'y');
+  EXPECT_FALSE(bins_.Stash(0, "k0", v0));
+  EXPECT_FALSE(bins_.Stash(0, "k1", v1));
+
+  // The next stash flushes a bin holding both values.
+  auto bin = bins_.Stash(0, "k2", "v2");
+  ASSERT_TRUE(bin);
+  auto [id, data] = Serialize(*bin);
+  EXPECT_EQ(data.size(), kPageSize);
+
+  auto segments = bins_.ReportStashed(id, DiskSegment{0, kPageSize});
+  ASSERT_EQ(segments.size(), 2u);
+  for (const auto& [dbid, key, segment] : segments) {
+    EXPECT_EQ(data.substr(segment.offset, segment.length), key == "k0" ? v0 : v1) << key;
+  }
+}
+
 TEST_F(SmallBinsTest, SimpleDeleteAbort) {
   SmallBins bins;
 

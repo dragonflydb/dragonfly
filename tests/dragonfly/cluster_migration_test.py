@@ -184,6 +184,12 @@ async def test_migration_serializer_expired_fields(df_factory):
         await nodes[0].client.execute_command("HSETEX", "hkey", "1", f"f{i}", "v")
         await nodes[0].client.execute_command("SADDEX", "skey", "1", f"m{i}")
     await nodes[0].client.execute_command("SET", "normal", "val")
+    # Separate keys, so hkey and skey still become empty during migration.
+    for i in range(8):
+        await nodes[0].client.execute_command("HSETEX", "hkey2", "1", f"f{i}", "v")
+        await nodes[0].client.execute_command("SADDEX", "skey2", "1", f"m{i}")
+    await nodes[0].client.execute_command("HSETEX", "hkey2", "1000", "keep", "v")
+    await nodes[0].client.execute_command("SADDEX", "skey2", "1000", "keep")
 
     # TTL is 1s; wait generously to tolerate slow/loaded CI runners.
     await asyncio.sleep(2.0)
@@ -207,6 +213,12 @@ async def test_migration_serializer_expired_fields(df_factory):
 
     assert await nodes[1].client.execute_command("GET", "normal") == "val"
     # Server survived — no zombie crash.
+
+    # Member TTLs migrate, and members that expired on the source do not.
+    assert await nodes[1].client.execute_command("HGETALL", "hkey2") == {"keep": "v"}
+    assert await nodes[1].client.execute_command("SMEMBERS", "skey2") == {"keep"}
+    assert 0 < await nodes[1].client.execute_command("FIELDTTL", "hkey2", "keep") <= 1000
+    assert 0 < await nodes[1].client.execute_command("FIELDTTL", "skey2", "keep") <= 1000
 
 
 @pytest.mark.parametrize("db", [0, 2])
@@ -341,6 +353,56 @@ async def test_migration_preserves_database_ids(df_factory: DflyInstanceFactory)
         client = standalone.client(db=db)
         assert await DebugPopulateSeeder.capture(client) == captures[db]
         assert await client.execute_command("STICK", f"ttl{db}:0") == 0
+
+
+@dfly_args({"proactor_threads": 2, "cluster_mode": "yes"})
+async def test_migration_rejects_non_write_commands(df_factory: DflyInstanceFactory):
+    # Replayed commands skip ACL checks, so a fake source may only run write commands on the target.
+    node = df_factory.create(port=next(next_port), admin_port=next(next_port))
+    node.start()
+    admin = node.admin_client()
+    config = [
+        {
+            "slot_ranges": [{"start": 0, "end": 16383}],
+            "master": {"id": "src", "ip": "127.0.0.1", "port": next(next_port)},
+            "replicas": [],
+            "migrations": [
+                {
+                    "slot_ranges": [{"start": 0, "end": 16383}],
+                    "node_id": await get_node_id(admin),
+                    "ip": "127.0.0.1",
+                    "port": node.admin_port,
+                }
+            ],
+        },
+        {
+            "slot_ranges": [],
+            "master": {"id": await get_node_id(admin), "ip": "127.0.0.1", "port": node.port},
+            "replicas": [],
+        },
+    ]
+    await push_config(json.dumps(config), [admin])
+    assert await admin.execute_command("DFLYMIGRATE", "INIT", "src", 1, 0, 16383) == "OK"
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", node.admin_port)
+    writer.write(b"*4\r\n$11\r\nDFLYMIGRATE\r\n$4\r\nFLOW\r\n$3\r\nsrc\r\n$1\r\n0\r\n")
+    assert await reader.readline() == b"+OK\r\n"
+
+    # Journal entries with packed lengths below 64, which take one byte each.
+    def entry(*args):
+        data = b"".join(bytes([len(a)]) + a for a in args)
+        return bytes([10, 1, 1, len(args), sum(len(a) for a in args)]) + data
+
+    writer.write(bytes([6, 0]) + entry(b"ACL", b"SETUSER", b"intruder", b"on", b"nopass", b"+@all"))
+    await writer.drain()
+
+    @assert_eventually
+    async def check_migration_failed():
+        status = await admin.execute_command("DFLYCLUSTER", "SLOT-MIGRATION-STATUS", "src")
+        assert "is not allowed in cluster migration" in status[0][4], status
+
+    await check_migration_failed()
+    assert await admin.execute_command("ACL", "GETUSER", "intruder") is None
 
 
 @dfly_args({"proactor_threads": 4, "cluster_mode": "yes"})

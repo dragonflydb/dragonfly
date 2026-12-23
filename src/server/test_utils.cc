@@ -28,6 +28,7 @@ extern "C" {
 #include "facade/string_socket.h"
 #include "io/file_util.h"
 #include "server/acl/acl_log.h"
+#include "server/hset_family.h"
 #include "server/journal/journal.h"
 #include "server/set_family.h"
 #include "util/fibers/pool.h"
@@ -287,6 +288,7 @@ void BaseFamilyTest::SetUpTestSuite() {
 void BaseFamilyTest::SetUp() {
   max_memory_limit = INT_MAX;
   InitSetFamilyFlags();
+  InitHSetFamilyFlags();
   ResetService();
 }
 

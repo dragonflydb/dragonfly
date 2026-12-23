@@ -11,6 +11,7 @@ namespace dfly {
 
 template <typename Entry> OAHTable<Entry>::~OAHTable() {
   FreeAllSlots();
+  Buckets::Destroy(buckets_);
 }
 
 template <typename Entry> void OAHTable<Entry>::Shrink(size_t new_size) {
@@ -19,19 +20,18 @@ template <typename Entry> void OAHTable<Entry>::Shrink(size_t new_size) {
   if (target >= BucketCount())
     return;
 
-  size_t prev_size = entries_.size();
+  size_t prev_size = SlotCount();
   const uint32_t prev_capacity_log = capacity_log_;
   capacity_log_ = absl::bit_width(target) - 1;
 
   Rehash<true>(prev_size, prev_capacity_log);
-  entries_.resize(Capacity());
-  entries_.shrink_to_fit();
+  Buckets(buckets_).Resize(BucketCount());
 }
 
 template <typename Entry> void OAHTable<Entry>::Clear() {
   FreeAllSlots();
   capacity_log_ = 0;
-  entries_.resize(0);
+  Buckets::Destroy(std::exchange(buckets_, 0));
   size_ = 0;
   obj_alloc_used_ = 0;
   ptr_vectors_alloc_used_ = 0;
@@ -39,7 +39,7 @@ template <typename Entry> void OAHTable<Entry>::Clear() {
 }
 
 template <typename Entry> uint32_t OAHTable<Entry>::ClearStep(uint32_t start, uint32_t count) {
-  const uint32_t total = entries_.size();
+  const uint32_t total = SlotCount();
   const uint32_t end = std::min(total, start + count);
   for (uint32_t i = start; i < end; ++i) {
     auto bucket = At(i);
@@ -76,19 +76,19 @@ template <typename Entry> size_t OAHTable<Entry>::SizeSlow() {
 
 template <typename Entry> void OAHTable<Entry>::GrowCapacity(size_t bucket_capacity) {
   bucket_capacity = std::max(kMinBucketCount, absl::bit_ceil(bucket_capacity));
-  if (bucket_capacity > entries_.size()) {
+  if (bucket_capacity > SlotCount()) {
     const uint32_t prev_capacity_log = capacity_log_;
     capacity_log_ = uint32_t(absl::bit_width(bucket_capacity) - 1);
-    size_t prev_size = entries_.size();
-    entries_.resize(Capacity());
+    size_t prev_size = SlotCount();
+    Buckets(buckets_).Resize(bucket_capacity);
     Rehash<false>(prev_size, prev_capacity_log);
   }
-  assert(entries_.size() >= kDisplacementSize);
+  assert(SlotCount() >= kDisplacementSize);
 }
 
 template <typename Entry> void OAHTable<Entry>::FreeAllSlots() {
-  for (size_t i = 0, n = entries_.size(); i < n; ++i) {
-    if (entries_[i])
+  for (size_t i = 0, n = SlotCount(); i < n; ++i) {
+    if (Slots()[i])
       At(i).Clear();
   }
 }
@@ -97,8 +97,8 @@ template <typename Entry> void OAHTable<Entry>::CollectExpired() {
   if (time_now_ == 0)
     return;
   const uint32_t now = time_now_;
-  for (size_t b = 0, n = entries_.size(); b < n; ++b) {
-    if (!entries_[b])
+  for (size_t b = 0, n = SlotCount(); b < n; ++b) {
+    if (!Slots()[b])
       continue;
     auto bucket = At(b);
     for (uint32_t i = 0, m = bucket.ElementsNum(); i < m; ++i) {

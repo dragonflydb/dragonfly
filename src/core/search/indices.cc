@@ -6,6 +6,7 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <absl/container/flat_hash_set.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/strings/ascii.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_join.h>
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <ranges>
 
 #include "base/flags.h"
@@ -80,6 +82,14 @@ size_t Utf8CodepointLen(std::string_view s, size_t i) {
       return 1;
   }
   return len;
+}
+
+// The bytes of one codepoint packed into an integer: equal integers are equal codepoints.
+uint32_t PackCodepoint(std::string_view s, size_t i, size_t len) {
+  uint32_t code = 0;
+  for (size_t k = 0; k < len; ++k)
+    code = (code << 8) | static_cast<unsigned char>(s[i + k]);
+  return code;
 }
 
 // Split on ASCII punctuation separators; backslash glues the next codepoint into the
@@ -283,6 +293,44 @@ string GlobLiteralPrefix(string_view pat) {
   return prefix;
 }
 
+EditDistanceMatcher::EditDistanceMatcher(string_view query, uint32_t max_edits)
+    : max_edits_{max_edits} {
+  for (size_t i = 0, len = 0; i < query.size(); i += len) {
+    len = Utf8CodepointLen(query, i);
+    query_.push_back(PackCodepoint(query, i, len));
+  }
+}
+
+bool EditDistanceMatcher::Matches(string_view text, size_t* dead_len) const {
+  if (dead_len)
+    *dead_len = 0;
+
+  // Two rows of the edit distance table; once a whole row is out of reach, so is every text that
+  // starts with the letters read.
+  absl::InlinedVector<uint32_t, 32> prev(query_.size() + 1), cur(query_.size() + 1);
+  for (size_t j = 0; j < prev.size(); ++j)
+    prev[j] = j;
+  for (size_t i = 0, len = 0; i < text.size(); i += len) {
+    len = Utf8CodepointLen(text, i);
+    uint32_t letter = PackCodepoint(text, i, len);
+    cur[0] = prev[0] + 1;
+    uint32_t row_min = cur[0];
+    for (size_t j = 0; j < query_.size(); ++j) {
+      uint32_t replace = prev[j] + (letter == query_[j] ? 0 : 1);
+      cur[j + 1] = std::min({prev[j + 1] + 1, cur[j] + 1, replace});
+      row_min = std::min(row_min, cur[j + 1]);
+    }
+    if (row_min > max_edits_) {
+      // A byte that is not a whole letter can be part of one in a longer text.
+      if (dead_len && (len > 1 || static_cast<unsigned char>(text[i]) < 0x80))
+        *dead_len = i + len;
+      return false;
+    }
+    prev.swap(cur);
+  }
+  return prev.back() <= max_edits_;
+}
+
 namespace {
 
 // Haversine with earth radius in meters. Used to calculate distance.
@@ -325,6 +373,12 @@ std::optional<GeoIndex::point> GetGeoPoint(const string_view& geo_string) {
     return nullopt;
 
   return GeoIndex::point{lon, lat};
+}
+
+// The range tree keeps one entry per (doc, value) pair.
+absl::Span<double> SortedUnique(absl::Span<double> values) {
+  rng::sort(values);
+  return values.first(values.size() - rng::unique(values).size());
 }
 
 };  // namespace
@@ -456,17 +510,19 @@ NumericIndex::NumericIndex(size_t max_range_block_size, PMR_NS::memory_resource*
 
 bool NumericIndex::Add(DocId id, const DocumentAccessor& doc, string_view field) {
   auto numbers = doc.GetNumbers(field);
-  if (!numbers) {
+
+  // The range tree takes finite values only.
+  if (!numbers || !rng::all_of(*numbers, [](double v) { return std::isfinite(v); })) {
     return false;
   }
 
-  range_tree_->Add(id, absl::MakeSpan(numbers.value()));
+  range_tree_->Add(id, SortedUnique(absl::MakeSpan(numbers.value())));
   return true;
 }
 
 void NumericIndex::Remove(DocId id, const DocumentAccessor& doc, string_view field) {
   auto numbers = doc.GetNumbers(field).value();
-  range_tree_->Remove(id, absl::MakeSpan(numbers));
+  range_tree_->Remove(id, SortedUnique(absl::MakeSpan(numbers)));
 }
 
 void NumericIndex::FinalizeInitialization(size_t* done) {
@@ -646,6 +702,30 @@ void BaseStringIndex<C>::MatchWildcardWithTerm(
        it != entries_.end() && (*it).first.starts_with(prefix); ++it) {
     if (!IsGroupSentinel((*it).first) && GlobMatch((*it).first, pattern))
       cb((*it).first, &(*it).second);
+  }
+}
+
+template <typename C>
+void BaseStringIndex<C>::MatchFuzzyWithTerm(
+    std::string_view word, uint32_t max_edits,
+    absl::FunctionRef<void(std::string_view term, const Container*)> cb) const {
+  StringOrView word_norm{NormalizeQueryWord(word)};
+  EditDistanceMatcher matcher{word_norm.view(), max_edits};
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    string_view term = (*it).first;
+    size_t dead_len = 0;
+    if (matcher.Matches(term, &dead_len) && !IsGroupSentinel(term))
+      cb(term, &(*it).second);
+
+    if (dead_len > 0) {
+      // Jump past every term starting with the dead prefix. It ends with a whole letter, so its
+      // last byte is below 0xFF and can be raised by one.
+      string next{term.substr(0, dead_len)};
+      ++next.back();
+      it.SeekLowerBound(next);
+    } else {
+      ++it;
+    }
   }
 }
 

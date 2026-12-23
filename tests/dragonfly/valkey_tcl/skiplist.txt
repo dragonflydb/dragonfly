@@ -130,9 +130,7 @@ MIGRATE cached connections are released after some time
 
 # --- Option-conflict / missing-option error texts differ (all inputs still rejected) ---
 GEOADD update with XX NX option will return syntax error
-GEOSEARCH FROMLONLAT and FROMMEMBER cannot exist at the same time
 GEOSEARCH FROMLONLAT and FROMMEMBER one must exist
-GEOSEARCH BYRADIUS and BYBOX cannot exist at the same time
 GEOSEARCH BYRADIUS and BYBOX one must exist
 GEORADIUS with ANY but no COUNT
 GEORADIUSBYMEMBER member does not exist

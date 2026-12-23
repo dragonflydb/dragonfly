@@ -68,10 +68,6 @@ inline constexpr size_t kExtHashShiftedMask = kExtHashMask << kExtHashShift;
 inline constexpr size_t kLowTagMask = 7;
 inline constexpr size_t kTagMask = kExtHashShiftedMask | kLowTagMask;
 
-inline void PrefetchRead(const void* ptr) noexcept {
-  __builtin_prefetch(ptr, 0, 1);
-}
-
 // Variable-width size field shared by OAHEntry and OAHPair. Control-byte layout (size::Read masks
 // bit 7 off, so the key codec below can layer its flag there without disturbing the size):
 //   bit 7    : kEncodingBit   - key-codec flag (ascii-packed key); 0 for a plain size
@@ -261,4 +257,18 @@ inline Decoded Decode(const Stored& stored) {
 }  // namespace key
 
 }  // namespace oah
+
+// Logical key views for the Key() helpers of OAH containers and their legacy counterparts. A
+// Decoded must outlive its view, so temporaries are rejected.
+inline std::string_view GetKeyView(std::string_view key) {
+  return key;
+}
+
+inline std::string_view GetKeyView(const oah::key::Decoded& key) {
+  return key.view();
+}
+
+inline std::string_view GetKeyView(oah::key::Decoded&&) = delete;
+inline std::string_view GetKeyView(const oah::key::Decoded&&) = delete;
+
 }  // namespace dfly

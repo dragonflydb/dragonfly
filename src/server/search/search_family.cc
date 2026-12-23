@@ -826,6 +826,12 @@ ParseResult<AggregateParams::JoinParams> ParseAggregatorJoinParams(
                                             "'"));
     }
 
+    if (l_index == r_index) {
+      return CreateSyntaxError(
+          absl::StrCat("bad arguments for LOAD_FROM: fields must be from different indexes. Got '",
+                       left, "' and '", right, "'"));
+    }
+
     if (l_index == join_params.index_alias) {
       join_params.conditions.emplace_back(l_field, r_index, r_field);
     } else if (r_index == join_params.index_alias) {
@@ -4869,7 +4875,7 @@ void CmdFtSynUpdate(CmdArgParser parser, CommandContext* cmd_cntx) {
         // Rebuild indices only for documents containing terms from the updated group
         index->RebuildForGroup(
             OpArgs{es, nullptr,
-                   DbContext{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()}},
+                   DbContext{&namespaces->GetDefaultNamespace(), 0, t->GetDbContext().time_now_ms}},
             group_id, terms);
 
         if (es->journal())

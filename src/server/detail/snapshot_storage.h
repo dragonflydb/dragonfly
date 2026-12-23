@@ -49,6 +49,16 @@ class SnapshotStorage {
     return false;
   }
 
+  // Makes the closed file at `path` durable. Cloud files are durable once Close() publishes them.
+  virtual std::error_code SyncFile(const std::string& path) {
+    return {};
+  }
+
+  // Makes the entries of directory `dir`, such as renames, durable.
+  virtual std::error_code SyncDir(const std::string& dir) {
+    return {};
+  }
+
  protected:
   // Returns an error if `path` can not be loaded.
   virtual std::error_code CheckPath(const std::string& path) = 0;
@@ -70,7 +80,14 @@ class FileSnapshotStorage : public SnapshotStorage {
   io::Result<std::string, GenericError> LoadPath(std::string_view dir,
                                                  std::string_view dbfilename) override;
 
+  std::error_code SyncFile(const std::string& path) override;
+
+  std::error_code SyncDir(const std::string& dir) override;
+
  private:
+  // Syncs the file, or if `is_dir` the directory, at `path`.
+  std::error_code SyncPath(const std::string& path, bool is_dir);
+
   std::error_code CheckPath(const std::string& path) final;
 
   io::Result<std::vector<std::string>, GenericError> ListShardFiles(

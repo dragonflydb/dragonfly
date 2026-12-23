@@ -166,7 +166,8 @@ struct RestoreArgs {
     return expiration.value != NO_EXPIRATION;
   }
 
-  [[nodiscard]] bool UpdateExpiration(int64_t now_msec);
+  // Makes the expiration absolute. A passed one becomes -1 (Expired) unless keep_passed is set.
+  [[nodiscard]] bool UpdateExpiration(int64_t now_msec, bool keep_passed);
 };
 
 int RestoredObjectType(int rdb_type) {
@@ -280,6 +281,7 @@ OpResult<DbSlice::ItAndUpdater> RdbRestoreValue::Add(string_view key, string_vie
 
     LoadConfig config;
     config.deep_integrity = true;  // RESTORE payloads are client-supplied and untrusted
+    config.now_ms = cntx.time_now_ms;
     if (first_parse) {
       first_parse = false;
     } else {
@@ -318,13 +320,13 @@ OpResult<DbSlice::ItAndUpdater> RdbRestoreValue::Add(string_view key, string_vie
   return res;
 }
 
-[[nodiscard]] bool RestoreArgs::UpdateExpiration(int64_t now_msec) {
+[[nodiscard]] bool RestoreArgs::UpdateExpiration(int64_t now_msec, bool keep_passed) {
   if (HasExpiration()) {
     int64_t ttl = abs_time ? expiration.value - now_msec : expiration.value;
     if (ttl > kMaxExpireDeadlineMs)
       ttl = kMaxExpireDeadlineMs;
 
-    expiration.value = ttl < 0 ? -1 : ttl + now_msec;
+    expiration.value = ttl < 0 && !keep_passed ? -1 : ttl + now_msec;
   }
   return true;
 }
@@ -607,12 +609,14 @@ OpStatus Renamer::DeserializeDest(Transaction* t, EngineShard* shard) {
 
   OpArgs op_args = t->GetOpArgs(shard);
   RestoreArgs restore_args{serialized_value_->expire_ts, true, true};
+  auto& db_slice = t->GetDbSlice(shard->shard_id());
 
-  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms)) {
+  // Replicas and replay keep a passed deadline until the logged DEL.
+  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms,
+                                     !db_slice.AllowExpiredDeletions())) {
     return OpStatus::OUT_OF_RANGE;
   }
 
-  auto& db_slice = t->GetDbSlice(shard->shard_id());
   auto dest_res = db_slice.FindMutable(op_args.db_cntx, dest_key_);
 
   if (dest_found_) {
@@ -683,11 +687,14 @@ OpResult<std::string> OpDump(const OpArgs& op_args, string_view key) {
 
 OpStatus OpRestore(const OpArgs& op_args, std::string_view key, std::string_view payload,
                    RestoreArgs restore_args, RdbVersion rdb_version) {
-  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms)) {
+  auto& db_slice = op_args.GetDbSlice();
+
+  // Replicas and replay keep a passed deadline until the logged DEL.
+  if (!restore_args.UpdateExpiration(op_args.db_cntx.time_now_ms,
+                                     !db_slice.AllowExpiredDeletions())) {
     return OpStatus::OUT_OF_RANGE;
   }
 
-  auto& db_slice = op_args.GetDbSlice();
   bool found_prev = false;
 
   // The redis impl (see cluster.c function restoreCommand), remove the old key if
@@ -843,7 +850,7 @@ uint64_t ScanGeneric(uint64_t cursor, const ScanOpts& scan_opts, ScanResult* key
   }
 
   cursor >>= 10;
-  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs()};
+  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs(), false, true};
 
   do {
     auto cb = [&] {
@@ -1490,44 +1497,45 @@ void GenericFamily::Delex(CmdArgParser parser, CommandContext* cmd_cntx) {
   // Execute conditional delete
   auto cb = [key, compare_str](Transaction* tx, EngineShard* es) -> OpResult<uint32_t> {
     auto& db_slice = tx->GetDbSlice(es->shard_id());
-    auto it_res = db_slice.FindMutable(tx->GetDbContext(), key, OBJ_STRING);
 
-    // Key doesn't exist
+    // Compare on a read-only lookup, like GET: a key that is not deleted must not count as
+    // modified, which would abort transactions that WATCH it.
+    auto it_res = db_slice.FindReadOnly(tx->GetDbContext(), key, OBJ_STRING);
     if (!it_res.ok()) {
       if (it_res.status() == OpStatus::KEY_NOTFOUND)
         return 0;
       return it_res.status();
     }
 
-    // Get the value
-    const PrimeValue& pv = it_res->it->second;
-    // Check condition
+    const PrimeValue& pv = (*it_res)->second;
     bool should_delete = false;
-
     if (pv.IsExternal()) {
       util::fb2::Future<io::Result<bool>> fut = ReadTiered<bool>(
           tx->GetDbIndex(), key, pv, [&](string_view val) { return compare_str(val); },
           es->tiered_storage());
 
       auto result = fut.Get();
-      // The read may have uploaded the value back into memory and accounted for it right away,
-      // which leaves the updater's baseline behind. Resync before any return.
-      it_res->post_updater.ResyncBaseline();
       if (!result)
-        // Tiered storage read failed - return generic I/O error
         return OpStatus::IO_ERROR;
       should_delete = *result;
     } else {
       should_delete = compare_str(pv.ToString());
     }
 
-    // Delete if condition is met
-    if (should_delete) {
-      db_slice.DelMutable(tx->GetDbContext(), std::move(*it_res));
-      return 1;
-    }
+    if (!should_delete)
+      return 0;
 
-    return 0;
+    // The key is locked by this transaction, but a tiered read may have suspended the fiber,
+    // so look it up again rather than reuse the read-only iterator.
+    auto mut_res = db_slice.FindMutable(tx->GetDbContext(), key, OBJ_STRING);
+    if (!mut_res.ok())
+      return 0;
+    db_slice.DelMutable(tx->GetDbContext(), std::move(*mut_res));
+
+    // Replicate the deletion because the condition may differ on a replica.
+    if (es->journal())
+      RecordJournal(tx->GetOpArgs(es), "DEL"sv, ArgSlice{key});
+    return 1;
   };
 
   OpResult<uint32_t> result = cmd_cntx->tx()->ScheduleSingleHopT(cb);
@@ -1890,12 +1898,18 @@ OpResult<pair<vector<string>, CompactObjType>> OpFetchContainerElements(const Op
   return std::make_pair(std::move(elements), obj_type);
 }
 
-// Fetches a BY or GET pattern value, nullopt for a missing or non-string key.
-OpResult<std::optional<string>> OpFetchStringValue(const OpArgs& op_args, std::string_view key) {
+// Fetches a BY or GET pattern value: the string at `key`, or `field` of the hash at `key`.
+// nullopt for a missing key or field, or a key of another type.
+OpResult<std::optional<string>> OpFetchStringValue(const OpArgs& op_args, std::string_view key,
+                                                   std::optional<std::string_view> field) {
   auto it = op_args.GetDbSlice().FindReadOnly(op_args.db_cntx, key);
-  if (!IsValid(it) || it->second.ObjType() != OBJ_STRING) {
+  CompactObjType expected_type = field ? OBJ_HASH : OBJ_STRING;
+  if (!IsValid(it) || it->second.ObjType() != expected_type) {
     return std::optional<string>{};
   }
+
+  if (field)
+    return HSetFamily::GetFieldValue(op_args, key, it->second, *field);
 
   auto value =
       ReadStringValue(op_args.db_cntx.db_index, key, it->second, op_args.shard->tiered_storage());
@@ -2004,6 +2018,51 @@ void ParseSortGet(CmdArgParser* parser, SortParams* params) {
   params->get_patterns.push_back(parser->Next<string_view>());
 }
 
+constexpr string_view kSortByCrossSlotErr =
+    "BY option of SORT denied in Cluster mode when keys formed by the pattern may be in different "
+    "slots.";
+constexpr string_view kSortGetCrossSlotErr =
+    "GET option of SORT denied in Cluster mode when keys formed by the pattern may be in different "
+    "slots.";
+
+// A BY or GET pattern forms a key by replacing its first '*' with an element. A non-empty
+// "->field" after the '*' selects a hash field of that key instead of a string value.
+struct SortPattern {
+  string_view prefix, suffix;
+  optional<string_view> field;
+
+  // nullopt for a pattern without '*', which forms no key.
+  static optional<SortPattern> Parse(string_view pattern) {
+    size_t star = pattern.find('*');
+    if (star == string_view::npos)
+      return nullopt;
+
+    string_view suffix = pattern.substr(star + 1);
+    optional<string_view> field;
+    if (size_t arrow = suffix.find("->"); arrow != string_view::npos && arrow + 2 < suffix.size()) {
+      field = suffix.substr(arrow + 2);
+      suffix = suffix.substr(0, arrow);
+    }
+    return SortPattern{pattern.substr(0, star), suffix, field};
+  }
+
+  string Key(string_view elem) const {
+    return absl::StrCat(prefix, elem, suffix);
+  }
+};
+
+// Returns the slot of the keys formed by a BY or GET pattern, nullopt if they may be in different
+// slots, i.e. no complete hashtag precedes the first wildcard. As in glob patterns, '?', '[' and
+// '\' count as wildcards besides '*'. A pattern without wildcards is hashed as a whole.
+optional<SlotId> PatternSlot(string_view pattern) {
+  string_view head = pattern.substr(0, pattern.find_first_of("*?[\\"));
+
+  // A complete hashtag before the wildcard is also the hashtag of every key formed by the pattern.
+  if (head.size() < pattern.size() && LockTagOptions::instance().Tag(head).size() == head.size())
+    return nullopt;
+  return KeySlot(head);
+}
+
 template <typename C> auto GetSortRange(const C& entries, const optional<SortBounds>& bounds) {
   auto start_it = entries.begin();
   auto end_it = entries.end();
@@ -2018,7 +2077,7 @@ template <typename C> auto GetSortRange(const C& entries, const optional<SortBou
 
 // Generic GET pattern fetcher that abstracts element access and result storage.
 // Handles pattern expansion, shard distribution, and parallel fetching.
-// Special pattern "#" returns the element value itself.
+// Special pattern "#" returns the element value itself, a pattern without '*' returns null.
 // Uses "read uncommitted" isolation - fetches values across shards without transaction guarantees.
 //
 // Template parameters:
@@ -2032,6 +2091,10 @@ OpStatus FetchGetPatternValues(const SortParams& params, const DbContext& db_cnt
                                ResultSetter set_result) {
   if (params.get_patterns.empty())
     return OpStatus::OK;
+
+  vector<optional<SortPattern>> parsed;
+  for (string_view pattern : params.get_patterns)
+    parsed.push_back(SortPattern::Parse(pattern));
 
   // Build a list of all external keys to fetch, organized by shard
   // Structure: keys_by_shard[shard_id] = [(elem_idx, pattern_idx, ext_key), ...]
@@ -2049,15 +2112,12 @@ OpStatus FetchGetPatternValues(const SortParams& params, const DbContext& db_cnt
       }
 
       // Build external key by replacing '*' with the actual element value
-      size_t star_pos = pattern.find('*');
-      string ext_key;
-      if (star_pos == std::string_view::npos) {
-        // No asterisk - use pattern as literal key
-        ext_key = string(pattern);
-      } else {
-        ext_key = absl::StrCat(pattern.substr(0, star_pos), get_element_key(elem_idx),
-                               pattern.substr(star_pos + 1));
+      if (!parsed[pattern_idx]) {
+        // A pattern without '*' forms no key to get
+        set_result(elem_idx, pattern_idx, nullopt);
+        continue;
       }
+      string ext_key = parsed[pattern_idx]->Key(get_element_key(elem_idx));
 
       ShardId sid = Shard(ext_key, shard_set->size());
       keys_by_shard[sid].emplace_back(elem_idx, pattern_idx, std::move(ext_key));
@@ -2068,7 +2128,8 @@ OpStatus FetchGetPatternValues(const SortParams& params, const DbContext& db_cnt
   return RunOnShards([&](EngineShard* shard) {
     ShardId sid = shard->shard_id();
     for (const auto& [elem_idx, pattern_idx, ext_key] : keys_by_shard[sid]) {
-      auto value = OpFetchStringValue({shard, nullptr, db_cntx}, ext_key);
+      auto value =
+          OpFetchStringValue({shard, nullptr, db_cntx}, ext_key, parsed[pattern_idx]->field);
       if (!value)
         return value.status();
       set_result(elem_idx, pattern_idx, std::move(*value));
@@ -2127,9 +2188,7 @@ struct SortVisitor {
 
     // Fetch GET pattern values if needed
     if (!params.get_patterns.empty()) {
-      ConnectionContext* cntx = cmd_cntx->server_conn_cntx();
-      DbContext db_cntx{cntx->ns, cntx->db_index(), GetCurrentTimeMs()};
-      OpStatus status = PopulateGetPatternValues(params, db_cntx, &entries);
+      OpStatus status = PopulateGetPatternValues(params, cmd_cntx->tx()->GetDbContext(), &entries);
       if (status != OpStatus::OK)
         return ConcludeWithError(cmd_cntx, status);
     }
@@ -2194,12 +2253,10 @@ OpStatus PopulateSortEntriesFromByPattern(const SortParams& params,
   DCHECK(params.by_pattern);
 
   vector<vector<pair<size_t, string>>> keys_by_shard(shard_set->size());
-  std::string_view pattern = *params.by_pattern;
-  size_t star_pos = pattern.find('*');
-  DCHECK_NE(star_pos, std::string_view::npos);
+  optional<SortPattern> pattern = SortPattern::Parse(*params.by_pattern);
+  DCHECK(pattern);
   for (size_t i = 0; i < raw_elements.size(); ++i) {
-    string ext_key =
-        absl::StrCat(pattern.substr(0, star_pos), raw_elements[i], pattern.substr(star_pos + 1));
+    string ext_key = pattern->Key(raw_elements[i]);
     ShardId sid = Shard(ext_key, shard_set->size());
     keys_by_shard[sid].emplace_back(i, std::move(ext_key));
   }
@@ -2210,7 +2267,8 @@ OpStatus PopulateSortEntriesFromByPattern(const SortParams& params,
     return std::visit(
         [&](auto& dest) -> OpStatus {
           for (const auto& [idx, ext_key] : keys_by_shard[sid]) {
-            auto external_value = OpFetchStringValue({shard, nullptr, db_cntx}, ext_key);
+            auto external_value =
+                OpFetchStringValue({shard, nullptr, db_cntx}, ext_key, pattern->field);
             if (!external_value)
               return external_value.status();
             auto& entry = dest[idx];
@@ -2282,13 +2340,25 @@ void SortGeneric(CmdArgParser parser, CommandContext* cmd_cntx, bool is_read_onl
     }
   }
 
+  // The cluster slot check covers only the command's keys, so deny patterns that may form keys in
+  // other slots than the sorted key.
+  if (IsClusterEnabled()) {
+    SlotId slot = KeySlot(key);
+    if (params.by_pattern && PatternSlot(*params.by_pattern) != slot)
+      return cmd_cntx->SendError(kSortByCrossSlotErr);
+
+    for (string_view pattern : params.get_patterns) {
+      if (pattern != "#" && PatternSlot(pattern) != slot)
+        return cmd_cntx->SendError(kSortGetCrossSlotErr);
+    }
+  }
+
   // Asserting that if is_read_only as true, then store_key should not exist.
   DVLOG(1) << "is_read_only parameter: " << is_read_only
            << " and store_key parameter: " << bool(params.store_key);
   DCHECK(((is_read_only && !bool(params.store_key)) || !is_read_only));
 
-  ConnectionContext* cntx = cmd_cntx->server_conn_cntx();
-  DbContext db_cntx{cntx->ns, cntx->db_index(), GetCurrentTimeMs()};
+  const DbContext db_cntx = cmd_cntx->tx()->GetDbContext();
 
   CompactObjType source_type = OBJ_STRING;  // undefined in this context
 
@@ -2880,7 +2950,7 @@ void GenericFamily::RandomKey(CmdArgParser parser, CommandContext* cmd_cntx) {
   absl::BitGen bitgen;
   atomic_size_t candidates_counter{0};
   auto* cntx = cmd_cntx->server_conn_cntx();
-  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs()};
+  DbContext db_cntx{cntx->ns, cntx->conn_state.db_index, GetCurrentTimeMs(), false, true};
   ScanOpts scan_opts;
   scan_opts.limit = 3;  // number of entries per shard
   std::vector<ScanResult> candidates_collection(shard_set->size());
@@ -2971,7 +3041,8 @@ void GenericFamily::Register(CommandRegistry* registry) {
   registry->StartFamily();
   *registry
       << CI{"DEL", CO::JOURNALED | CO::NO_AUTOJOURNAL, -2, 1, -1, acl::kDel}.SetAsyncHandler(CmdDel)
-      << CI{"DELEX", CO::JOURNALED | CO::FAST, -2, 1, 1, acl::kDelEx}.HFUNC(Delex)
+      << CI{"DELEX", CO::JOURNALED | CO::FAST | CO::NO_AUTOJOURNAL, -2, 1, 1, acl::kDelEx}.HFUNC(
+             Delex)
       /* Redis compatibility:
        * We don't allow PING during loading since in Redis PING is used as
        * failure detection, and a loading server is considered to be
@@ -3000,7 +3071,7 @@ void GenericFamily::Register(CommandRegistry* registry) {
       << CI{"RENAMENX", CO::RW | CO::NO_AUTOJOURNAL | CO::FAST, 3, 1, 2, acl::kRenamNX}.HFUNC(
              RenameNx)
       << CI{"SELECT", kSelectOpts, 2, 0, 0, acl::kSelect}.HFUNC(Select)
-      << CI{"SCAN", CO::READONLY | CO::LOADING, -2, 0, 0, acl::kScan}.HFUNC(Scan)
+      << CI{"SCAN", CO::READONLY, -2, 0, 0, acl::kScan}.HFUNC(Scan)
       << CI{"RM",
             CO::NO_KEY_TRANSACTIONAL | CO::NO_KEY_TX_SPAN_ALL | CO::JOURNALED | CO::NO_AUTOJOURNAL,
             -2,

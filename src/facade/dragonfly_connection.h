@@ -283,9 +283,8 @@ class Connection : public util::Connection {
   void SetConnectionMemoryAccounting(bool enabled);
 
   // Requests that at some point, this connection will be migrated to `dest` thread.
-  // If force is false, the connection will migrate at most once,
-  // and only when the flag --migrate_connections is true.
-  void RequestAsyncMigration(util::fb2::ProactorBase* dest, bool force);
+  // Used by CLIENT MIGRATE.
+  void RequestAsyncMigration(util::fb2::ProactorBase* dest);
 
   // Outcome of a StartTrafficLogging call on a single thread.
   enum class StartTrafficResult : uint8_t {
@@ -878,7 +877,6 @@ class Connection : public util::Connection {
       bool skip_next_squashing_ : 1;  // Forcefully skip next squashing
 
       // Connection migration vars, see RequestAsyncMigration() above.
-      bool migration_enabled_ : 1;
       bool migration_in_process_ : 1;
       bool is_http_ : 1;
 

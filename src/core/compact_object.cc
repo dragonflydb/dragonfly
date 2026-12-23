@@ -31,6 +31,7 @@ extern "C" {
 #include "core/cuckoo.h"
 #include "core/detail/bitpacking.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/page_usage/page_usage_stats.h"
 #include "core/qlist.h"
@@ -40,6 +41,8 @@ extern "C" {
 #include "core/tiering_types.h"
 #include "core/topk.h"
 
+ABSL_FLAG(bool, string_ascii_encoding, true,
+          "Pack ASCII string values on write. Disable for raw, borrowable blob replies.");
 ABSL_RETIRED_FLAG(bool, experimental_flat_json, false, "retired.");
 ABSL_RETIRED_FLAG(bool, disable_json_defragmentation, false, "retired.");
 
@@ -120,10 +123,10 @@ size_t MallocUsedHSet(unsigned encoding, void* ptr) {
   switch (encoding) {
     case kEncodingListPack:
       return zmalloc_usable_size(reinterpret_cast<uint8_t*>(ptr));
-    case kEncodingStrMap2: {
-      StringMap* sm = (StringMap*)ptr;
-      return sm->ObjMallocUsed() + sm->SetMallocUsed() + zmalloc_usable_size(ptr);
-    }
+    case kEncodingStrMap2:
+      return VisitMap(ptr, [ptr](auto* sm) {
+        return sm->ObjMallocUsed() + sm->SetMallocUsed() + zmalloc_usable_size(ptr);
+      });
   }
   LOG(DFATAL) << "Unknown set encoding type " << encoding;
   return 0;
@@ -233,7 +236,10 @@ size_t MallocUsedStream(stream* s) {
 inline void FreeObjHash(unsigned encoding, void* ptr) {
   switch (encoding) {
     case kEncodingStrMap2:
-      CompactObj::DeleteMR<StringMap>(ptr);
+      VisitMap(ptr, [](auto* sm) {
+        using T = std::remove_pointer_t<decltype(sm)>;
+        CompactObj::DeleteMR<T>(sm);
+      });
       break;
     case kEncodingListPack:
       lpFree((uint8_t*)ptr);
@@ -256,11 +262,15 @@ inline void FreeObjZset(unsigned encoding, void* ptr) {
   }
 }
 
-pair<void*, bool> DefragStrMap2(StringMap* sm, PageUsage* page_usage) {
+template <typename Map> pair<void*, bool> DefragStrMap2(Map* sm, PageUsage* page_usage) {
   bool realloced = false;
 
+  // Defrag only moves entries: expiring here would delete fields without journaling them.
+  const uint32_t prev_time = sm->time_now();
+  sm->set_time(0);
   for (auto it = sm->begin(); it != sm->end(); ++it)
     realloced |= it.ReallocIfNeeded(page_usage);
+  sm->set_time(prev_time);
 
   return {sm, realloced};
 }
@@ -306,7 +316,7 @@ pair<void*, bool> DefragHash(unsigned encoding, void* ptr, PageUsage* page_usage
 
     // StringMap supports re-allocation of it's internal nodes
     case kEncodingStrMap2: {
-      return DefragStrMap2((StringMap*)ptr, page_usage);
+      return VisitMap(ptr, [page_usage](auto* sm) { return DefragStrMap2(sm, page_usage); });
     }
 
     default:
@@ -322,12 +332,7 @@ pair<void*, bool> DefragSet(unsigned encoding, void* ptr, PageUsage* page_usage)
     }
 
     case kEncodingStrMap2:
-      return VisitSet(ptr, [page_usage](auto* ss) -> pair<void*, bool> {
-        bool realloced = false;
-        for (auto it = ss->begin(); it != ss->end(); ++it)
-          realloced |= it.ReallocIfNeeded(page_usage);
-        return {ss, realloced};
-      });
+      return VisitSet(ptr, [page_usage](auto* ss) { return DefragStrMap2(ss, page_usage); });
 
     default:
       ABSL_UNREACHABLE();
@@ -451,8 +456,10 @@ void PinnedMap::Drain(MemoryResource* mr) {
       ++it;
       continue;
     }
-    if (pin->orphaned)
-      mr->deallocate(const_cast<void*>(pin->ptr), 0, kAlignSize);
+    if (pin->orphaned) {
+      BindAtomicScope(OBJ_STRING)(
+          [&] { mr->deallocate(const_cast<void*>(pin->ptr), 0, kAlignSize); });
+    }
     auto next = std::next(it);
     pin_map_.erase(it);
     it = next;
@@ -461,6 +468,10 @@ void PinnedMap::Drain(MemoryResource* mr) {
 }
 
 class CompactObjBorrowOps : public cmn::BorrowedStringOps {
+  void Retain(const cmn::BorrowedString& bs) noexcept override {
+    static_cast<PendingRead*>(bs.pin())->refcnt.fetch_add(1, std::memory_order_relaxed);
+  }
+
   void ReleaseInternal(cmn::BorrowedString& bs) noexcept override {
     static_cast<PendingRead*>(bs.pin())->UnpinRead();
   }
@@ -515,8 +526,6 @@ uint8_t* StreamNodeGetLp(const void* p) {
 }
 
 thread_local TL tl;
-
-constexpr bool kUseAsciiEncoding = true;
 
 }  // namespace
 
@@ -701,7 +710,7 @@ size_t CompactObj::Size() const {
       if (enc == kEncodingListPack)
         return lpLength((uint8_t*)p) / 2;
       if (enc == kEncodingStrMap2)
-        return ((StringMap*)p)->UpperBoundSize();
+        return VisitMap(p, [](auto* sm) { return sm->UpperBoundSize(); });
       LOG(FATAL) << "Unexpected HASH encoding " << enc;
       return 0;
     }
@@ -862,7 +871,7 @@ void CompactObj::InitRobj(CompactObjType type, unsigned encoding, void* obj) {
 
 namespace {
 // Dispatches `fn` over the dense set/map backing this CompactObj for
-// kEncodingStrMap2. OBJ_HASH always uses StringMap (a DenseSet subclass);
+// kEncodingStrMap2. OBJ_HASH uses StringMap by default and OAHMap under --use_oah_map;
 // OBJ_SET uses StringSet by default and OAHSet under --use_oah_set.
 template <typename Fn> auto DispatchSetOrMap(const CompactObj& obj, Fn&& fn) {
   using R = decltype(fn(static_cast<DenseSet*>(nullptr)));
@@ -874,7 +883,7 @@ template <typename Fn> auto DispatchSetOrMap(const CompactObj& obj, Fn&& fn) {
   }
   if (obj.ObjType() == OBJ_SET)
     return VisitSet(obj.RObjPtr(), std::forward<Fn>(fn));
-  return fn(static_cast<DenseSet*>(obj.RObjPtr()));
+  return VisitMap(obj.RObjPtr(), std::forward<Fn>(fn));
 }
 }  // namespace
 
@@ -1716,7 +1725,7 @@ void CompactObj::EncodeString(string_view str) {
   bool is_ascii = false;
   detail::LargeString packed{};
 
-  if (kUseAsciiEncoding) {
+  if (is_key_ || absl::GetFlag(FLAGS_string_ascii_encoding)) {
     if (encode_len <= sizeof(buf)) {
       is_ascii = detail::ascii_try_pack(str.data(), str.size(), buf) != 0;
     } else if (detail::ascii_try_pack(str.data(), kProbeLen, buf)) {

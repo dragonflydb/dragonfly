@@ -91,7 +91,14 @@ void CapturingReplyBuilder::StartCollection(unsigned len, CollectionType type) {
 }
 
 CapturingReplyBuilder::Payload CapturingReplyBuilder::Take() {
-  CHECK(stack_.empty());
+  if (!stack_.empty()) {
+    // A handler threw mid-reply. HTTP is not the main protocol, so returning an error instead of
+    // the partial reply is acceptable, but it must not crash the server. DFATAL still catches the
+    // bug in debug builds.
+    LOG(DFATAL) << "Incomplete reply with " << stack_.size() << " open collections";
+    stack_ = {};
+    current_ = make_error("Internal error: incomplete reply");
+  }
   Payload pl = std::move(current_);
   current_ = monostate{};
   return pl;

@@ -72,7 +72,8 @@ MP::CmdType From(string_view token) {
   return MP::INVALID;
 }
 
-MP::Result ParseStore(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len) {
+MP::Result ParseStore(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len,
+                      uint32_t* value_len) {
   DCHECK_EQ(res->size(), 0u);
 
   const size_t num_tokens = tokens.size();
@@ -117,7 +118,8 @@ MP::Result ParseStore(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t m
 
   string_view key = tokens[0];
   res->backed_args->PushArg(key);
-  res->backed_args->PushArg(bytes_len);
+  res->backed_args->PushArg(size_t(0));
+  *value_len = bytes_len;
 
   return MP::OK;
 }
@@ -225,7 +227,8 @@ bool ParseMetaMode(char m, MP::Command* res) {
 }
 
 // See https://raw.githubusercontent.com/memcached/memcached/refs/heads/master/doc/protocol.txt
-MP::Result ParseMeta(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len) {
+MP::Result ParseMeta(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t max_value_len,
+                     uint32_t* value_len) {
   DCHECK(!tokens.empty());
 
   if (res->type == MP::META_DEBUG) {
@@ -339,7 +342,8 @@ MP::Result ParseMeta(ArgSlice tokens, int64_t now, MP::Command* res, uint32_t ma
   }
   res->backed_args->PushArg(arg0);
   if (MP::IsStoreCmd(res->type)) {
-    res->backed_args->PushArg(bytes_len);
+    res->backed_args->PushArg(size_t(0));
+    *value_len = bytes_len;
   }
   return MP::OK;
 }
@@ -358,9 +362,13 @@ auto MP::Parse(string_view str, uint32_t* consumed, Command* cmd) -> Result {
   cmd->cmd_flags.raw = 0;  // re-initialize
 
   size_t pos = str.find('\n');
+
+  // A valid line has at most max_args_ tokens, each at most a key long plus a separator.
+  if (tmp_buf_.size() + std::min(pos, str.size()) > size_t(max_args_) * (kMaxKeyLen + 1))
+    return LINE_TOO_LONG;
+
   if (pos == string_view::npos) {
     // We need more data to parse the command. For get/gets commands this line can be very long.
-    // we limit maximum buffer capacity in the higher levels using max_client_iobuf_len.
     tmp_buf_.append(str);
     *consumed = str.size();
     return INPUT_PENDING;
@@ -385,8 +393,12 @@ auto MP::Parse(string_view str, uint32_t* consumed, Command* cmd) -> Result {
   // cas <key> <flags> <exptime> <bytes> <cas unique> [noreply]\r\n
   // get <key>*\r\n
   // ms <key> <datalen> <flags>*\r\n
-  absl::InlinedVector<string_view, 32> tokens =
-      absl::StrSplit(main_cmd, ' ', absl::SkipWhitespace());
+  absl::InlinedVector<string_view, 32> tokens;
+  for (string_view token : absl::StrSplit(main_cmd, ' ', absl::SkipWhitespace())) {
+    if (tokens.size() == max_args_)
+      return LINE_TOO_LONG;
+    tokens.push_back(token);
+  }
 
   Result res = ParseInternal(absl::MakeSpan(tokens), cmd);
   tmp_buf_.clear();
@@ -412,10 +424,11 @@ auto MP::ParseInternal(ArgSlice tokens_view, Command* cmd) -> Result {
       return MP::PARSE_ERROR;
     }
 
-    auto res = ParseStore(tokens_view, last_unix_time_, cmd, max_value_len_);
+    uint32_t value_len = 0;
+    auto res = ParseStore(tokens_view, last_unix_time_, cmd, max_value_len_, &value_len);
     if (res != MP::OK)
       return res;
-    val_len_to_read_ = cmd->value().size() + 2;
+    val_len_to_read_ = value_len + 2;
     return MP::OK;
   }
 
@@ -423,12 +436,13 @@ auto MP::ParseInternal(ArgSlice tokens_view, Command* cmd) -> Result {
     if (tokens_view.empty())
       return MP::PARSE_ERROR;
 
-    auto res = ParseMeta(tokens_view, last_unix_time_, cmd, max_value_len_);
+    uint32_t value_len = 0;
+    auto res = ParseMeta(tokens_view, last_unix_time_, cmd, max_value_len_, &value_len);
     if (res != MP::OK)
       return res;
 
     if (IsStoreCmd(cmd->type)) {
-      val_len_to_read_ = cmd->value().size() + 2;
+      val_len_to_read_ = value_len + 2;
       res = MP::OK;
     }
     return res;
@@ -449,14 +463,10 @@ auto MP::ConsumeValue(std::string_view str, uint32_t* consumed, Command* dest) -
   DCHECK_GT(val_len_to_read_, 0u);
 
   if (val_len_to_read_ > 2) {
-    uint32_t need_copy = val_len_to_read_ - 2;
-    uint32_t dest_len = dest->backed_args->elem_len(1);
-    DCHECK_GE(dest_len, need_copy);  // should be ensured during parsing
-
-    char* start = dest->value_ptr() + (dest_len - need_copy);
-    uint32_t to_fill = std::min<uint32_t>(need_copy, str.size());
+    uint32_t to_fill = std::min<uint32_t>(val_len_to_read_ - 2, str.size());
     if (to_fill) {
-      memcpy(start, str.data(), to_fill);
+      dest->backed_args->ExtendLastArg(str.data(), to_fill, val_len_to_read_ - 2 - to_fill,
+                                       /*more_args=*/false);
       val_len_to_read_ -= to_fill;
       *consumed += to_fill;
       str.remove_prefix(to_fill);

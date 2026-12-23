@@ -451,6 +451,76 @@ async def test_acl_load_updates_default_user_connections(df_factory, tmp_dir):
     await default_client.aclose()
 
 
+async def test_acl_load_keeps_connections_of_remaining_users(df_factory, tmp_dir):
+    acl = create_temp_file(
+        "user default on nopass ~* +@all\n"
+        "user kept on >pass ~* +@all\n"
+        "user moved on >pass ~* +@all\n"
+        "user gone on >pass ~* +@all\n",
+        tmp_dir,
+    )
+    df = df_factory.create(aclfile=acl)
+    df.start()
+
+    async def connect(user):
+        reader, writer = await asyncio.open_connection("127.0.0.1", df.port)
+        writer.write(f"AUTH {user} pass\r\n".encode())
+        assert await reader.readline() == b"+OK\r\n"
+        return reader, writer
+
+    kept_reader, kept_writer = await connect("kept")
+    moved_reader, moved_writer = await connect("moved")
+    gone_reader, gone_writer = await connect("gone")
+
+    with open(acl, "w") as f:
+        f.write(
+            "user default on nopass ~* +@all\n"
+            "user kept on >pass ~* -@all +ping\n"
+            "user moved on >pass NAMESPACE:other ~* +@all\n"
+        )
+    await df.client().execute_command("ACL LOAD")
+
+    # Like Valkey, a remaining user stays connected with its reloaded rules.
+    @assert_eventually
+    async def kept_denied():
+        kept_writer.write(b"GET foo\r\n")
+        assert (await kept_reader.readline()).startswith(b"-NOPERM")
+
+    await kept_denied()
+    kept_writer.write(b"PING\r\n")
+    assert await kept_reader.readline() == b"+PONG\r\n"
+
+    # Removed users and users moved to another namespace are disconnected.
+    for reader in (gone_reader, moved_reader):
+        async with async_timeout.timeout(5):
+            assert await reader.read() == b""
+
+    for writer in (kept_writer, moved_writer, gone_writer):
+        writer.close()
+
+
+async def test_acl_no_auth_commands(df_server):
+    admin = df_server.client()
+    await admin.execute_command("ACL SETUSER noauth_locked on >pass ~* -@all")
+    await admin.execute_command("ACL SETUSER noauth_other on >pass ~* +@all")
+    client = aioredis.Redis(
+        port=df_server.port, decode_responses=True, single_connection_client=True
+    )
+
+    # Like Valkey, a user without permissions can still switch users or reset the connection.
+    assert await client.execute_command("AUTH noauth_locked pass") == "OK"
+    await client.execute_command("HELLO 2 AUTH noauth_other pass")
+    assert await client.execute_command("AUTH noauth_locked pass") == "OK"
+    assert await client.execute_command("RESET") == "RESET"
+
+    # HELLO cannot switch users inside a script.
+    with pytest.raises(redis.exceptions.ResponseError, match="not allowed from script"):
+        await client.eval("return redis.call('HELLO', '2', 'AUTH', 'noauth_locked', 'pass')", 0)
+
+    await client.aclose()
+    await admin.aclose()
+
+
 async def test_acl_log(async_client):
     res = await async_client.execute_command("ACL LOG")
     assert [] == res
@@ -542,6 +612,21 @@ async def test_require_pass_with_acl_file_order(df_factory, tmp_dir):
     client = aioredis.Redis(username="default", password="jordan", port=df.port)
 
     assert await client.set("foo", "bar")
+
+
+async def test_acl_reset_requires_auth_after_default_password(df_factory):
+    df = df_factory.create()
+    df.start()
+    client = aioredis.Redis(port=df.port, decode_responses=True, single_connection_client=True)
+    assert await client.ping()
+
+    # Like Valkey, RESET checks the default user's current password.
+    await client.execute_command("ACL SETUSER default resetpass >secret")
+    assert await client.execute_command("RESET") == "RESET"
+    with pytest.raises(redis.exceptions.AuthenticationError, match="Authentication required"):
+        await client.get("foo")
+
+    await client.aclose()
 
 
 async def test_set_acl_file(async_client: aioredis.Redis, tmp_dir):

@@ -27,6 +27,7 @@ extern "C" {
 #include "redis/redis_aux.h"
 #include "server/blocking_controller.h"
 #include "server/command_registry.h"
+#include "server/journal/executor.h"
 #include "server/journal/journal.h"
 #include "server/main_service.h"
 #include "server/server_state.h"
@@ -335,6 +336,33 @@ TEST_F(DflyEngineTest, EvalSha) {
   EXPECT_THAT(resp, "c6459b95a0e81df97af6fdd49b1a9e0287a57363");
 }
 
+TEST_F(DflyEngineTest, EvalUnlock) {
+  const string script = R"(
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+redis.call("DEL", KEYS[1])
+return 1
+)";
+  const string sha = "b65bebd12bc1a39c8be8c6403d3b774c2e8d5fdb";
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), ErrArg("NOSCRIPT"));
+  EXPECT_EQ(Run({"set", "lock", "token"}), "OK");
+  EXPECT_THAT(Run({"eval", script, "1", "lock", "other"}), IntArg(0));
+  EXPECT_THAT(Run({"evalsha_ro", sha, "1", "lock", "token"}), ErrArg("read-only"));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock"}), IntArg(0));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), IntArg(1));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), IntArg(0));
+
+  auto metrics = GetMetrics();
+  auto stats = service_->mutable_registry()->NamedCallStats(metrics.cmd_call_stats);
+  EXPECT_THAT(stats, Contains(Pair("delex", Key(3))));
+
+  EXPECT_THAT(Run({"lpush", "lock", "token"}), IntArg(1));
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), ErrArg("WRONGTYPE"));
+  Run({"script", "flush"});
+  EXPECT_THAT(Run({"evalsha", sha, "1", "lock", "token"}), ErrArg("NOSCRIPT"));
+}
+
 TEST_F(DflyEngineTest, EvalShaNegativeZeroNumKeys) {
   EXPECT_THAT(Run({"evalsha", "k1", "-0"}), ErrArg(facade::kInvalidIntErr));
   EXPECT_THAT(Run({"eval", "return 1", "-0"}), ErrArg(facade::kInvalidIntErr));
@@ -573,6 +601,8 @@ TEST_F(DflyEngineTest, Bug207) {
     ASSERT_EQ(resp, "OK");
   }
 
+  // Eviction runs in the shard heartbeat, which may come only after the loop.
+  WaitUntilCondition([this] { return GetMetrics().db_stats[0].events.evicted_keys > 0; }, 1s);
   auto metrics = GetMetrics();
   size_t evicted = metrics.db_stats[0].events.evicted_keys;
   EXPECT_GT(evicted, 0) << FormatMetrics(metrics);
@@ -706,8 +736,13 @@ TEST_F(SingleThreadDflyEngineTest, MSetDoesNotEvictItsOwnKeys) {
   }
 
   size_t evicted = GetMetrics().db_stats[0].events.evicted_keys;
+  size_t hard_evicted = GetMetrics().events.hard_evictions;
   Run(args);
   EXPECT_GE(GetMetrics().db_stats[0].events.evicted_keys - evicted, PrimeTable::kSlotNum);
+
+  // Heartbeat eviction is off: every eviction here happened on insert.
+  EXPECT_EQ(GetMetrics().events.hard_evictions - hard_evicted,
+            GetMetrics().db_stats[0].events.evicted_keys - evicted);
   EXPECT_EQ(1, CheckedInt({"exists", "k0"}));
 }
 
@@ -778,6 +813,66 @@ TEST_F(DflyEngineTest, PUnsubscribe) {
 
   resp = Run({"punsubscribe"});
   EXPECT_THAT(resp.GetVec(), ElementsAre("punsubscribe", "b*", IntArg(0)));
+}
+
+TEST_F(DflyEngineTest, ShardChannels) {
+  single_response_ = false;
+
+  // Shard channels are a namespace of their own, which patterns do not match.
+  pp_->at(1)->Await([&] { return Run({"subscribe", "c"}); });
+  auto resp = pp_->at(1)->Await([&] { return Run({"psubscribe", "p*"}); });
+  EXPECT_THAT(resp, RespElementsAre("psubscribe", "p*", IntArg(2)));
+  resp = pp_->at(1)->Await([&] { return Run({"ssubscribe", "p1"}); });
+  EXPECT_THAT(resp, RespElementsAre("ssubscribe", "p1", IntArg(1)));
+
+  EXPECT_THAT(Run({"spublish", "p1", "shard"}), IntArg(1));
+  EXPECT_THAT(Run({"publish", "p1", "regular"}), IntArg(1));
+  EXPECT_THAT(Run({"spublish", "c", "none"}), IntArg(0));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c", "p1"}),
+              RespElementsAre("c", IntArg(1), "p1", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "c", "p1"}),
+              RespElementsAre("c", IntArg(0), "p1", IntArg(1)));
+  EXPECT_THAT(Run({"pubsub", "channels"}), RespElementsAre("c"));
+  EXPECT_THAT(Run({"pubsub", "shardchannels"}), RespElementsAre("p1"));
+
+  pp_->AwaitFiberOnAll([](ProactorBase* pb) {});
+  ASSERT_EQ(2, SubscriberMessagesLen("IO1"));
+  EXPECT_TRUE(GetPublishedMessage("IO1", 0).is_sharded);
+  EXPECT_EQ("shard", GetPublishedMessage("IO1", 0).message);
+  EXPECT_EQ("p*", GetPublishedMessage("IO1", 1).pattern);
+  EXPECT_EQ("regular", GetPublishedMessage("IO1", 1).message);
+
+  // Unsubscribing from all channels of one kind keeps the other kinds.
+  resp = pp_->at(1)->Await([&] { return Run({"sunsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("sunsubscribe", "p1", IntArg(0)));
+  EXPECT_THAT(Run({"publish", "c", "kept"}), IntArg(1));
+  resp = pp_->at(1)->Await([&] { return Run({"sunsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("sunsubscribe", ArgType(RespExpr::NIL), IntArg(0)));
+
+  pp_->at(1)->Await([&] { return Run({"ssubscribe", "s"}); });
+  resp = pp_->at(1)->Await([&] { return Run({"unsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("unsubscribe", "c", IntArg(1)));
+  resp = pp_->at(1)->Await([&] { return Run({"unsubscribe"}); });
+  EXPECT_THAT(resp, RespElementsAre("unsubscribe", ArgType(RespExpr::NIL), IntArg(1)));
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(1)));
+
+  // RESET drops shard channels too.
+  pp_->at(1)->Await([&] { return Run({"subscribe", "c"}); });
+  pp_->at(1)->Await([&] { return Run({"reset"}); });
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c"}), RespElementsAre("c", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numpat"}), IntArg(0));
+
+  // So does closing the connection.
+  pp_->at(1)->Await([&] {
+    Run({"subscribe", "c"});
+    Run({"psubscribe", "p*"});
+    Run({"ssubscribe", "s"});
+    service_->OnConnectionClose(GetConnection(GetId())->cntx());
+  });
+  EXPECT_THAT(Run({"pubsub", "shardnumsub", "s"}), RespElementsAre("s", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numsub", "c"}), RespElementsAre("c", IntArg(0)));
+  EXPECT_THAT(Run({"pubsub", "numpat"}), IntArg(0));
 }
 
 TEST_F(DflyEngineTest, MonitorSubscriptionsAccounting) {
@@ -1301,6 +1396,40 @@ TEST_F(DflyEngineTest, ReplicaofRejectOnLoad) {
   ASSERT_THAT(res, ErrArg("LOADING Dragonfly is loading the dataset in memory"));
 }
 
+// Runs a command the way replication and slot migration replay it, without a client connection.
+static facade::DispatchResult Replay(ProactorPool* pp, Service* service,
+                                     initializer_list<string_view> args) {
+  return pp->at(0)->Await([&] {
+    JournalExecutor executor{service};
+    journal::ParsedEntry::CmdData cmd{args.begin(), args.end(), args.size()};
+    return executor.Execute(0, cmd);
+  });
+}
+
+// Replayed commands have no connection to check for privileges, so TAKEN_OVER rejects their writes.
+TEST_F(DflyEngineTest, ReplayWhenTakenOver) {
+  service_->SwitchState(GlobalState::ACTIVE, GlobalState::TAKEN_OVER);
+  auto set_res = Replay(pp_.get(), service_.get(), {"set", "foo", "bar"});
+  auto ping_res = Replay(pp_.get(), service_.get(), {"ping"});
+  service_->SwitchState(GlobalState::TAKEN_OVER, GlobalState::ACTIVE);
+
+  EXPECT_EQ(set_res, facade::DispatchResult::ERROR);
+  EXPECT_EQ(ping_res, facade::DispatchResult::OK);
+  EXPECT_THAT(Run({"exists", "foo"}), IntArg(0));
+}
+
+// A replayed command that throws fails without closing a connection, since it has none.
+TEST_F(DflyEngineTest, ReplayHandlerThrows) {
+  auto handler = [](facade::CmdArgParser, CommandContext* cmd_cntx) {
+    cmd_cntx->SendOk();  // debug builds check that every command replies
+    throw std::runtime_error("handler failure");
+  };
+  std::move(*service_->mutable_registry()->Find("SET")).SetHandler(handler);
+
+  EXPECT_EQ(Replay(pp_.get(), service_.get(), {"set", "foo", "bar"}),
+            facade::DispatchResult::ERROR);
+}
+
 // TODO: to test transactions with a single shard since then all transactions become local.
 // To consider having a parameter in dragonfly engine controlling number of shards
 // unconditionally from number of cpus. TO TEST BLPOP under multi for single/multi argument case.
@@ -1573,6 +1702,69 @@ size_t DbSizeOnShard0() {
 }
 
 }  // namespace
+
+// A bump must skip its slot if another bump moved a different key there.
+TEST_F(DflyEngineTest, CacheBumpSkipsReusedSlotAfterWait) {
+  pp_->at(0)->Await([&] {
+    auto& ns = namespaces->GetDefaultNamespace();
+    auto& db = ns.GetDbSlice(0);
+    db.TEST_EnableCacheMode();
+    DbContext cntx{.ns = &ns, .db_index = 0, .time_now_ms = GetCurrentTimeMs()};
+    auto* table = db.GetTables(0);
+
+    // Stop at the first regular bucket with three keys in slots 0, 1 and 2.
+    string second, third;
+    const size_t capacity = table->capacity();
+    for (size_t i = 0; third.empty(); ++i) {
+      ASSERT_LT(i, capacity);
+      string key = StrCat("key:", i);
+      PrimeValue value;
+      value.SetString(key);
+      auto res = db.AddNew(cntx, key, std::move(value), 0);
+      ASSERT_TRUE(res.ok());
+      const auto& it = res->it.GetInnerIt();
+      if (it.bucket_id() < PrimeTable::kBucketNum && it.slot_id() == 2) {
+        auto prev = table->GetIterator(it.segment_id(), it.bucket_id(), 1);
+        ASSERT_TRUE(prev.IsOccupied());
+        second = prev->first.ToString();
+        third = key;
+      }
+    }
+
+    BlockedBucket snapshot;
+    snapshot.bucket = table->Find(second).bucket_address();
+    RegisterOnShard0(&snapshot);
+    absl::Cleanup unregister = [&] { UnregisterOnShard0(&snapshot); };
+
+    auto bump = [&](string_view key) {
+      // put the key in fetched items
+      ASSERT_TRUE(db.FindReadOnly(cntx, key, OBJ_STRING).ok());
+      db.OnCbFinishBlocking();
+    };
+    const auto bumps_before = db.GetStats().events.bumpups;
+
+    // will be blocked waiting for snapshot bucket
+    Fiber pending([&] { bump(second); });
+    absl::Cleanup resume = [&] {
+      ReleaseOnShard0(&snapshot);
+      pending.Join();
+    };
+    ASSERT_TRUE(snapshot.waiting.WaitFor(5s));
+
+    // bump third entry into second's slot while above bump of second is still blocked.
+    snapshot.blocked = false;
+    bump(third);
+    ASSERT_EQ(table->Find(third).slot_id(), 1u);
+
+    // unblock `bump(second)`, now it must not bump, as the key in that slot has changed.
+    std::move(resume).Invoke();
+
+    EXPECT_EQ(table->Find(third).slot_id(), 1u);
+    EXPECT_EQ(table->Find(second).slot_id(), 2u);
+    // only the latter bump succeeded. the former was skipped due to key mismatch.
+    EXPECT_EQ(db.GetStats().events.bumpups, bumps_before + 1);
+  });
+}
 
 // A bucket blocked by a snapshot does not stop active expiry of keys in other buckets.
 TEST_F(DflyEngineTest, HeartbeatExpiresWhileOtherBucketBlocked) {

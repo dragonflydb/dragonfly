@@ -6,6 +6,7 @@
 
 #include "base/logging.h"
 #include "core/detail/listpack_wrap.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/string_map.h"
 #include "server/db_slice.h"
@@ -91,7 +92,7 @@ int32_t FieldExpireTime(const DbContext& db_cntx, const PrimeValue& pv, string_v
     return it.HasExpiry() ? it.ExpiryTime() : -1;
   };
   return pv.ObjType() == OBJ_SET ? VisitSet(pv.RObjPtr(), get_expiry)
-                                 : get_expiry(static_cast<StringMap*>(pv.RObjPtr()));
+                                 : VisitMap(pv.RObjPtr(), get_expiry);
 }
 
 bool DeleteCollectionIfEmpty(DbSlice& db_slice, const DbContext& db_cntx, string_view key,
@@ -102,7 +103,7 @@ bool DeleteCollectionIfEmpty(DbSlice& db_slice, const DbContext& db_cntx, string
     return false;
 
   bool empty = obj_type == OBJ_SET ? VisitSet(pv.RObjPtr(), [](auto* s) { return s->Empty(); })
-                                   : static_cast<StringMap*>(pv.RObjPtr())->Empty();
+                                   : VisitMap(pv.RObjPtr(), [](auto* s) { return s->Empty(); });
   if (!empty)
     return false;
 

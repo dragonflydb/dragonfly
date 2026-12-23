@@ -21,8 +21,6 @@ class ConnectionContext;
 
 namespace dfly {
 
-class StringMap;
-
 namespace container_utils {
 
 // IsContainer returns true if the iterator points to a container type.
@@ -58,8 +56,9 @@ bool IterateSortedSet(const PrimeValue& pv, const IterateSortedFunc& func, size_
 
 bool IterateMap(const PrimeValue& pv, const IterateKVFunc& func, bool allow_yield = true);
 
-// Get StringMap pointer from primetable value. Sets expire time from db_context
-StringMap* GetStringMap(const PrimeValue& pv, const DbContext& db_context);
+// Returns the map backing a kEncodingStrMap2 HASH: StringMap* if --use_oah_map is false, OAHMap*
+// otherwise (dispatch via VisitMap). Sets expire time from db_context.
+void* GetStringMap(const PrimeValue& pv, const DbContext& db_context);
 
 using BlockingResultCb =
     std::function<void(Transaction*, EngineShard*, std::string_view /* key */)>;

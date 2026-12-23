@@ -8,6 +8,8 @@
 #include "core/sse_port.h"
 #ifdef __x86_64__
 #include <wmmintrin.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
 #endif
 #endif
 
@@ -193,6 +195,10 @@ uint16_t Crc16Scalar(std::string_view data) {
 }
 
 #ifdef DFLY_CRC16_HAS_CLMUL
+#if defined(__aarch64__) && defined(__linux__)
+const bool kCpuHasPmull = getauxval(AT_HWCAP) & HWCAP_PMULL;
+#endif
+
 DFLY_CRC16_CLMUL_TARGET uint16_t Crc16Clmul(std::string_view data) {
   const uint8_t* p = reinterpret_cast<const uint8_t*>(data.data());
   size_t len = data.size();

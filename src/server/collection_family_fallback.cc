@@ -17,6 +17,9 @@ using namespace std;
 void InitSetFamilyFlags() {
 }
 
+void InitHSetFamilyFlags() {
+}
+
 namespace {
 void Fail() {
   CHECK(false) << "Compiled without command support";
@@ -29,9 +32,17 @@ StreamMemTracker::StreamMemTracker() {
 void StreamMemTracker::UpdateStreamSize(PrimeValue& pv) const {
 }
 
-StringMap* HSetFamily::ConvertToStrMap(uint8_t* lp) {
+void* HSetFamily::ConvertToStrMap(uint8_t* lp) {
   Fail();
   return nullptr;
+}
+
+OpResult<std::optional<std::string>> HSetFamily::GetFieldValue(const OpArgs& op_args,
+                                                               std::string_view key,
+                                                               const PrimeValue& pv,
+                                                               std::string_view field) {
+  Fail();
+  return {};
 }
 
 void* SetFamily::ConvertToStrSet(const intset* is, size_t expected_len) {

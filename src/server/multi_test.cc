@@ -59,6 +59,13 @@ class MultiTest : public BaseFamilyTest {
   MultiTest() : BaseFamilyTest() {
     num_threads_ = kPoolThreadCount;
   }
+
+  void SetUp() override {
+    BaseFamilyTest::SetUp();
+
+    // RESET checks the default user's password, so the registry needs the nopass default user.
+    TestInitAclFam();
+  }
 };
 
 class ScriptJournalTest : public MultiTest, public testing::WithParamInterface<string_view> {
@@ -197,63 +204,6 @@ TEST_F(MultiTxTest, MultiUnlock) {
 
   for (auto key : keys)
     EXPECT_FALSE(IsLocked(0, key));
-}
-
-// Test that CancelScheduledTx successfully cancels a multi-shard transaction
-// that has been scheduled and armed but not yet executed on any shard.
-TEST_F(MultiTxTest, CancelScheduledTx) {
-  // Set initial values on keys spanning multiple shards.
-  Run({"mset", kKeySid0, "v0", kKeySid1, "v1", kKeySid2, "v2"});
-
-  // Suspend all shards with a global transaction. This prevents any other transaction
-  // from executing, ensuring the MSET stays armed but unexecuted.
-  TransactionSuspension suspension;
-  pp_->at(0)->Await([&] { suspension.Start(); });
-
-  // Launch MSET on a fiber. It will schedule and arm but block in run_barrier_.Wait()
-  // because the global suspension transaction holds all shards.
-  auto mset_fb = pp_->at(0)->LaunchFiber([&] {
-    Run("mset_client", {"MSET", kKeySid0, "new0", kKeySid1, "new1", kKeySid2, "new2"});
-  });
-
-  // Wait for the MSET transaction to be scheduled.
-  Transaction* mset_tx = nullptr;
-  ExpectConditionWithinTimeout([&] {
-    bool ready = false;
-    pp_->at(0)->Await([&] {
-      mset_tx = GetTransaction("mset_client");
-      ready = mset_tx != nullptr && mset_tx->IsScheduled();
-    });
-    return ready;
-  });
-
-  // Cancel the MSET transaction from proactor 0.
-  bool cancelled = false;
-  pp_->at(0)->Await([&] { cancelled = mset_tx->CancelScheduledTx(); });
-  EXPECT_TRUE(cancelled);
-
-  // Release the suspension so everything can proceed.
-  pp_->at(0)->Await([&] { suspension.Terminate(); });
-
-  mset_fb.Join();
-
-  // Verify the MSET's values did NOT take effect.
-  EXPECT_EQ(Run({"get", kKeySid0}), "v0");
-  EXPECT_EQ(Run({"get", kKeySid1}), "v1");
-  EXPECT_EQ(Run({"get", kKeySid2}), "v2");
-
-  // Verify no locks are held.
-  EXPECT_FALSE(IsLocked(0, kKeySid0));
-  EXPECT_FALSE(IsLocked(0, kKeySid1));
-  EXPECT_FALSE(IsLocked(0, kKeySid2));
-
-  // Verify tx queues are empty.
-  atomic_bool tx_empty{true};
-  shard_set->RunBriefInParallel([&](EngineShard* shard) {
-    if (!shard->txq()->Empty())
-      tx_empty.store(false);
-  });
-  EXPECT_TRUE(tx_empty);
 }
 
 TEST_F(MultiTest, MultiGlobalCommands) {
@@ -642,6 +592,13 @@ TEST_F(MultiTest, MultiCommandsWithBonusKeys) {
   Run({"zinterstore", kShard0Key3, "2", kShard0Key1, kShard0Key2, "z one extra"});
   resp = Run({"exec"});
   EXPECT_THAT(resp, RespElementsAre(ErrArg("syntax error")));
+
+  // A script forces the non-squashed path, where a key extraction error must not stop the replies
+  Run({"multi"});
+  Run({"eval", "return 1", "0"});
+  Run({"zinterstore", kShard0Key3, "5", kShard0Key1});
+  Run({"ping"});
+  EXPECT_THAT(Run({"exec"}), RespElementsAre(IntArg(1), ErrArg("syntax error"), "PONG"));
 }
 
 TEST_F(MultiTest, MultiHop) {
@@ -2020,6 +1977,20 @@ TEST_F(MultiTest, SquashedCallbackBadAlloc) {
   // The connection must stay in sync after the failed sub-command.
   EXPECT_EQ(Run({"ping"}), "PONG");
   EXPECT_EQ(Run({"get", kKey2}), "b");
+}
+
+// On the non-squashed path a handler throwing before its reply must not leave EXEC's array short.
+TEST_F(MultiTest, ExecHandlerThrows) {
+  absl::FlagSaver fs;
+  absl::SetFlag(&FLAGS_multi_exec_squash, false);
+
+  auto handler = [](CmdArgParser, CommandContext*) { throw std::runtime_error{"boom"}; };
+  std::move(*service_->mutable_registry()->Find("LPUSH")).SetHandler(handler);
+
+  Run({"multi"});
+  Run({"lpush", kKey1, "a"});
+  Run({"set", kKey2, "b"});
+  EXPECT_THAT(Run({"exec"}), RespElementsAre(ErrArg("Internal Error"), "OK"));
 }
 
 // A shard queue waiting on itself never recovers, so abort instead of hanging in TearDown.

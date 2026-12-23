@@ -13,7 +13,6 @@
 #include <fcntl.h>
 // For IORING_FSYNC_DATASYNC.
 #include <linux/io_uring.h>
-#include <unistd.h>
 
 #include "base/cycle_clock.h"
 #include "base/logging.h"
@@ -23,7 +22,9 @@
 namespace dfly {
 
 using namespace std;
+using util::fb2::Link;
 using util::fb2::OpenLinux;
+using util::fb2::Unlink;
 
 namespace {
 
@@ -31,10 +32,6 @@ constexpr uint32_t kAofSyncMs = 1000;
 
 error_code IoError(int res) {
   return res < 0 ? error_code{-res, system_category()} : make_error_code(errc::io_error);
-}
-
-error_code LastErrno() {
-  return {errno, system_category()};
 }
 
 }  // namespace
@@ -91,13 +88,13 @@ error_code AofSegmentWriter::Open(uint64_t seq) {
   bool linked = false;
   absl::Cleanup cleanup = [&] {
     file_.reset();
-    unlink(tmp_path.c_str());
+    std::ignore = Unlink(tmp_path.c_str());
     if (linked)
-      unlink(path.c_str());
+      std::ignore = Unlink(path.c_str());
   };
 
   // A stale tmp may be a second name of an existing segment: drop the name, never truncate it.
-  unlink(tmp_path.c_str());
+  std::ignore = Unlink(tmp_path.c_str());
   auto res = OpenLinux(tmp_path, O_CREAT | O_EXCL | O_WRONLY, 0644 /* rw-r--r-- */);
   if (!res)
     return res.error();
@@ -109,12 +106,13 @@ error_code AofSegmentWriter::Open(uint64_t seq) {
   // Header is durable now
 
   // link() fails with EEXIST instead of replacing an existing segment.
-  if (link(tmp_path.c_str(), path.c_str()) != 0)
-    return LastErrno();
+  RETURN_ON_ERR(Link(tmp_path.c_str(), path.c_str()));
   linked = true;
+
   // Fails only if the disk dies; the segment is valid, so a stray tmp is just clutter.
-  if (unlink(tmp_path.c_str()) != 0)
-    LOG(WARNING) << "Failed to remove " << tmp_path << ": " << LastErrno().message();
+  if (error_code ec = Unlink(tmp_path.c_str()); ec)
+    LOG(WARNING) << "Failed to remove " << tmp_path << ": " << ec.message();
+
   // Only the final name remains.
   RETURN_ON_ERR(AofSyncDir(dir_));
   std::move(cleanup).Cancel();
@@ -175,8 +173,7 @@ error_code AofSegmentWriter::Discard() {
   DCHECK_EQ(tick_id_, 0u);
   RETURN_ON_ERR(file_->Close());
   string path = absl::StrCat(dir_, "/", SegmentName(shard_id_, seq_));
-  if (unlink(path.c_str()) != 0)
-    return LastErrno();
+  RETURN_ON_ERR(Unlink(path.c_str()));
   return AofSyncDir(dir_);
 }
 

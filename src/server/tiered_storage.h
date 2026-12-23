@@ -160,7 +160,7 @@ class TieredStorage : public TieredStorageBase {
                     tiering::ReadOptions options = {});
 
   // Whether newly offloaded values should be cooled (added to cool queue) now
-  bool ShouldCool() const;
+  bool ShouldCool(TieringHint hint) const;
 
   // Moves pv contents to the cool storage and updates pv to point to it.
   void CoolDown(DbIndex db_ind, std::string_view str, const tiering::DiskSegment& segment,
@@ -177,7 +177,7 @@ class TieredStorage : public TieredStorageBase {
   // tiered_repack_scan_budget_us. Disabled by default.
   void RunRepackScan(DbIndex dbid);
 
-  PrimeValue DeleteCool(tiering::TieredCoolRecord* record);
+  PrimeValue TakeCoolValue(tiering::TieredCoolRecord* record);
   tiering::TieredCoolRecord* PopCool();
 
   detail::DashCursor offloading_cursor_;  // where RunOffloading left off

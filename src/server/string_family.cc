@@ -118,8 +118,9 @@ class SetCmd {
 
   struct SetParams {
     uint16_t flags = SET_ALWAYS;
+    TieringHint tiering_hint = TieringHint::kDefault;
     uint32_t memcache_flags = 0;
-    uint64_t expire_after_ms = 0;  // Relative value based on now. 0 means no expiration.
+    uint64_t expire_at_ms = 0;                   // Absolute deadline. 0 means no expiration.
     optional<StringResult>* prev_val = nullptr;  // if set, previous value will be stored if found
     BackPressureFuture* backpressure = nullptr;
     bool expire_in_past = false;  // the parsed absolute expiration has already elapsed
@@ -579,6 +580,16 @@ OpResult<array<int64_t, 5>> OpThrottle(const OpArgs& op_args, const string_view 
         return res.status();
       }
     }
+
+    // Journal the resulting state so replay does not depend on the clock.
+    if (op_args.shard->journal()) {
+      // Finish mutation accounting before journaling, which may suspend.
+      if (res)
+        res->post_updater.Run();
+      const string tat_str = absl::StrCat(new_tat_ns);
+      const string at_str = absl::StrCat(new_tat_ms);
+      RecordJournal(op_args, "SET", {key, tat_str, "PXAT", at_str});
+    }
   }
 
   return array<int64_t, 5>{limited ? 1 : 0, limit, remaining, retry_after_ms, reset_after_ms};
@@ -634,9 +645,8 @@ using SearchMut = SearchKey<DbSlice::Iterator>;
 using SearchConst = SearchKey<DbSlice::ConstIterator>;
 
 template <typename Iter>
-void CollectKeys(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags,
-                 const Transaction* t, EngineShard* shard, SearchKey<Iter> find_op,
-                 MGetResponse* response) {
+void CollectKeys(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Transaction* t,
+                 EngineShard* shard, SearchKey<Iter> find_op, MGetResponse* response) {
   ShardArgs keys = t->GetShardArgs(shard->shard_id());
   DCHECK(!keys.Empty());
 
@@ -667,12 +677,6 @@ void CollectKeys(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags
     dest.it = *it_res;
     const PrimeValue& pv = dest.it->second;
     dest.borrowed = TryBorrowString(pv);
-
-    // Memcache replies take the value as a plain string_view, so only raw borrows work there.
-    // TODO: add a BorrowedString overload of MCReplyBuilder::SendValue that decodes via
-    // WriteDecodedAscii, so encoded values can be borrowed too. Will be fixed in a follow-up PR.
-    if (dest.borrowed && is_mc && dest.borrowed->IsEncoded())
-      dest.borrowed.reset();
 
     if (!dest.borrowed)
       total_size += pv.Size();
@@ -945,7 +949,7 @@ OpResult<DbSlice::Iterator> FindKeyAndSetExpiry(const GetAndTouchParams& params)
   return find_res->it;
 }
 
-void OpMGet(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags, const Transaction* t,
+void OpMGet(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Transaction* t,
             EngineShard* shard, const DbSlice::ExpireParams* gat_params, MGetResponse* response) {
   if (gat_params) {
     SearchMut find_op = [&](string_view key) {
@@ -956,7 +960,7 @@ void OpMGet(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags, con
           .key = key,
       });
     };
-    CollectKeys(std::move(wait_bc), is_mc, cmd_flags, t, shard, std::move(find_op), response);
+    CollectKeys(std::move(wait_bc), cmd_flags, t, shard, std::move(find_op), response);
     return;
   }
 
@@ -964,7 +968,7 @@ void OpMGet(BlockingCounter wait_bc, bool is_mc, MemcacheCmdFlags cmd_flags, con
     const DbSlice& db_slice = t->GetDbSlice(shard->shard_id());
     return db_slice.FindReadOnly(t->GetDbContext(), key, OBJ_STRING);
   };
-  CollectKeys(std::move(wait_bc), is_mc, cmd_flags, t, shard, std::move(find_op), response);
+  CollectKeys(std::move(wait_bc), cmd_flags, t, shard, std::move(find_op), response);
 }
 
 OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value) {
@@ -973,6 +977,9 @@ OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value
   DCHECK(db_slice.IsDbValid(op_args_.db_cntx.db_index));
   VLOG(2) << "Set " << key << "(" << db_slice.shard_id() << ") ";
 
+  // Replicas and replay store a passed deadline instead, and keep the key until the logged DEL.
+  const bool expired = params.expire_in_past && db_slice.AllowExpiredDeletions();
+
   if (params.IsConditionalSet()) {
     auto find_res = db_slice.FindMutable(op_args_.db_cntx, key);
     if (auto status = CachePrevIfNeeded(params, find_res.it); status != OpStatus::OK)
@@ -980,7 +987,7 @@ OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value
 
     if (params.flags & SET_IF_EXISTS) {
       if (IsValid(find_res.it)) {
-        if (params.expire_in_past)
+        if (expired)
           return DeleteExpiredKey(key, &find_res);
         return SetExisting(params, value, &find_res);
       } else {
@@ -992,11 +999,11 @@ OpStatus SetCmd::Set(const SetParams& params, string_view key, string_view value
         return OpStatus::SKIPPED;
       }
       // The new value would already be expired: nothing to create.
-      if (params.expire_in_past)
+      if (expired)
         return OpStatus::OK;
       // else AddNew() is called below
     }
-  } else if (params.expire_in_past) {
+  } else if (expired) {
     // Unconditional set with an elapsed expiration: delete the existing key instead of storing.
     auto find_res = db_slice.FindMutable(op_args_.db_cntx, key);
     if (auto status = CachePrevIfNeeded(params, find_res.it); status != OpStatus::OK)
@@ -1034,8 +1041,7 @@ OpStatus SetCmd::SetExisting(const SetParams& params, string_view value,
   EngineShard* shard = op_args_.shard;
 
   auto& db_slice = op_args_.GetDbSlice();
-  uint64_t at_ms =
-      params.expire_after_ms ? params.expire_after_ms + op_args_.db_cntx.time_now_ms : 0;
+  uint64_t at_ms = params.expire_at_ms;
 
   if (!(params.flags & SET_KEEP_EXPIRE)) {
     if (at_ms) {
@@ -1082,9 +1088,8 @@ void SetCmd::AddNew(const SetParams& params, DbSlice::ItAndUpdater& it_upd, std:
   const auto& it = it_upd.it;
   it->second = PrimeValue{value};
 
-  if (params.expire_after_ms) {
-    db_slice.AddExpire(op_args_.db_cntx.db_index, it,
-                       params.expire_after_ms + op_args_.db_cntx.time_now_ms);
+  if (params.expire_at_ms) {
+    db_slice.AddExpire(op_args_.db_cntx.db_index, it, params.expire_at_ms);
   }
 
   if (params.memcache_flags) {
@@ -1111,6 +1116,7 @@ void SetCmd::PostEdit(const SetParams& params, std::string_view key, std::string
   // If we are beyond the offloading threshold, StashPrimeValue may populate a backpressure future
   // via the provided out-parameter.
   if (auto* ts = shard->tiered_storage(); ts) {
+    pv->SetTieringHint(params.tiering_hint);
     StashPrimeValue(op_args_.db_cntx.db_index, key, *pk, pv, ts, params.backpressure);
   }
 
@@ -1130,7 +1136,7 @@ void SetCmd::RecordJournal(const SetParams& params, string_view key, string_view
 
   std::string exp_str;
   if (params.flags & SET_EXPIRE_AFTER_MS) {
-    exp_str = absl::StrCat(params.expire_after_ms + op_args_.db_cntx.time_now_ms);
+    exp_str = absl::StrCat(params.expire_at_ms);
     cmds.insert(cmds.end(), {"PXAT", exp_str});
   } else if (params.flags & SET_KEEP_EXPIRE) {
     cmds.push_back("KEEPTTL");
@@ -1147,6 +1153,7 @@ void SetCmd::RecordJournal(const SetParams& params, string_view key, string_view
 
   // Skip NX/XX because SET operation was executed.
   // Skip GET, because its not important on replica.
+  // TH is a local placement hint, not part of the replicated data.
 
   dfly::RecordJournal(op_args_, "SET", ArgSlice{cmds});
 }
@@ -1182,6 +1189,7 @@ OpStatus SetCmd::CachePrevIfNeeded(const SetCmd::SetParams& params, DbSlice::Ite
 struct SetOpts {
   ExpiryOption expiry;
   uint16_t flags = SetCmd::SET_ALWAYS;
+  TieringHint tiering_hint = TieringHint::kDefault;
   uint32_t memcache_flags = 0;
 };
 
@@ -1191,6 +1199,8 @@ std::variant<SetCmd::SetParams, facade::ErrorReply> ParseSetParams(CmdArgParser 
       Into(&SetOpts::expiry, ExpiryOneOf()),
       Flags(&SetOpts::flags, "GET", SetCmd::SET_GET, "STICK", SetCmd::SET_STICK, "KEEPTTL",
             SetCmd::SET_KEEP_EXPIRE, "XX", SetCmd::SET_IF_EXISTS, "NX", SetCmd::SET_IF_NOTEXIST),
+      OneOf("", Choice("TH", &SetOpts::tiering_hint, "COLD", TieringHint::kCold, "COOL",
+                       TieringHint::kCool)),
       Field("_MCFLAGS", &SetOpts::memcache_flags)));
 
   SetOpts opts;
@@ -1201,10 +1211,11 @@ std::variant<SetCmd::SetParams, facade::ErrorReply> ParseSetParams(CmdArgParser 
 
   SetCmd::SetParams sparams;
   sparams.flags = opts.flags;
+  sparams.tiering_hint = opts.tiering_hint;
   sparams.memcache_flags = opts.memcache_flags;
 
   optional<DbSlice::ExpireParams> expiry;
-  // The transaction time: the same clock that anchors expire_after_ms during execution.
+  // The transaction time, the clock the command runs at.
   const uint64_t now_ms = cmd_cntx->tx()->GetDbContext().time_now_ms;
   if (opts.expiry.value) {
     if (*opts.expiry.value <= 0)
@@ -1229,10 +1240,8 @@ std::variant<SetCmd::SetParams, facade::ErrorReply> ParseSetParams(CmdArgParser 
     auto [rel_ms, abs_ms] = expiry->Calculate(now_ms, true);
     if (abs_ms < 0)
       return facade::ErrorReply{InvalidExpireTime("set")};
-    if (rel_ms <= 0)
-      sparams.expire_in_past = true;
-    else
-      sparams.expire_after_ms = rel_ms;
+    sparams.expire_in_past = rel_ms <= 0;
+    sparams.expire_at_ms = abs_ms;
   }
 
   auto has_mask = [&](uint16_t m) { return (sparams.flags & m) == m; };
@@ -1311,7 +1320,7 @@ cmd::CmdR CmdSetExGeneric(CmdArgParser parser, CommandContext* cmd_cntx) {
     co_return err.MakeReply();
 
   const ExpT type = cmd_name.front() == 'P' ? ExpT::PX : ExpT::EX;
-  const uint64_t now_ms = GetCurrentTimeMs();
+  const uint64_t now_ms = cmd_cntx->tx()->GetDbContext().time_now_ms;
   DbSlice::ExpireParams expiry{type, exp_int, now_ms};
 
   auto [_, abs_ms] = expiry.Calculate(now_ms, false);
@@ -1320,7 +1329,7 @@ cmd::CmdR CmdSetExGeneric(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   SetCmd::SetParams sparams;
   sparams.flags |= SetCmd::SET_EXPIRE_AFTER_MS;
-  sparams.expire_after_ms = expiry.Calculate(now_ms, true).first;
+  sparams.expire_at_ms = expiry.Calculate(now_ms, true).second;
 
   bool explicit_journal = cmd_cntx->cid()->opt_mask() & CO::NO_AUTOJOURNAL;
   auto cb = [&](Transaction* t, EngineShard* shard) {
@@ -1595,7 +1604,7 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
   auto cb = [&](Transaction* t, EngineShard* shard) {
     ShardId sid = shard->shard_id();
     MGetResponse& resp = mget_resp[sid];
-    OpMGet(tiering_bc, is_mc, cmd_flags, t, shard, gat_ptr, &resp);
+    OpMGet(tiering_bc, cmd_flags, t, shard, gat_ptr, &resp);
 
     // Reorder shard resuls based on key indices in commands
     ShardArgs shard_args = t->GetShardArgs(sid);
@@ -1626,7 +1635,10 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
     facade::MCRender mc_render{cmd_cntx->mc_command()->cmd_flags};
     for (size_t i = 0; i < arg_len; ++i) {
       const auto& entry = mget_results[i];
-      if (entry) {
+      if (entry && entry->borrowed) {
+        mc_builder->SendValue(cmd_flags, cmd_cntx->at(i), *entry->borrowed, 0, entry->mc_flag,
+                              entry->ttl_sec);
+      } else if (entry) {
         mc_builder->SendValue(cmd_cntx->mc_command()->cmd_flags, cmd_cntx->at(i), entry->value, 0,
                               entry->mc_flag, entry->ttl_sec);
       } else {
@@ -1642,8 +1654,6 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
       if (!entry) {
         redis_builder->SendNull();
       } else if (entry->borrowed) {
-        // Builders that need the borrow past this call (capture) steal it; otherwise it stays in
-        // mget_results, which outlives the ReplyScope, so queued iovecs remain valid until flush.
         redis_builder->SendBulkStringBorrowed(std::move(*entry->borrowed));
       } else {
         redis_builder->SendBulkString(entry->value);
@@ -1904,8 +1914,9 @@ void RegisterStringFamily(CommandRegistry* registry) {
       << CI{"GETRANGE", CO::READONLY, 4, 1, 1}.SetAsyncHandler(CmdGetRange)
       << CI{"SUBSTR", CO::READONLY, 4, 1, 1}.SetAsyncHandler(CmdGetRange)  // Alias for GetRange
       << CI{"SETRANGE", CO::JOURNALED | CO::DENYOOM, 4, 1, 1}.SetAsyncHandler(CmdSetRange)
-      << CI{"CL.THROTTLE", CO::RW | CO::DENYOOM | CO::FAST, -5, 1, 1, acl::THROTTLE}.HFUNC(
-             ClThrottle)
+      << CI{"CL.THROTTLE", CO::RW | CO::DENYOOM | CO::FAST | CO::NO_AUTOJOURNAL, -5, 1, 1,
+            acl::THROTTLE}
+             .HFUNC(ClThrottle)
       << CI{"GAT", CO::RW | CO::DENYOOM | CO::NO_AUTOJOURNAL | CO::HIDDEN, -2, 1, -1}
              .SetAsyncHandler(CmdGAT);
 }

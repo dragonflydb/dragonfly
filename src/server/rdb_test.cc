@@ -21,6 +21,7 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 
+#include "base/cycle_clock.h"
 #include "base/flags.h"
 #include "base/gtest.h"
 #include "base/hash.h"
@@ -45,6 +46,7 @@ extern "C" {
 #endif
 #include "server/serializer_commons.h"
 #include "server/server_state.h"
+#include "server/snapshot.h"
 #include "server/test_utils.h"
 #include "strings/human_readable.h"
 
@@ -69,6 +71,9 @@ ABSL_DECLARE_FLAG(std::string, dbfilename);
 ABSL_DECLARE_FLAG(bool, df_snapshot_format);
 ABSL_DECLARE_FLAG(uint32_t, max_rdb_save_serialize_buffer_capacity);
 ABSL_DECLARE_FLAG(uint32_t, dbnum);
+ABSL_DECLARE_FLAG(bool, aof);
+ABSL_DECLARE_FLAG(std::string, dir);
+ABSL_DECLARE_FLAG(bool, force_epoll);
 
 namespace {
 
@@ -854,6 +859,154 @@ TEST_F(RdbTest, FailedCloudSaveAbortsUploads) {
   }
 }
 
+namespace {
+
+// Local storage that counts its syncs. A sync fails with `file_ec` or `dir_ec` when it is set.
+class SyncCountingStorage : public detail::FileSnapshotStorage {
+ public:
+  SyncCountingStorage(fb2::FiberQueueThreadPool* fq_threadpool, error_code file_ec,
+                      error_code dir_ec)
+      : FileSnapshotStorage(fq_threadpool), file_ec_(file_ec), dir_ec_(dir_ec) {
+  }
+
+  error_code SyncFile(const string& path) override {
+    ++synced_files;
+    return file_ec_ ? file_ec_ : FileSnapshotStorage::SyncFile(path);
+  }
+
+  error_code SyncDir(const string& dir) override {
+    ++synced_dirs;
+    return dir_ec_ ? dir_ec_ : FileSnapshotStorage::SyncDir(dir);
+  }
+
+  atomic_uint synced_files = 0, synced_dirs = 0;
+
+ private:
+  error_code file_ec_, dir_ec_;
+};
+
+// Runs a DFS save through `storage` on `proactor` and returns its error.
+GenericError RunDfsSave(ProactorBase* proactor, Service* service,
+                        shared_ptr<detail::SnapshotStorage> storage, string_view basename,
+                        bool aof_checkpoint) {
+  GenericError error;
+  proactor->Await([&] {
+    boost::intrusive_ptr<Transaction> trans(new Transaction{service->FindCmd("SAVE")});
+    trans->InitByArgs(&namespaces->GetDefaultNamespace(), 0, {});
+    detail::SaveStagesController controller(
+        {true, {}, basename, trans.get(), service, storage, false, aof_checkpoint});
+    ASSERT_FALSE(controller.Init());
+    controller.Start();
+    controller.WaitAllSnapshots();
+    error = controller.Finalize().error;
+  });
+  return error;
+}
+
+}  // namespace
+
+// A local save syncs each file before the renames and the directory after them, so SAVE replies
+// only once the snapshot survives a power loss. A failed file sync fails the save and publishes
+// nothing. A failed directory sync fails the save after the renames, so the files stay. A sync the
+// filesystem doesn't support only logs a warning.
+TEST_F(RdbTest, LocalSaveSyncsFiles) {
+  Run({"debug", "populate", "1000"});
+  const error_code kIoError = make_error_code(errc::io_error);
+  const error_code kNotSupported = make_error_code(errc::not_supported);
+  const pair<error_code, error_code> sync_errors[] = {
+      {{}, {}}, {kIoError, {}}, {{}, kIoError}, {kNotSupported, kNotSupported}};
+
+  // Covers both FileSnapshotStorage paths: io_uring, and the thread pool used under epoll.
+  fb2::FiberQueueThreadPool fq_threadpool(2);
+  vector<fb2::FiberQueueThreadPool*> pools = {&fq_threadpool};
+  if (pp_->at(0)->GetKind() == ProactorBase::IOURING)
+    pools.push_back(nullptr);
+
+  unsigned save_id = 0;
+  for (fb2::FiberQueueThreadPool* pool : pools) {
+    for (const auto& [file_ec, dir_ec] : sync_errors) {
+      SCOPED_TRACE(StrCat("thread pool: ", pool != nullptr, ", file sync: ", file_ec.message(),
+                          ", dir sync: ", dir_ec.message()));
+      auto storage = make_shared<SyncCountingStorage>(pool, file_ec, dir_ec);
+      const string basename = StrCat(absl::GetFlag(FLAGS_dbfilename), "_sync", save_id++);
+      GenericError error = RunDfsSave(pp_->at(0), service_.get(), storage, basename, false);
+
+      auto files = io::StatFiles(StrCat(basename, "*"));
+      ASSERT_TRUE(files);
+      if (file_ec == kIoError) {
+        EXPECT_TRUE(error);
+        EXPECT_EQ(storage->synced_files, 1u);
+        EXPECT_EQ(storage->synced_dirs, 0u);
+        EXPECT_TRUE(files->empty());
+        continue;
+      }
+
+      if (dir_ec == kIoError)
+        EXPECT_THAT(error.Format(), HasSubstr("Failed to sync directory"));
+      else
+        EXPECT_FALSE(error) << error.Format();
+      EXPECT_EQ(storage->synced_files, shard_set->size() + 1);
+      EXPECT_EQ(storage->synced_dirs, 1u);
+      EXPECT_EQ(files->size(), shard_set->size() + 1);
+      for (const auto& file : *files)
+        EXPECT_TRUE(absl::EndsWith(file.name, ".dfs")) << file.name;
+    }
+  }
+}
+
+#ifdef __linux__
+// Runs with --aof, so a save can be an AOF checkpoint. Not an RdbTest: --aof needs {timestamp} in
+// --dbfilename, which RdbTest sets without one.
+class RdbAofTest : public BaseFamilyTest {
+ protected:
+  void SetUp() override {
+    if (absl::GetFlag(FLAGS_force_epoll))
+      GTEST_SKIP() << "--aof needs io_uring";
+    dir_ = base::GetTestTempPath("rdb_aof");
+    filesystem::remove_all(dir_);
+    filesystem::create_directories(dir_);
+    SetFlag(&FLAGS_aof, true);
+    SetFlag(&FLAGS_dir, dir_);
+    BaseFamilyTest::SetUp();
+
+    // The AOF is restored in the background; the server stays LOADING until the streamers run.
+    ASSERT_TRUE(WaitUntilCondition(
+        [&] {
+          return pp_->at(0)->Await(
+              [] { return ServerState::tlocal()->gstate() == GlobalState::ACTIVE; });
+        },
+        chrono::seconds(10)));
+  }
+
+  void TearDown() override {
+    // A skipped SetUp never started the service.
+    if (shard_set)
+      BaseFamilyTest::TearDown();
+  }
+
+  absl::FlagSaver saver_;
+  string dir_;
+};
+
+// Unlike a plain save, an AOF checkpoint fails on a sync the filesystem doesn't support, since its
+// manifest must name a durable base.
+TEST_F(RdbAofTest, CheckpointFailsOnUnsupportedSync) {
+  Run({"set", "a", "1"});
+  const error_code kNotSupported = make_error_code(errc::not_supported);
+
+  auto storage = make_shared<SyncCountingStorage>(nullptr, kNotSupported, error_code{});
+  GenericError error = RunDfsSave(pp_->at(0), service_.get(), storage, "file_sync", true);
+  EXPECT_THAT(error.Format(), AllOf(HasSubstr("Failed to sync"), Not(HasSubstr("directory"))));
+  EXPECT_EQ(storage->synced_files, 1u);
+  EXPECT_EQ(storage->synced_dirs, 0u);
+
+  storage = make_shared<SyncCountingStorage>(nullptr, error_code{}, kNotSupported);
+  error = RunDfsSave(pp_->at(0), service_.get(), storage, "dir_sync", true);
+  EXPECT_THAT(error.Format(), HasSubstr("Failed to sync directory"));
+  EXPECT_EQ(storage->synced_dirs, 1u);
+}
+#endif
+
 TEST_F(RdbTest, SaveManyDbs) {
   Run({"debug", "populate", "50000"});
   pp_->at(1)->Await([&] {
@@ -1590,6 +1743,18 @@ TEST_F(RdbTest, LoadSkipsEmptyKey) {
   EXPECT_THAT(Run({"exists", "e"}), IntArg(0));
 }
 
+// Header-only intset 'i' (int16 encoding, 0 members), as saved by older versions, followed by
+// string 'f'. The empty intset must be skipped without aborting the load.
+TEST_F(RdbTest, LoadSkipsEmptyIntset) {
+  uint8_t rdb[] = {0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31, 0x31, 0xfe, 0x00, 0x0b, 0x01,
+                   0x69, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x66,
+                   0x01, 0x76, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  auto ec = LoadRdbBytes(rdb, sizeof(rdb));
+  ASSERT_FALSE(ec) << ec.message();
+  EXPECT_EQ(Run("get f"), "v");
+  EXPECT_THAT(Run("exists i"), IntArg(0));
+}
+
 // Odd hash listpack (f1, v1, f2) on the file-load path must fail the load, else HGETALL
 // NULL-derefs the unpaired value.
 TEST_F(RdbTest, LoadRejectsOddHashListpack) {
@@ -2298,6 +2463,82 @@ TEST_F(RdbTest, LoadRejectsHugeDeclaredLength) {
       service_->server_family().Load(rdb_file, ServerFamily::LoadExistingKeys::kFail).Get());
 
   EXPECT_EQ(err, RdbError(rdb::errc::rdb_file_corrupted));
+}
+
+// Builds a listpack whose single 32-bit-string entry declares far more bytes than are present.
+// The header total-size field and the EOF terminator stay consistent, so shallow validation
+// accepts it; only a deep walk detects that the entry runs past the allocation.
+std::string ForgedListpack() {
+  constexpr uint32_t kForgedLen = 0x40000000;  // declared length, one byte actually present
+  std::string entry;
+  entry.push_back(static_cast<char>(0xF0));  // 32-bit string marker
+  uint8_t len[4];
+  absl::little_endian::Store32(len, kForgedLen);
+  entry.append(reinterpret_cast<const char*>(len), sizeof(len));
+  entry.push_back('A');
+
+  std::string lp;
+  uint8_t hdr[6];
+  absl::little_endian::Store32(hdr, 6 + entry.size() + 1);  // total bytes: header + entry + EOF
+  absl::little_endian::Store16(hdr + 4, 1);                 // numele
+  lp.append(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+  lp.append(entry);
+  lp.push_back(static_cast<char>(0xFF));  // LP_EOF
+  return lp;
+}
+
+// A set listpack (RDB type 20) with a forged entry length must fail the file/replication load
+// instead of reading past the allocation while the set is built.
+TEST_F(RdbTest, LoadRejectsForgedSetListpack) {
+  string body;
+  AppendDbHeader(&body);
+  body.push_back(static_cast<char>(RDB_TYPE_SET_LISTPACK));
+  AppendString(&body, "s");
+  AppendString(&body, ForgedListpack());
+
+  EXPECT_EQ(LoadRdbBounded(WrapInRdb(body)), RdbError(rdb::errc::rdb_file_corrupted));
+  EXPECT_THAT(Run({"exists", "s"}), IntArg(0));
+  Run({"smembers", "s"});  // must not crash
+}
+
+// A quicklist-2 (RDB type 18) packed node with a forged entry length: same deep check as the set
+// path, since the list node is also built by walking the listpack.
+TEST_F(RdbTest, LoadRejectsForgedListQuicklist) {
+  string body;
+  AppendDbHeader(&body);
+  body.push_back(static_cast<char>(RDB_TYPE_LIST_QUICKLIST_2));
+  AppendString(&body, "l");
+  AppendLen(&body, 1);  // one node
+  AppendLen(&body, 2);  // QUICKLIST_NODE_CONTAINER_PACKED
+  AppendString(&body, ForgedListpack());
+
+  EXPECT_EQ(LoadRdbBounded(WrapInRdb(body)), RdbError(rdb::errc::rdb_file_corrupted));
+  EXPECT_THAT(Run({"exists", "l"}), IntArg(0));
+  Run({"lrange", "l", "0", "-1"});  // must not crash
+}
+
+// An intset (RDB type 11) with a duplicate record passes shallow validation but violates the
+// sorted/unique invariant; the deep check must reject it on the file/replication path too.
+TEST_F(RdbTest, LoadRejectsForgedIntset) {
+  std::string is;
+  uint8_t hdr[8];
+  absl::little_endian::Store32(hdr, 2);      // encoding = INTSET_ENC_INT16
+  absl::little_endian::Store32(hdr + 4, 2);  // length = 2
+  is.append(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+  uint8_t rec[2];
+  absl::little_endian::Store16(rec, 5);
+  is.append(reinterpret_cast<const char*>(rec), sizeof(rec));  // 5
+  is.append(reinterpret_cast<const char*>(rec), sizeof(rec));  // 5 again (duplicate)
+
+  string body;
+  AppendDbHeader(&body);
+  body.push_back(static_cast<char>(RDB_TYPE_SET_INTSET));
+  AppendString(&body, "i");
+  AppendString(&body, is);
+
+  EXPECT_EQ(LoadRdbBounded(WrapInRdb(body)), RdbError(rdb::errc::rdb_file_corrupted));
+  EXPECT_THAT(Run({"exists", "i"}), IntArg(0));
+  Run({"smembers", "i"});  // must not crash
 }
 
 TEST_F(RdbTest, LoadRejectsTruncatedFile) {
@@ -3021,12 +3262,19 @@ TEST_F(RdbTest, InterleavedLoad) {
   }
   ASSERT_EQ(Shard(key, shard_set->size()), 1u);
 
-  std::string a1;
-  // hash chunk 1
-  a1.push_back(RDB_TYPE_HASH);
-  AppendString(&a1, key);
-  AppendLen(&a1, 2);
-  AddKV(&a1, "f1", "v1");
+  auto start_hash = [&](uint32_t id, std::string_view field, std::string_view value) {
+    std::string chunk;
+    chunk.push_back(RDB_TYPE_HASH);
+    AppendString(&chunk, key);
+    AppendLen(&chunk, 2);
+    AddKV(&chunk, field, value);
+    return MakeTaggedChunk(id, chunk);
+  };
+  auto finish_hash = [](uint32_t id, std::string_view field, std::string_view value) {
+    std::string chunk;
+    AddKV(&chunk, field, value);
+    return MakeTaggedChunk(id, chunk);
+  };
 
   // string
   std::string b;
@@ -3034,25 +3282,20 @@ TEST_F(RdbTest, InterleavedLoad) {
   AppendString(&b, "b");
   AppendString(&b, "plain");
 
-  // hash chunk 2
-  std::string a2;
-  AddKV(&a2, "f2", "v2");
-
-  std::string body;
-  // chunk for db 0
-  body += MakeTaggedChunk(1, a1);
-  // simple string b=plain
+  // Both streams target the same key in DB 0. Stream 1 finishes last and replaces stream 2.
+  std::string body = start_hash(1, "f1", "v1");
+  body += start_hash(2, "f3", "v3");
   body += b;
   body.push_back(static_cast<char>(RDB_OPCODE_SELECTDB));
-  // switch to db 1
   AppendLen(&body, 1);
-  // back to chunk for db 0
-  body += MakeTaggedChunk(1, a2);
+  body += finish_hash(2, "f4", "v4");
+  body += finish_hash(1, "f2", "v2");
 
   auto ec = pp_->at(0)->Await([&] { return LoadRdbData(service_.get(), WrapInRdb(body)); });
   ASSERT_FALSE(ec) << ec.message();
 
   EXPECT_EQ(Run({"SELECT", "0"}), "OK");
+  EXPECT_THAT(Run({"HLEN", key}), IntArg(2));
   EXPECT_EQ(Run({"HGET", key, "f1"}), "v1");
   EXPECT_EQ(Run({"HGET", key, "f2"}), "v2");
   EXPECT_EQ(Run({"GET", "b"}), "plain");
@@ -3783,6 +4026,43 @@ TEST_F(RdbTest, SnapshotEgressThrottle) {
 
   // Sanity: the slowdown is caused by the limit, not by inherent save cost.
   EXPECT_GT(t_lim, t_base * 3);
+}
+
+TEST_F(RdbTest, BufferedMutationYieldsAfterCpuSlice) {
+  absl::FlagSaver fs;
+  ASSERT_EQ(Run({"config", "set", "serialization_max_chunk_size", "1024"}), "OK");
+  ASSERT_EQ(Run({"config", "set", "snapshot_output_buffer_limit", "1mb"}), "OK");
+  ASSERT_EQ(Run({"set", "key", string(4096, 'a')}), "OK");
+
+  auto sid = Shard("key", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    struct Sink : SliceSnapshot::SnapshotDataConsumerInterface {
+      void ConsumeData(string, ExecutionState*) override {
+        consumed = true;
+      }
+      void Finalize() override {
+      }
+      bool consumed = false;
+    } sink;
+
+    ExecutionState cntx;
+    DbContext ctx{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()};
+    auto& db = ctx.GetDbSlice(sid);
+    SliceSnapshot snapshot(CompressionMode::NONE, &db, &sink, &cntx, DflyVersion::CURRENT_VER);
+    auto* lock = EngineShard::tlocal()->shard_lock();
+    lock->Acquire(IntentLock::EXCLUSIVE);
+    snapshot.Start(false, SliceSnapshot::SnapshotFlush::kAllow);
+    lock->Release(IntentLock::EXCLUSIVE);
+
+    // Exhaust this fiber's slice without letting traversal reach the bucket. The chunk fits in
+    // the buffer, so only a cooperative yield lets the writer run before FindMutable returns.
+    while (ThisFiber::GetRunningTimeCycles() < base::CycleClock::FromUsec(1500)) {
+    }
+    std::ignore = db.FindMutable(ctx, "key");
+    EXPECT_EQ(snapshot.GetStats().buckets_on_change, 1u);
+    EXPECT_TRUE(sink.consumed);
+    snapshot.WaitSnapshotting();
+  });
 }
 
 // With an output buffer, writes to buckets the traversal has not reached yet queue their

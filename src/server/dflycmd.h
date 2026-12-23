@@ -153,7 +153,7 @@ class DflyCmd {
     // Thread-safe: id is written at most once via SetId, with release/acquire
     // ordering enforced by id_set_.
     std::string_view GetId() const {
-      if (id_set_.load(std::memory_order_relaxed)) {
+      if (id_set_.load(std::memory_order_acquire)) {
         return id_;
       }
       return {};
@@ -163,7 +163,7 @@ class DflyCmd {
     void SetId(std::string_view id) {
       DCHECK(!id_set_.load(std::memory_order_relaxed)) << "SetId called more than once";
       id_.assign(id);
-      id_set_.store(true, std::memory_order_relaxed);
+      id_set_.store(true, std::memory_order_release);
     }
 
     // Atomic to allow cross-thread access: SetDflyClientVersion writes under DflyCmd::mu_,
@@ -265,6 +265,14 @@ class DflyCmd {
   // Stop all background processes so we can exit in orderly manner.
   void CancelReplicas() ABSL_LOCKS_EXCLUDED(mu_);
 
+  // Forces all replicas of this node to perform a full sync by breaking the replication connection
+  // with a cancellation error (CancelReplicas) and resetting the journal
+  void ForceReplicasToFullSync() ABSL_LOCKS_EXCLUDED(mu_);
+
+  // Return true if no replicas are registered or if all replicas reached stable sync
+  // Used in debug populate to DCHECK insocsistent flows that violate transaction gurantees
+  bool AreAllReplicasInStableSync() const ABSL_LOCKS_EXCLUDED(mu_);
+
   // Create new sync session. Returns (session_id, number of flows)
   std::pair<uint32_t, unsigned> CreateSyncSession(ConnectionState* state) ABSL_LOCKS_EXCLUDED(mu_);
 
@@ -272,7 +280,7 @@ class DflyCmd {
   std::shared_ptr<ReplicaInfo> GetReplicaInfoFromConnection(ConnectionState* state);
 
   // Master-side command. Provides Replica info.
-  std::vector<ReplicaRoleInfo> GetReplicasRoleInfo() const ABSL_LOCKS_EXCLUDED(mu_);
+  std::vector<ReplicaRoleInfo> GetReplicasRoleInfo(bool include_lag) const ABSL_LOCKS_EXCLUDED(mu_);
 
   // Oldest connected replica version, or CURRENT_VER if none. Reads the cache without locking.
   static DflyVersion GetMinReplicaVersion() {

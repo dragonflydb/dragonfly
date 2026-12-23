@@ -23,6 +23,7 @@ extern "C" {
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "facade/facade_test.h"
 #include "facade/reply_builder.h"
@@ -42,6 +43,7 @@ extern "C" {
 ABSL_DECLARE_FLAG(bool, multi_exec_squash);
 ABSL_DECLARE_FLAG(bool, enable_scope_based_mem_track);
 ABSL_DECLARE_FLAG(bool, use_oah_set);
+ABSL_DECLARE_FLAG(bool, use_oah_map);
 ABSL_DECLARE_FLAG(uint32_t, container_iteration_yield_interval_usec);
 ABSL_DECLARE_FLAG(std::string, notify_keyspace_events);
 
@@ -2221,9 +2223,9 @@ TEST_F(GenericFamilyTest, ShrinkDeletesEmptyContainer) {
   Run({"SHRINK", "hkey"});
   Run({"SHRINK", "skey"});
 
-  EXPECT_EQ(0, CheckedInt({"EXISTS", "hkey"}));
-  // The OAH set already auto-shrank on SREM, so SHRINK is a no-op; OAH's Shrink() also never
-  // expires members, so the key survives either way.
+  // OAH containers already auto-shrank on HDEL/SREM, so SHRINK is a no-op; OAH's Shrink() also
+  // never expires members, so the key survives either way.
+  EXPECT_EQ(g_use_oah_map ? 1 : 0, CheckedInt({"EXISTS", "hkey"}));
   EXPECT_EQ(g_use_oah_set ? 1 : 0, CheckedInt({"EXISTS", "skey"}));
 }
 
@@ -2464,6 +2466,12 @@ TEST_F(GenericFamilyTest, SortBy) {
   Run({"set", "w_1", "30"});  // restore w_1
   // Sorted order: 3 (w_3=10), 2 (w_2=20), 1 (w_1=30). LIMIT 1 2 skips first, returns next 2
   ASSERT_THAT(Run({"sort", "list-1", "BY", "w_*", "LIMIT", "1", "2"}), RespElementsAre("2", "1"));
+
+  // hash field, a missing one sorts as 0
+  Run({"hset", "h_1", "w", "1"});
+  Run({"hset", "h_3", "w", "2"});
+  ASSERT_THAT(Run({"sort", "list-1", "BY", "h_*->w"}), RespElementsAre("2", "1", "3"));
+
   // multiple asterisks should result in syntax error
   ASSERT_THAT(Run({"sort", "list-1", "BY", "w_*_*"}), ErrArg("syntax error"));
 }
@@ -2508,8 +2516,17 @@ TEST_F(GenericFamilyTest, SortGet) {
   ASSERT_THAT(Run({"sort", "mylist", "GET", "obj_*", "STORE", "result"}), IntArg(3));
   ASSERT_THAT(Run({"lrange", "result", "0", "-1"}), RespElementsAre("first", "", "third"));
   Run({"hset", "obj_2", "f", "v"});
-  resp = Run({"sort", "mylist", "GET", "obj_*"});
-  ASSERT_THAT(resp, RespElementsAre("first", ArgType(RespExpr::NIL), "third"));
+
+  // "->field" after the '*' reads a hash field, null for a missing field or a non-hash key.
+  const auto kNil = ArgType(RespExpr::NIL);
+  resp = Run({"sort", "mylist", "GET", "obj_*", "GET", "obj_*->f", "GET", "obj_*->x"});
+  ASSERT_THAT(resp, RespElementsAre("first", kNil, kNil, kNil, "v", kNil, "third", kNil, kNil));
+  Run({"set", "obj_2->", "arrow"});  // an empty field is a part of the key name
+  ASSERT_THAT(Run({"sort", "mylist", "GET", "obj_*->"}), RespElementsAre(kNil, "arrow", kNil));
+  Run({"hsetex", "ttl_1", "100", "f", "alive"});
+  Run({"hsetex", "ttl_2", "1", "f", "v"});  // an expired field is null
+  AdvanceTime(2000);
+  ASSERT_THAT(Run({"sort", "mylist", "GET", "ttl_*->f"}), RespElementsAre("alive", kNil, kNil));
 
   // Restore obj_2 for further tests
   Run({"set", "obj_2", "second"});
@@ -2551,14 +2568,39 @@ TEST_F(GenericFamilyTest, SortGet) {
   resp = Run({"sort", "emptylist", "GET", "obj_*"});
   ASSERT_THAT(resp, ArrLen(0));
 
-  // Test 14: GET with literal pattern (no asterisk)
+  // Test 14: GET with literal pattern (no asterisk) forms no key and returns null
   Run({"set", "fixed_key", "fixed_value"});
   resp = Run({"sort", "mylist", "GET", "fixed_key"});
-  ASSERT_THAT(resp, RespElementsAre("fixed_value", "fixed_value", "fixed_value"));
+  ASSERT_THAT(resp, RespElementsAre(kNil, kNil, kNil));
 
   // Test 15: SORT_RO with GET
   resp = Run({"sort_ro", "mylist", "GET", "#", "GET", "obj_*"});
   ASSERT_THAT(resp, RespElementsAre("1", "first", "2", "second", "3", "third"));
+}
+
+TEST_F(GenericFamilyTest, DelexJournal) {
+  pp_->at(Shard("lock", shard_set->size()))->Await([&] {
+    journal::AcquireUser();
+    absl::Cleanup release_journal = [] { journal::ReleaseUser(); };
+    const vector<string_view> commands[] = {{"delex", "lock", "IFEQ", "token"}, {"delex", "lock"}};
+    for (const auto& cmd : commands) {
+      SCOPED_TRACE(absl::StrJoin(cmd, " "));
+      ASSERT_EQ(Run({"set", "lock", "token"}), "OK");
+      const auto lsn = journal::GetLsn();
+      EXPECT_THAT(Run({"delex", "lock", "IFEQ", "wrong"}), IntArg(0));
+      ASSERT_EQ(journal::GetLsn(), lsn);
+
+      EXPECT_THAT(Run(cmd), IntArg(1));
+      ASSERT_EQ(journal::GetLsn(), lsn + 1);
+      io::BytesSource source{journal::GetEntry(lsn)};
+      JournalReader reader{&source, 0};
+      journal::ParsedEntry entry;
+      ASSERT_FALSE(reader.ReadEntry(&entry));
+      ASSERT_EQ(entry.cmd.size(), 2);
+      EXPECT_EQ(entry.cmd[0], "DEL");
+      EXPECT_EQ(entry.cmd[1], "lock");
+    }
+  });
 }
 
 TEST_F(GenericFamilyTest, Delex) {
@@ -2575,10 +2617,13 @@ TEST_F(GenericFamilyTest, Delex) {
   EXPECT_EQ(1, CheckedInt({"delex", "key2", "IFEQ", "value2"}));
   EXPECT_THAT(Run({"get", "key2"}), ArgType(RespExpr::NIL));
 
-  // DELEX IFEQ does not delete when values differ
+  // DELEX IFEQ does not delete when values differ, nor abort a transaction that WATCHes the key
   Run({"set", "key3", "value3"});
+  Run({"watch", "key3"});
   EXPECT_EQ(0, CheckedInt({"delex", "key3", "IFEQ", "wrongvalue"}));
-  EXPECT_EQ(Run({"get", "key3"}), "value3");
+  Run({"multi"});
+  Run({"get", "key3"});
+  EXPECT_THAT(Run({"exec"}), RespArray(ElementsAre("value3")));
 
   // DELEX IFNE deletes when values differ
   Run({"set", "key4", "value4"});
@@ -3457,35 +3502,6 @@ TEST_F(MemParityTest, ExpireString) {
   EXPECT_TRUE(d.IsClean()) << d;
 }
 
-TEST_F(MemParityTest, HashEncodingChange) {
-  Run({"HSET", key_, "f", "v"});
-  auto d = Delta([&] { Run({"HSET", key_, "f1", val_}); });
-  EXPECT_TRUE(d.Match(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.MatchObj()) << d;
-  EXPECT_TRUE(d.Positive(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.IsClean()) << d;
-}
-
-// Frees are run after the command, can only compare once the async deletion queue is drained
-TEST_F(MemParityTest, AsyncUnlinkLargeHash) {
-  for (int i = 0; i < 1024; ++i)
-    Run({"HSET", key_, StrCat("f", i), string(128, 'x')});
-  auto d = Delta([&] {
-    Run({"UNLINK", key_});
-    EXPECT_TRUE(WaitUntilCondition(
-        [&] {
-          return ranges::all_of(views::iota(ShardId{0}, shard_set->size()), [&](auto sid) {
-            return shard_set->Await(sid, [] { return DbSlice::TEST_IsAsyncDeletionQueueEmpty(); });
-          });
-        },
-        std::chrono::seconds{5}));
-  });
-  EXPECT_TRUE(d.Match(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.MatchObj()) << d;
-  EXPECT_TRUE(d.Negative(OBJ_HASH)) << d;
-  EXPECT_TRUE(d.IsClean()) << d;
-}
-
 TEST_F(MemParityTest, SetOverwritesHash) {
   for (const string& value : {val_, string("inline"), string("42")}) {
     SCOPED_TRACE(StrCat("replacement length=", value.size()));
@@ -3521,13 +3537,6 @@ TEST_F(MemParityTest, RenameHashOverString) {
   Run({"HSET", key_, "field", val_});
   Run({"SET", key3_, val_});
   auto d = Delta([&] { EXPECT_EQ(Run({"RENAME", key_, key3_}), "OK"); });
-  EXPECT_TRUE(d.Match(OBJ_STRING) && d.Match(OBJ_HASH) && d.MatchObj() && d.IsClean()) << d;
-}
-
-TEST_F(MemParityTest, CopyReplace) {
-  Run({"HSET", key_, "f", val_});
-  Run({"SET", key2_, val_});
-  auto d = Delta([&] { Run({"COPY", key_, key2_, "REPLACE"}); });
   EXPECT_TRUE(d.Match(OBJ_STRING) && d.Match(OBJ_HASH) && d.MatchObj() && d.IsClean()) << d;
 }
 
@@ -3615,13 +3624,6 @@ TEST_F(MemParityTest, JsonSetInternedStrings) {
   }
 }
 
-TEST_F(MemParityTest, RestoreHash) {
-  Run({"HSET", key_, "f", string(1024, 'x')});
-  const string payload = Run({"DUMP", key_}).GetString();
-  auto d = Delta([&] { EXPECT_EQ(Run({"RESTORE", key3_, "0", payload}), "OK"); });
-  EXPECT_TRUE(d.Match(OBJ_HASH) && d.MatchObj() && d.IsClean()) << d;
-}
-
 TEST_F(MemParityTest, ZUnionStoreOverwritesHash) {
   Run({"HSET", key_, "f", val_});
   Run({"ZADD", key2_, "1", "a", "2", "b"});
@@ -3678,6 +3680,91 @@ TEST_P(SetMemParityTest, SetUnionStoreOverwritesHashAccounting) {
 INSTANTIATE_TEST_SUITE_P(SetImplementations, SetMemParityTest, Bool(),
                          [](const TestParamInfo<bool>& info) {
                            return info.param ? "OAHSet" : "StringSet";
+                         });
+
+namespace {
+class HashMemParityTest : public MemParityTest, public WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    // InitHSetFamilyFlags caches this flag during base fixture setup.
+    absl::SetFlag(&FLAGS_use_oah_map, GetParam());
+    MemParityTest::SetUp();
+  }
+
+  // Must be the last check of a test, OAHMap parity gaps skip it.
+  void ExpectHashParity(const MetricCmp& d) {
+    const bool full_parity = d.Match(OBJ_HASH) && d.MatchObj();
+    if (!GetParam()) {
+      EXPECT_TRUE(full_parity) << d;
+      return;
+    }
+
+    // OAHTable accounts its buckets and extension vectors by requested instead of usable size.
+    // A known parity gap must not bypass or obscure other accounting failures.
+    if (!HasFailure())
+      METRIC_CMP_TODO(d, full_parity);
+  }
+
+ private:
+  absl::FlagSaver flag_saver_;
+};
+}  // namespace
+
+TEST_P(HashMemParityTest, HashEncodingChange) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  Run({"HSET", key_, "f", "v"});
+  auto d = Delta([&] { Run({"HSET", key_, "f1", val_}); });
+  EXPECT_TRUE(d.Positive(OBJ_HASH) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  ExpectHashParity(d);
+}
+
+TEST_P(HashMemParityTest, CopyReplace) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  Run({"HSET", key_, "f", val_});
+  Run({"SET", key2_, val_});
+  auto d = Delta([&] { Run({"COPY", key_, key2_, "REPLACE"}); });
+  EXPECT_TRUE(d.Match(OBJ_STRING) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  EXPECT_TRUE(d.Positive(OBJ_HASH) && d.Negative(OBJ_STRING)) << d;
+  ExpectHashParity(d);
+}
+
+TEST_P(HashMemParityTest, RestoreHash) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  Run({"HSET", key_, "f", string(1024, 'x')});
+  const string payload = Run({"DUMP", key_}).GetString();
+  auto d = Delta([&] { EXPECT_EQ(Run({"RESTORE", key3_, "0", payload}), "OK"); });
+  EXPECT_TRUE(d.Positive(OBJ_HASH) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  ExpectHashParity(d);
+}
+
+// Frees are run after the command, can only compare once the async deletion queue is drained
+TEST_P(HashMemParityTest, AsyncUnlinkLargeHash) {
+  ASSERT_EQ(g_use_oah_map, GetParam());
+  auto created = Delta([&] {
+    for (int i = 0; i < 1024; ++i)
+      Run({"HSET", key_, StrCat("f", i), string(128, 'x')});
+  });
+  auto d = Delta([&] {
+    Run({"UNLINK", key_});
+    EXPECT_TRUE(WaitUntilCondition(
+        [&] {
+          return ranges::all_of(views::iota(ShardId{0}, shard_set->size()), [&](auto sid) {
+            return shard_set->Await(sid, [] { return DbSlice::TEST_IsAsyncDeletionQueueEmpty(); });
+          });
+        },
+        std::chrono::seconds{5}));
+  });
+
+  // Each metric must release exactly what the hash acquired.
+  EXPECT_EQ(d.new_metric[OBJ_HASH], -created.new_metric[OBJ_HASH]) << d;
+  EXPECT_EQ(d.old_metric[OBJ_HASH], -created.old_metric[OBJ_HASH]) << d;
+  EXPECT_TRUE(d.Negative(OBJ_HASH) && d.Match(OBJ_KEY) && d.IsClean()) << d;
+  ExpectHashParity(d);
+}
+
+INSTANTIATE_TEST_SUITE_P(MapImplementations, HashMemParityTest, Bool(),
+                         [](const TestParamInfo<bool>& info) {
+                           return info.param ? "OAHMap" : "StringMap";
                          });
 
 // Table growth not added to the new metric. Slow (~20 seconds) so disabled by default, but passes

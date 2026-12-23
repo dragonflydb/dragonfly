@@ -1382,6 +1382,11 @@ void CmdSRandMember(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!parser.Finalize())
     return cmd_cntx->SendError(parser.TakeError().MakeReply());
 
+  if (count < -kMaxRandCount) {
+    return cmd_cntx->SendError(
+        absl::StrCat("COUNT magnitude exceeds the maximum of ", kMaxRandCount));
+  }
+
   cmn::BackedArguments vals;
   auto cb = [&](Transaction* t, EngineShard* shard) {
     return OpRandMember(t->GetOpArgs(shard), key, count, &vals);
@@ -1620,8 +1625,21 @@ void CmdSAddEx(CmdArgParser parser, CommandContext* cmd_cntx) {
 
 }  // namespace
 
-auto SetFamily::LoadIntSetBlob(std::string_view blob, bool deep, PrimeValue* pv) -> LoadBlobResult {
-  if (!intsetValidateIntegrity((const uint8_t*)blob.data(), blob.size(), deep ? 1 : 0)) {
+auto SetFamily::LoadIntSetBlob(std::string_view blob, bool /*deep*/, PrimeValue* pv)
+    -> LoadBlobResult {
+  // Older versions could save an empty intset (header only); skip it instead of failing the load.
+  if (blob.size() == sizeof(intset)) {
+    const intset* hdr = (const intset*)blob.data();
+    const uint32_t enc = hdr->encoding;
+    const bool valid_enc =
+        enc == sizeof(int16_t) || enc == sizeof(int32_t) || enc == sizeof(int64_t);
+    if (valid_enc && intsetLen(hdr) == 0)
+      return LoadBlobResult::kEmpty;
+  }
+
+  // Validate deeply on every load path, not only RESTORE: file and replication loads are
+  // untrusted too, and a duplicate or out-of-order record would otherwise corrupt the set.
+  if (!intsetValidateIntegrity((const uint8_t*)blob.data(), blob.size(), /*deep=*/1)) {
     LOG(ERROR) << "Intset integrity check failed.";
     return LoadBlobResult::kCorrupted;
   }
@@ -1663,8 +1681,11 @@ template <typename Set> static Set* BuildSetFromLP(unsigned char* lp) {
   return set;
 }
 
-auto SetFamily::LoadLPSetBlob(std::string_view blob, bool deep, PrimeValue* pv) -> LoadBlobResult {
-  if (!lpValidateIntegrity((uint8_t*)blob.data(), blob.size(), deep ? 1 : 0, nullptr, nullptr)) {
+auto SetFamily::LoadLPSetBlob(std::string_view blob, bool /*deep*/, PrimeValue* pv)
+    -> LoadBlobResult {
+  // Validate deeply on every load path, not only RESTORE: the set is built by walking the
+  // listpack, so a forged entry length would read past the allocation during that walk.
+  if (!lpValidateIntegrity((uint8_t*)blob.data(), blob.size(), /*deep=*/1, nullptr, nullptr)) {
     LOG(ERROR) << "ListPack integrity check failed.";
     return LoadBlobResult::kCorrupted;
   }

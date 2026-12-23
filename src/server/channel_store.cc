@@ -90,10 +90,19 @@ ChannelStore::~ChannelStore() {
   auto del_cb = [](const string&, UpdatablePointer& up) { delete up.Get(); };
   channels_.ForEachExclusive(del_cb);
   patterns_.ForEachExclusive(del_cb);
+  shard_channels_.ForEachExclusive(del_cb);
 }
 
-unsigned ChannelStore::SendMessages(string_view channel, facade::ArgRange messages,
-                                    bool sharded) const {
+ChannelStore::ChannelSet ChannelStore::Channels() const {
+  return {channels_, &patterns_};
+}
+
+ChannelStore::ChannelSet ChannelStore::ShardChannels() const {
+  return {shard_channels_, nullptr};
+}
+
+unsigned ChannelStore::ChannelSet::SendMessages(string_view channel,
+                                                facade::ArgRange messages) const {
   // SendMessages may suspend via EnsureMemoryBudget; must never be called in an atomic section.
   DCHECK(!util::fb2::detail::IsFiberAtomicSection());
   vector<Subscriber> subscribers = FetchSubscribers(channel);
@@ -122,6 +131,7 @@ unsigned ChannelStore::SendMessages(string_view channel, facade::ArgRange messag
   }
 
   auto subscribers_ptr = make_shared<decltype(subscribers)>(std::move(subscribers));
+  bool sharded = patterns_ == nullptr;
   auto cb = [subscribers_ptr, send = BuildSender(channel, messages, sharded)](unsigned idx, auto*) {
     auto it = lower_bound(subscribers_ptr->begin(), subscribers_ptr->end(), idx,
                           ChannelStore::Subscriber::ByThreadId);
@@ -141,18 +151,27 @@ unsigned ChannelStore::SendMessages(string_view channel, facade::ArgRange messag
 // Note: This function is not atomic. The underlying channel and pattern stores
 // may be modified concurrently, so the result may not reflect a fully consistent state.
 // This trade-off for avoiding synchronization is acceptable for pub/sub use cases.
-vector<ChannelStore::Subscriber> ChannelStore::FetchSubscribers(string_view channel) const {
+vector<ChannelStore::Subscriber> ChannelStore::ChannelSet::FetchSubscribers(
+    string_view channel) const {
   vector<Subscriber> res;
 
   channels_.FindIf(channel, [&](const UpdatablePointer& up) { Fill(*up, string{}, &res); });
 
-  patterns_.ForEachShared([&](const string& pat, const UpdatablePointer& up) {
-    GlobMatcher matcher{pat, true};
-    if (matcher.Matches(channel))
-      Fill(*up, pat, &res);
-  });
+  if (patterns_) {
+    patterns_->ForEachShared([&](const string& pat, const UpdatablePointer& up) {
+      GlobMatcher matcher{pat, true};
+      if (matcher.Matches(channel))
+        Fill(*up, pat, &res);
+    });
+  }
 
   sort(res.begin(), res.end(), Subscriber::ByThread);
+  return res;
+}
+
+size_t ChannelStore::ChannelSet::NumSubscribers(string_view channel) const {
+  size_t res = 0;
+  channels_.FindIf(channel, [&](const UpdatablePointer& up) { res = up->size(); });
   return res;
 }
 
@@ -167,7 +186,7 @@ void ChannelStore::Fill(const SubscribeMap& src, const string& pattern, vector<S
   }
 }
 
-vector<string> ChannelStore::ListChannels(const string_view pattern) const {
+vector<string> ChannelStore::ChannelSet::ListChannels(const string_view pattern) const {
   vector<string> res;
   GlobMatcher matcher{pattern, true};
   channels_.ForEachShared([&](const string& channel, const UpdatablePointer&) {
@@ -187,7 +206,7 @@ void ChannelStore::UnsubscribeAfterClusterSlotMigration(const cluster::SlotSet& 
 
   // Single pass: collect matching channels and their subscribers.
   absl::flat_hash_map<string, vector<Subscriber>> owned_subs;
-  channels_.ForEachShared([&](const string& channel, const UpdatablePointer& up) {
+  shard_channels_.ForEachShared([&](const string& channel, const UpdatablePointer& up) {
     if (!deleted_slots.Contains(KeySlot(channel)))
       return;
     vector<Subscriber> subs;
@@ -202,7 +221,7 @@ void ChannelStore::UnsubscribeAfterClusterSlotMigration(const cluster::SlotSet& 
     return;
 
   for (const auto& [channel, _] : owned_subs)
-    RemoveAllSubscribers(false, channel);
+    RemoveAllSubscribers(SubscriptionKind::kShardChannel, channel);
 
   ChannelsSubMap channel_subs_map;
   channel_subs_map.reserve(owned_subs.size());
@@ -214,8 +233,8 @@ void ChannelStore::UnsubscribeAfterClusterSlotMigration(const cluster::SlotSet& 
   });
 }
 
-void ChannelStore::RemoveAllSubscribers(bool pattern, string_view channel) {
-  ChannelMap& map = pattern ? patterns_ : channels_;
+void ChannelStore::RemoveAllSubscribers(SubscriptionKind kind, string_view channel) {
+  ChannelMap& map = Map(kind);
   map.Mutate(channel, [&](const auto& m, auto LockReaders) {
     auto it = m.find(channel);
     if (it == m.end())
@@ -224,6 +243,18 @@ void ChannelStore::RemoveAllSubscribers(bool pattern, string_view channel) {
     delete it->second.Get();
     locked_map.map.erase(it);
   });
+}
+
+ChannelStore::ChannelMap& ChannelStore::Map(SubscriptionKind kind) {
+  switch (kind) {
+    case SubscriptionKind::kChannel:
+      return channels_;
+    case SubscriptionKind::kPattern:
+      return patterns_;
+    case SubscriptionKind::kShardChannel:
+      return shard_channels_;
+  }
+  ABSL_UNREACHABLE();
 }
 
 void ChannelStore::UnsubscribeConnectionsFromDeletedSlots(const ChannelsSubMap& sub_map,
@@ -246,19 +277,19 @@ void ChannelStore::UnsubscribeConnectionsFromDeletedSlots(const ChannelsSubMap& 
   }
 }
 
-ChannelStoreUpdater::ChannelStoreUpdater(bool pattern, bool to_add, ConnectionContext* cntx,
-                                         uint32_t thread_id)
-    : pattern_{pattern}, to_add_{to_add}, cntx_{cntx}, thread_id_{thread_id} {
+ChannelStoreUpdater::ChannelStoreUpdater(SubscriptionKind kind, bool to_add,
+                                         ConnectionContext* cntx, uint32_t thread_id)
+    : kind_{kind}, to_add_{to_add}, cntx_{cntx}, thread_id_{thread_id} {
 }
 
 void ChannelStoreUpdater::Record(string_view channel) {
-  ChannelStore::ChannelMap& map = pattern_ ? channel_store->patterns_ : channel_store->channels_;
+  ChannelStore::ChannelMap& map = channel_store->Map(kind_);
   size_t sid = map.ShardOf(channel);
   ops_[sid].push_back(channel);
 }
 
 void ChannelStoreUpdater::Apply() {
-  ChannelStore::ChannelMap& map = pattern_ ? channel_store->patterns_ : channel_store->channels_;
+  ChannelStore::ChannelMap& map = channel_store->Map(kind_);
 
   for (size_t sid = 0; sid < ChannelStore::ChannelMap::kNumShards; ++sid) {
     const auto& shard_keys = ops_[sid];

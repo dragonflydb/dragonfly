@@ -76,12 +76,7 @@ ABSL_FLAG(strings::MemoryBytesFlag, pipeline_buffer_limit, 128_MB,
           "may deadlock themselves. See https://github.com/dragonflydb/dragonfly/discussions/3997"
           "for details.");
 
-ABSL_FLAG(uint32_t, pipeline_queue_limit, 10000,
-          "Pipeline queue max length, the server will stop reading from the client socket"
-          " once its pipeline queue crosses this limit, and will resume once it processes "
-          "excessive requests. This is to prevent OOM states. Users of huge pipelines sizes "
-          "may require increasing this limit to prevent the risk of deadlocking."
-          "See https://github.com/dragonflydb/dragonfly/discussions/3997 for details");
+ABSL_RETIRED_FLAG(uint32_t, pipeline_queue_limit, 10000, "retired.");
 
 ABSL_FLAG(strings::MemoryBytesFlag, publish_buffer_limit, 196_MB,
           "Amount of memory to use for storing pub commands in bytes - per IO thread. This is the "
@@ -101,7 +96,8 @@ ABSL_FLAG(uint32_t, pipeline_squash, 1,
 // When changing this constant, also update `test_large_cmd` test in connection_test.py.
 ABSL_FLAG(uint32_t, max_multi_bulk_len, 1u << 16,
           "Maximum multi-bulk (array) length that is "
-          "allowed to be accepted when parsing RESP protocol");
+          "allowed to be accepted when parsing RESP protocol, "
+          "and the maximum number of tokens in a memcache command line");
 
 ABSL_FLAG(uint64_t, max_bulk_len, 2u << 30,
           "Maximum bulk length that is "
@@ -110,10 +106,7 @@ ABSL_FLAG(uint64_t, max_bulk_len, 2u << 30,
 ABSL_FLAG(strings::MemoryBytesFlag, max_client_iobuf_len, 1u << 15,
           "Maximum io buffer length that is used to read client requests.");
 
-ABSL_FLAG(bool, migrate_connections, true,
-          "When enabled, Dragonfly will try to migrate connections to the target thread on which "
-          "they operate. Currently this is only supported for Lua script invocations, and can "
-          "happen at most once per connection.");
+ABSL_RETIRED_FLAG(bool, migrate_connections, true, "retired.");
 
 ABSL_FLAG(uint32_t, max_busy_read_usec, 200,
           "Maximum time we read and parse from "
@@ -583,28 +576,11 @@ struct QueueBackpressure {
   // Releases `mem` subscriber bytes on this thread. Called only on the owning I/O thread.
   void SubSubscriberBytes(size_t mem);
 
-  // Checks if backpressure should be applied.
+  // Checks if backpressure should be applied, i.e. whether the thread-local pipeline memory
+  // limit (on all thread's connections) is exceeded. Protects the server from OOM.
   // 'size' should be the total bytes currently consumed by all connections on this thread.
-  // 'q_len' should be the length of the pipeline queue for the current connection.
-  //
-  // Returns true if EITHER:
-  // 1. Thread-local: memory limit (on all thread's connections) is exceeded (protects server from
-  // OOM).
-  // 2. Per-Connection queue length limit is exceeded (protects against single-client abuse).
-  bool IsPipelineBufferOverLimit(size_t size, uint32_t q_len) const {
-    return size >= (pipeline_buffer_limit) || (q_len > pipeline_queue_max_len);
-  }
-
-  // Checks if usage has dropped below the limit in at least one criteria.
-  // Used to determine if we should notify waiters.
-  // 'size' should be the total bytes currently consumed by all connections on this thread.
-  // 'q_len' should be the length of the pipeline queue for the current connection.
-  //
-  // Returns true if EITHER:
-  // 1. Thread-Global memory is now under the limit (allows neighbors to wake up).
-  // 2. Per-Connection queue length is now within the limit (allows self to wake up).
-  bool IsPipelineBufferUnderLimit(size_t size, uint32_t q_len) const {
-    return (size < pipeline_buffer_limit) || (q_len <= pipeline_queue_max_len);
+  bool IsPipelineBufferOverLimit(size_t size) const {
+    return size >= pipeline_buffer_limit;
   }
 
   // Used by publisher/subscriber actors to make sure we do not publish too many messages
@@ -628,10 +604,9 @@ struct QueueBackpressure {
     v2_pipeline_backpressure_ec.notifyAll();
   }
 
-  size_t publish_buffer_limit = 0;        // cached flag publish_buffer_limit
-  size_t pipeline_cache_limit = 0;        // cached flag pipeline_cache_limit
-  size_t pipeline_buffer_limit = 0;       // cached flag for buffer size in bytes
-  uint32_t pipeline_queue_max_len = 256;  // cached flag for pipeline queue max length.
+  size_t publish_buffer_limit = 0;   // cached flag publish_buffer_limit
+  size_t pipeline_cache_limit = 0;   // cached flag pipeline_cache_limit
+  size_t pipeline_buffer_limit = 0;  // cached flag for buffer size in bytes
 };
 
 void QueueBackpressure::EnsureBelowLimit() {
@@ -897,10 +872,9 @@ void Connection::Init(unsigned io_threads) {
     qbp.publish_buffer_limit = GetFlag(FLAGS_publish_buffer_limit);
     qbp.pipeline_cache_limit = GetFlag(FLAGS_request_cache_limit);
     qbp.pipeline_buffer_limit = GetFlag(FLAGS_pipeline_buffer_limit);
-    qbp.pipeline_queue_max_len = GetFlag(FLAGS_pipeline_queue_limit);
 
     if (qbp.publish_buffer_limit == 0 || qbp.pipeline_cache_limit == 0 ||
-        qbp.pipeline_buffer_limit == 0 || qbp.pipeline_queue_max_len == 0) {
+        qbp.pipeline_buffer_limit == 0) {
       LOG(ERROR) << "pipeline flag limit is 0";
       exit(-1);
     }
@@ -966,11 +940,11 @@ Connection::Connection(Protocol protocol, util::HttpListenerBase* http_listener,
       break;
     case Protocol::MEMCACHE:
       memcache_parser_ =
-          make_unique<MemcacheParser>(std::min<uint64_t>(GetFlag(FLAGS_max_bulk_len), UINT32_MAX));
+          make_unique<MemcacheParser>(std::min<uint64_t>(GetFlag(FLAGS_max_bulk_len), UINT32_MAX),
+                                      GetFlag(FLAGS_max_multi_bulk_len));
       break;
   }
 
-  migration_enabled_ = GetFlag(FLAGS_migrate_connections);
 #ifdef DFLY_USE_SSL
   // Increment reference counter so Listener won't free the context while we're
   // still using it.
@@ -1212,13 +1186,20 @@ void Connection::HandleRequests() {
       cc_->authenticated = true;
       auto ec = http_conn.ParseFromBuffer(io_buf_.InputBuffer());
       io_buf_.ConsumeInput(io_buf_.InputLen());
-      if (!ec) {
+
+      // ParseFromBuffer() runs the requests it parsed, and CLIENT KILL or a shutdown may close
+      // the socket meanwhile. HandleRequests() CHECK-fails on a closed socket.
+      if (!ec && socket_->IsOpen()) {
         http_conn.HandleRequests();
       }
 
       // Release the ownership of the socket from http_conn so it would stay with
       // this connection.
       http_conn.ReleaseSocket();
+
+      // Commands sent over the HTTP API can register the context with server state (e.g. WATCH).
+      // Unregister it like ConnectionFlow() does, so nothing points to it once it is destroyed.
+      service_->OnConnectionClose(cc_.get());
     } else {  // non-http
       ioloop_v2_ = (protocol_ == Protocol::MEMCACHE && GetFlag(FLAGS_enable_memcache_io_loop_v2)) ||
                    (protocol_ == Protocol::REDIS && GetFlag(FLAGS_enable_resp_io_loop_v2));
@@ -1644,7 +1625,7 @@ void Connection::DispatchSingle(bool has_more, absl::FunctionRef<void()> invoke_
   QueueBackpressure& qbp = GetQueueBackpressure();
   ConnectionStats* conn_stats = &tl_facade_stats->conn_stats;
   if ((optimize_for_async || !can_dispatch_sync) &&
-      qbp.IsPipelineBufferOverLimit(conn_stats->pipeline_queue_bytes, parsed_cmd_q_len_)) {
+      qbp.IsPipelineBufferOverLimit(conn_stats->pipeline_queue_bytes)) {
     conn_stats->pipeline_throttle_count++;
     LOG_EVERY_T(WARNING, 10) << CONN_ID << "Pipeline buffer over limit (V1)."
                              << ", Thread pipeline_queue_bytes: "
@@ -1653,7 +1634,7 @@ void Connection::DispatchSingle(bool has_more, absl::FunctionRef<void()> invoke_
                              << conn_stats->pipeline_queue_entries
                              << ", Connection parsed_cmd_q_bytes_: " << parsed_cmd_q_bytes_
                              << ", Connection parsed commands queue size: " << parsed_cmd_q_len_
-                             << ", consider increasing pipeline_buffer_limit/pipeline_queue_limit";
+                             << ", consider increasing pipeline_buffer_limit";
     fb2::NoOpLock noop;
     qbp.pipeline_cnd.wait(noop, [this, &qbp, &can_dispatch_sync_fn] {
       // Wait until at least one is true:
@@ -1663,8 +1644,8 @@ void Connection::DispatchSingle(bool has_more, absl::FunctionRef<void()> invoke_
       bool can_dispatch_sync = can_dispatch_sync_fn();
       if (can_dispatch_sync)
         return true;
-      bool over_limits = qbp.IsPipelineBufferOverLimit(
-          tl_facade_stats->conn_stats.pipeline_queue_bytes, parsed_cmd_q_len_);
+      bool over_limits =
+          qbp.IsPipelineBufferOverLimit(tl_facade_stats->conn_stats.pipeline_queue_bytes);
       return !over_limits || cc_->conn_closing;
     });
 
@@ -1760,7 +1741,7 @@ Connection::ParserStatus Connection::ParseRedis(base::IoBuf& io_buf, uint32_t ma
 
         // Stop parsing the current buffer if we crossed the limit.
         // Unparsed bytes remain in io_buf_ for the next ParseLoop iteration.
-        if (qbp->IsPipelineBufferOverLimit(conn_stats->pipeline_queue_bytes, parsed_cmd_q_len_)) {
+        if (qbp->IsPipelineBufferOverLimit(conn_stats->pipeline_queue_bytes)) {
           DVLOG(2) << CONN_ID << "Pipeline buffer over limit, breaking from parsing loop.";
           stop_parsing = true;
         }
@@ -2462,11 +2443,9 @@ void Connection::AsyncFiber() {
       }
     }
 
-    // Notify waiters if backpressure constraints are relieved.
-    // 1. Global memory (bytes) is under limit -> Wakes up neighbors on this thread.
-    // 2. Local queue (length) is under limit -> Wakes up this connection's producer.
-    if (qbp.IsPipelineBufferUnderLimit(conn_stats.pipeline_queue_bytes, parsed_cmd_q_len_) ||
-        !HasPendingMessages()) {
+    // Notify waiters if backpressure is relieved: either the thread-global pipeline memory is
+    // under the limit, or this connection drained its queue and can dispatch synchronously.
+    if (!qbp.IsPipelineBufferOverLimit(conn_stats.pipeline_queue_bytes) || !HasPendingMessages()) {
       qbp.NotifyPipelineWaiters();
     }
 
@@ -2747,9 +2726,8 @@ void Connection::SendAsync(MessageHandle msg) {
   // 1. The Control Path (dispatch_queue_bytes)
   // 2. The Data Path (pipeline_queue_bytes)
   if (msg.IsMonitor()) {
-    if (GetQueueBackpressure().IsPipelineBufferOverLimit(
-            conn_stats.dispatch_queue_bytes + conn_stats.pipeline_queue_bytes,
-            GetPendingMessageCount())) {
+    if (GetQueueBackpressure().IsPipelineBufferOverLimit(conn_stats.dispatch_queue_bytes +
+                                                         conn_stats.pipeline_queue_bytes)) {
       cc_->conn_closing = true;
       request_shutdown_ = true;
       // We don't shutdown here. The reason is that TLS socket is preemptive
@@ -2880,13 +2858,11 @@ facade::ConnectionContext* Connection::cntx() {
   return cc_.get();
 }
 
-void Connection::RequestAsyncMigration(util::fb2::ProactorBase* dest, bool force) {
-  if ((!force && !migration_enabled_) || cc_ == nullptr) {
+void Connection::RequestAsyncMigration(util::fb2::ProactorBase* dest) {
+  if (cc_ == nullptr) {
     return;
   }
 
-  // Connections can migrate at most once.
-  migration_enabled_ = false;
   migration_request_ = dest;
 
   // Wake up the V2 loop so it can immediately process the migration request.
@@ -3135,6 +3111,10 @@ Connection::ParserStatus Connection::ParseMCBatch(base::IoBuf& io_buf) {
              << unsigned(parsed_cmd_->mc_command()->type);
     if (result == MemcacheParser::INPUT_PENDING) {
       return NEED_MORE;
+    }
+
+    if (result == MemcacheParser::LINE_TOO_LONG) {
+      return ERROR;
     }
 
     if (result == MemcacheParser::OK && tl_traffic_logger.log_file &&
@@ -3650,7 +3630,6 @@ ParsedCommand* Connection::AdvanceToExecute() {
 
 void Connection::UpdateFromFlags() {
   unsigned tid = fb2::ProactorBase::me()->GetPoolIndex();
-  thread_queue_backpressure[tid].pipeline_queue_max_len = GetFlag(FLAGS_pipeline_queue_limit);
   thread_queue_backpressure[tid].pipeline_buffer_limit = GetFlag(FLAGS_pipeline_buffer_limit);
   thread_queue_backpressure[tid].NotifyPipelineWaiters();
 
@@ -3661,9 +3640,9 @@ void Connection::UpdateFromFlags() {
 }
 
 std::vector<std::string> Connection::GetMutableFlagNames() {
-  return base::GetFlagNames(FLAGS_pipeline_queue_limit, FLAGS_pipeline_buffer_limit,
-                            FLAGS_max_busy_read_usec, FLAGS_always_flush_pipeline,
-                            FLAGS_pipeline_squash_limit, FLAGS_pipeline_wait_batch_usec);
+  return base::GetFlagNames(FLAGS_pipeline_buffer_limit, FLAGS_max_busy_read_usec,
+                            FLAGS_always_flush_pipeline, FLAGS_pipeline_squash_limit,
+                            FLAGS_pipeline_wait_batch_usec);
 }
 
 void Connection::GetRequestSizeHistogramThreadLocal(std::string* hist) {
@@ -4156,8 +4135,8 @@ void Connection::MaybeEnableRecvMultishot() {
 bool Connection::IsOverPipelineLimit() const {
   // Connections with parsed_cmd_q_len_ == 0 must always be allowed to parse so that
   // administrative commands (CONFIG SET, etc.) can execute and relieve backpressure.
-  return parsed_cmd_q_len_ > 0 && GetQueueBackpressure().IsPipelineBufferOverLimit(
-                                      GetLocalConnStats().pipeline_queue_bytes, parsed_cmd_q_len_);
+  return parsed_cmd_q_len_ > 0 &&
+         GetQueueBackpressure().IsPipelineBufferOverLimit(GetLocalConnStats().pipeline_queue_bytes);
 }
 
 void Connection::NotifyIfMemReleased(size_t bytes_before) {
@@ -4257,7 +4236,7 @@ void Connection::ParkOnBackpressure(util::fb2::detail::Waiter* backpressure_wait
                            << conn_stats.pipeline_queue_entries
                            << ", Connection parsed_cmd_q_bytes_: " << parsed_cmd_q_bytes_
                            << ", Connection parsed commands queue size: " << parsed_cmd_q_len_
-                           << ", consider increasing pipeline_buffer_limit/pipeline_queue_limit";
+                           << ", consider increasing pipeline_buffer_limit";
 
   // Subscribe persistently to the global backpressure EventCount so that when another connection
   // frees memory (or CONFIG SET raises limits), our waiter callback fires io_event_.notify(),

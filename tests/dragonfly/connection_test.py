@@ -1336,7 +1336,6 @@ async def test_send_delay_metric(df_server: DflyInstance):
     for j in range(10):
         await client.set(f"key-{j}", blob)
 
-    await client.config_set("pipeline_queue_limit", 100)
     reader, writer = await asyncio.open_connection("localhost", df_server.port)
 
     async def send_data_noread():
@@ -3254,21 +3253,19 @@ async def test_iobuf_shrink_respects_cooldown(df_server: DflyInstance):
 @dfly_multi_test_args(
     {
         "proactor_threads": 4,
-        "pipeline_queue_limit": 10,
         "pipeline_buffer_limit": "1024",
         "enable_resp_io_loop_v2": "false",
     },
     {
         "proactor_threads": 4,
-        "pipeline_queue_limit": 10,
         "pipeline_buffer_limit": "1024",
         "enable_resp_io_loop_v2": "true",
     },
 )
 async def test_pipeline_overlimit(df_factory: DflyInstanceFactory):
     """
-    Verifies that the server correctly triggers backpressure when the number of
-    queued pipeline commands exceeds 'pipeline_queue_limit'.
+    Verifies that the server correctly triggers backpressure when the memory of
+    queued pipeline commands exceeds 'pipeline_buffer_limit'.
     The test ensures:
     1. The 'pipeline_throttle_total' metric increments (proving the fiber parked).
     2. Raising the limit via CONFIG SET dynamically resumes the parked fibers.
@@ -3308,10 +3305,7 @@ async def test_pipeline_overlimit(df_factory: DflyInstanceFactory):
     if not is_v2:
         assert int(info["pipeline_throttle_total"]) > 0, "Expected pipeline_throttle_total > 0"
 
-    # Raise byte limit FIRST: if queue-limit is raised first, connections wake and
-    # immediately re-hit the byte ceiling, blocking the second CONFIG SET.
     await client.config_set("pipeline_buffer_limit", 1024 * 1024 * 50)
-    await client.config_set("pipeline_queue_limit", 10000)
     for task in pipeline_tasks:
         await task
 
@@ -3319,7 +3313,6 @@ async def test_pipeline_overlimit(df_factory: DflyInstanceFactory):
 @dfly_args(
     {
         "proactor_threads": 4,
-        "pipeline_queue_limit": 10,
         "pipeline_buffer_limit": "1024",
         "enable_resp_io_loop_v2": "true",
     }
@@ -3353,13 +3346,11 @@ async def test_pipeline_backpressure_v2_correctness(df_server: DflyInstance):
 @dfly_multi_test_args(
     {
         "proactor_threads": 4,
-        "pipeline_queue_limit": 10,
         "pipeline_buffer_limit": "1024",
         "enable_resp_io_loop_v2": "false",
     },
     {
         "proactor_threads": 4,
-        "pipeline_queue_limit": 10,
         "pipeline_buffer_limit": "1024",
         "enable_resp_io_loop_v2": "true",
     },
@@ -3411,10 +3402,7 @@ async def test_pipeline_backpressure_disconnect(df_factory: DflyInstanceFactory)
     await asyncio.sleep(0.5)
 
     # Unblock the flood tasks by raising the limit
-    # Raise byte limit FIRST: if queue-limit is raised first, connections wake and
-    # immediately re-hit the byte ceiling, blocking the second CONFIG SET.
     await client.config_set("pipeline_buffer_limit", 1024 * 1024 * 50)
-    await client.config_set("pipeline_queue_limit", 10000)
     for task in flood_tasks:
         await task
 
@@ -3652,13 +3640,11 @@ async def test_client_migrate_no_conn_leak(df_server: DflyInstance):
 @dfly_multi_test_args(
     {
         "proactor_threads": 4,
-        "pipeline_queue_limit": 10,
         "pipeline_buffer_limit": "1024",
         "enable_resp_io_loop_v2": "false",
     },
     {
         "proactor_threads": 4,
-        "pipeline_queue_limit": 10,
         "pipeline_buffer_limit": "1024",
         "enable_resp_io_loop_v2": "true",
     },
@@ -3725,11 +3711,8 @@ async def test_migration_during_backpressure(df_server: DflyInstance):
             break
     assert migrated, "CLIENT MIGRATE should succeed for at least one destination thread"
 
-    # Lift BOTH limits so parked fibers can resume.
-    # Raise byte limit FIRST: if queue-limit is raised first, connections wake and
-    # immediately re-hit the byte ceiling, causing a needless thundering-herd wakeup.
+    # Lift the limit so parked fibers can resume.
     await admin.config_set("pipeline_buffer_limit", 1024 * 1024 * 50)  # 50 MB
-    await admin.config_set("pipeline_queue_limit", 10000)
 
     # Drain the raw socket so the Dragonfly connection can flush its send buffer.
     expected_resp = b"$" + str(1024 * 5).encode() + b"\r\n" + (b"a" * 1024 * 5) + b"\r\n"
@@ -3751,13 +3734,11 @@ async def test_migration_during_backpressure(df_server: DflyInstance):
     {
         "proactor_threads": 4,
         "pipeline_buffer_limit": "1024",
-        "pipeline_queue_limit": 10,
         "enable_resp_io_loop_v2": "false",
     },
     {
         "proactor_threads": 4,
         "pipeline_buffer_limit": "1024",
-        "pipeline_queue_limit": 10,
         "enable_resp_io_loop_v2": "true",
     },
 )
@@ -3766,10 +3747,10 @@ async def test_pipeline_global_memory_relief(df_server: DflyInstance):
     """Verify that raising pipeline_buffer_limit via CONFIG SET wakes parked
     connections through NotifyPipelineWaiters (V2) / pipeline_cnd (V1).
 
-    Uses 4 proactor threads with both limits set low to reliably trigger
+    Uses 4 proactor threads with a low buffer limit to reliably trigger
     backpressure.  20 concurrent pipeline clients flood the server.  We then
     raise pipeline_buffer_limit (exercising NotifyPipelineWaiters for V2)
-    followed by pipeline_queue_limit to fully unblock all connections.
+    to unblock all connections.
 
     Crucial for V2's v2_pipeline_waiters broadcast mechanism that notifies
     all parked io_event_ waiters when the global memory budget changes.
@@ -3801,12 +3782,8 @@ async def test_pipeline_global_memory_relief(df_server: DflyInstance):
     if not is_v2:
         assert int(info["pipeline_throttle_total"]) > 0, "Expected pipeline_throttle_total > 0"
 
-    # Raise buffer limit first — triggers NotifyPipelineWaiters for V2.
-    # Connections wake, re-evaluate, but queue_limit (10) still holds them.
+    # Raise buffer limit — triggers NotifyPipelineWaiters for V2.
     await client.config_set("pipeline_buffer_limit", str(1024 * 1024))
-
-    # Raise queue limit to fully unblock all parked connections.
-    await client.config_set("pipeline_queue_limit", 10000)
 
     await asyncio.wait_for(asyncio.gather(*tasks), timeout=15.0)
     assert await client.ping() is True
@@ -4576,7 +4553,6 @@ async def test_monitor_overflow_closes_connection(df_factory, v2):
     """
     server = df_factory.create(
         proactor_threads=1,
-        pipeline_queue_limit=10,
         pipeline_buffer_limit="1024",
         enable_resp_io_loop_v2=v2,
     )

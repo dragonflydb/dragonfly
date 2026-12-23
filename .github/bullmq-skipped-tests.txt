@@ -48,3 +48,8 @@ should pause and resume worker without error
 # XREAD BLOCK error sometimes arrives before checkConnectionError sees this.closing,
 # causing run() to reject instead of resolve.
 when run method is called when queueEvent is running
+
+# Fixed backoff (2 x 1000 ms): retries are scheduled by client ms timestamps, so 2000 ms is the
+# exact minimum, but the test asserts elapsed > 2000 and fails when a fast run hits it exactly.
+# '$' keeps the '..., keeping the current step' variant running.
+should retry a job after a delay if a fixed backoff is given$

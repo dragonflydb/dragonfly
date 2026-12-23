@@ -2,18 +2,26 @@
 // See LICENSE for licensing terms.
 //
 #include <absl/cleanup/cleanup.h>
+#include <absl/flags/reflection.h>
 
 #include <random>
+#include <utility>
 
+#include "base/flags.h"
 #include "base/gtest.h"
 #include "base/logging.h"
+#include "core/memory_accounting.h"
 #include "facade/facade_test.h"
+#include "facade/reply_builder.h"
+#include "facade/string_socket.h"
 #include "server/conn_context.h"
 #include "server/engine_shard_set.h"
 #include "server/error.h"
 #include "server/journal/journal.h"
 #include "server/test_utils.h"
 #include "server/transaction.h"
+
+ABSL_DECLARE_FLAG(bool, enable_scope_based_mem_track);
 
 using namespace testing;
 using namespace std;
@@ -29,6 +37,13 @@ namespace dfly {
 
 class StringFamilyTest : public BaseFamilyTest {
  protected:
+  void SetUp() override {
+    absl::SetFlag(&FLAGS_enable_scope_based_mem_track, true);
+    BaseFamilyTest::SetUp();
+  }
+
+ private:
+  absl::FlagSaver flag_saver_;
 };
 
 vector<int64_t> ToIntArr(const RespExpr& e) {
@@ -181,6 +196,9 @@ TEST_F(StringFamilyTest, SetOptionsSyntaxError) {
 
   EXPECT_THAT(Run({"set", "key", "val", "NX", "XX"}), ErrArg("ERR syntax error"));
   EXPECT_THAT(Run({"set", "key", "val", "XX", "NX"}), ErrArg("ERR syntax error"));
+  EXPECT_THAT(Run({"set", "key", "val", "TH"}), ErrArg("ERR syntax error"));
+  EXPECT_THAT(Run({"set", "key", "val", "TH", "HOT"}), ErrArg("ERR syntax error"));
+  EXPECT_THAT(Run({"set", "key", "val", "TH", "COOL", "TH", "COLD"}), ErrArg("ERR syntax error"));
 
   EXPECT_THAT(Run({"set", "key", "val", "PX", "9223372036854775800"}),
               ErrArg("invalid expire time"));
@@ -298,29 +316,59 @@ TEST_F(StringFamilyTest, MGetCachingModeBug2465) {
   absl::FlagSaver fs;
   SetTestFlag("cache_mode", "true");
   ResetService();
-  Run({"debug", "populate", "18000", "key", "32", "RAND"});
+  ASSERT_EQ(Run({"debug", "populate", "18000", "key", "32", "RAND"}), "OK");
 
-  // Scan starts traversing the database, because we populated the database with lots of items we
-  // assume that scan will return items from the same bucket that reside next to each other.
-  auto resp = Run({"scan", "0"});
-  ASSERT_THAT(resp, ArrLen(2));
-  StringVec vec = StrArray(resp.GetVec()[1]);
-  ASSERT_GE(vec.size(), 10);
+  // Find a regular bucket with three occupied slots so the key in slot 2 can bump twice.
+  auto [first, third] = shard_set->Await(0, [] {
+    auto* table = namespaces->GetDefaultNamespace().GetDbSlice(0).GetTables(0);
+    pair<string, string> keys;
+    auto find_adjacent = [&](PrimeTable::bucket_iterator it) {
+      if (it.bucket_id() >= PrimeTable::kBucketNum || it.slot_id() != 0)
+        return;
 
-  resp = Run({"info", "stats"});
-  EXPECT_EQ(InfoReply(resp.GetString()).GetInt("bump_ups"), 0);
+      auto next = it;
+      ++next;
+      if (next.is_done() || next.slot_id() != 1)
+        return;
 
-  Run({"del", vec[1]});
-  Run({"lpush", vec[1], "a"});
+      ++next;
+      if (!next.is_done() && next.slot_id() == 2)
+        keys = {it->first.ToString(), next->first.ToString()};
+    };
 
-  resp = Run({"get", vec[2]});
-  string val = resp.GetString();
-  auto mget_resp = StrArray(Run({"mget", vec[2], vec[2], vec[2]}));
-  EXPECT_THAT(mget_resp, ElementsAre(val, val, val));
+    PrimeTable::Cursor cursor;
+    do {
+      cursor = table->TraverseBuckets(cursor, find_adjacent);
+    } while (cursor && keys.second.empty());
+    return keys;
+  });
+  ASSERT_FALSE(third.empty()) << "No regular bucket with keys in slots 0 through 2";
 
-  resp = Run({"info", "stats"});
-  size_t bumps = InfoReply(resp.GetString()).GetInt("bump_ups");
-  EXPECT_EQ(bumps, 2);  // one bump for get and one for mget
+  auto bump_ups = [&] { return InfoReply(Run({"info", "stats"}).GetString()).GetInt("bump_ups"); };
+  auto expect_slot = [&](string_view key, unsigned slot) {
+    EXPECT_THAT(Run({"debug", "object", key}).GetString(), HasSubstr(StrCat(" slot:", slot, " ")));
+  };
+
+  EXPECT_EQ(bump_ups(), 0);
+
+  // Multiple references to the same key in one MGET trigger a single bump.
+  auto values = StrArray(Run({"mget", third, third, third}));
+  expect_slot(third, 1);
+  EXPECT_EQ(bump_ups(), 1);
+
+  auto resp = Run({"get", third});
+  ASSERT_THAT(resp, ArgType(RespExpr::STRING));
+  string value = resp.GetString();
+  EXPECT_THAT(values, ElementsAre(value, value, value));
+  expect_slot(third, 0);
+  EXPECT_EQ(bump_ups(), 2);
+
+  EXPECT_THAT(Run({"del", third}), IntArg(1));
+  EXPECT_EQ(bump_ups(), 2);
+
+  EXPECT_THAT(Run({"get", first}), ArgType(RespExpr::STRING));
+  expect_slot(first, 1);
+  EXPECT_EQ(bump_ups(), 2);
 }
 
 TEST_F(StringFamilyTest, MSetGet) {
@@ -939,6 +987,8 @@ TEST_F(StringFamilyTest, OverrideOther) {
 TEST_F(StringFamilyTest, SetWithGetParam) {
   EXPECT_THAT(Run({"set", "key1", "val1", "get"}), ArgType(RespExpr::NIL));
   EXPECT_EQ(Run({"set", "key1", "val2", "get"}), "val1");
+  EXPECT_EQ(Run({"set", "key1", "val3", "th", "Cool", "xx", "get"}), "val2");
+  EXPECT_EQ(Run({"get", "key1"}), "val3");
 
   EXPECT_THAT(Run({"set", "key2", "val2", "nx", "get"}), ArgType(RespExpr::NIL));
   EXPECT_THAT(Run({"set", "key2", "not used", "nx", "get"}), "val2");
@@ -1127,6 +1177,33 @@ TEST_F(StringFamilyTest, GetLargeRawBorrowed) {
             initial_sent + 3);
 }
 
+TEST_F(StringFamilyTest, BatchRetainsBorrowedValuesAcrossOverwrite) {
+  pp_->at(0)->Await([] {
+    facade::StringSocket sink;
+    sink.set_max_write(1024);
+    facade::RedisReplyBuilder builder(&sink);
+    CompactValue value;
+    string data(16384, '\x80');
+    value.SetString(data);
+    {
+      facade::SinkReplyBuilder::ReplyAggregator batch(&builder);
+      builder.SendBulkStringBorrowed(*value.TryBorrow());
+      builder.SendBulkStringBorrowed(*value.TryBorrow());
+      value.SetString("new");
+      CompactObj::DrainPendingReads();
+      EXPECT_TRUE(sink.str().empty());
+
+      // A caller-owned view in the same batch must be consumed before it expires.
+      string transient(100, 'z');
+      builder.SendBulkString(transient);
+      EXPECT_FALSE(sink.str().empty());
+    }
+    string frame = StrCat("$16384\r\n", data, "\r\n");
+    EXPECT_EQ(sink.str(), StrCat(frame, frame, "$100\r\n", string(100, 'z'), "\r\n"));
+    CompactObj::DrainPendingReads();
+  });
+}
+
 // Same as GetLargeRawBorrowed, but executes the GETs through MULTI/EXEC so the
 // reply round-trips through MultiCommandSquasher's CapturingReplyBuilder.
 // Without the SendBulkStringBorrowed override the captured payload would
@@ -1193,6 +1270,7 @@ TEST_F(StringFamilyTest, PendingReadPinOrphanDrain) {
     cobj.SetString(val);
 
     // Two readers borrow the same value → shared pin, refcnt = 2.
+    const auto old_bytes = static_cast<ssize_t>(cobj.MallocUsed());
     auto b1 = cobj.TryBorrow();
     auto b2 = cobj.TryBorrow();
     ASSERT_TRUE(b1.has_value() && b2.has_value());
@@ -1204,15 +1282,19 @@ TEST_F(StringFamilyTest, PendingReadPinOrphanDrain) {
     cobj.SetString(new_val);
     EXPECT_TRUE(CompactObj::TEST_PinOrphaned(*b1));
 
-    // One unpin — refcnt 2 → 1, no drain yet.
+    // The first drain must leave the remaining reader's buffer intact.
+    const auto before_drain = GetTypeAttributedMemory()[OBJ_STRING];
     b1.reset();
     EXPECT_EQ(CompactObj::TEST_PinRefcnt(*b2), 1u);
+    CompactObj::DrainPendingReads();
+    EXPECT_EQ(GetTypeAttributedMemory()[OBJ_STRING], before_drain);
 
     // Second unpin — refcnt 1 → 0.
     b2.reset();
 
     // Drain reclaims the orphaned buffer and deletes the pin entry.
     CompactObj::DrainPendingReads();
+    EXPECT_EQ(GetTypeAttributedMemory()[OBJ_STRING], before_drain - old_bytes);
   });
 }
 
@@ -1311,8 +1393,7 @@ TEST_F(StringFamilyTest, MGetLargeBorrowed) {
   EXPECT_EQ(borrowed_sent(), initial_sent + 2);
 }
 
-// Zero-copy memcache multi-key GET: raw large values are borrowed, while ASCII-packed ones
-// fall back to copying because MCReplyBuilder needs a plain view of the bytes.
+// Both raw and packed values reach the Memcached builder as borrows.
 TEST_F(StringFamilyTest, MGetLargeBorrowedMC) {
   using MP = facade::MemcacheParser;
 
@@ -1334,8 +1415,7 @@ TEST_F(StringFamilyTest, MGetLargeBorrowedMC) {
   EXPECT_THAT(resp, ElementsAre(StrCat("VALUE raw 0 ", raw.size()), raw,
                                 StrCat("VALUE ascii 0 ", ascii.size()), ascii, "END"));
 
-  // MCReplyBuilder references borrowed bytes via plain views, so the counter does not move.
-  EXPECT_EQ(GetMetrics().facade_stats.reply_stats.borrowed_string_sent_cnt, initial_sent);
+  EXPECT_EQ(GetMetrics().facade_stats.reply_stats.borrowed_string_sent_cnt, initial_sent + 2);
 }
 
 // Drain on a non-orphaned entry (no mutation during the read window) just

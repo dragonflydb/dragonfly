@@ -20,6 +20,7 @@
 #include "facade/facade_test.h"
 #include "io/file_util.h"
 #include "server/acl/acl_commands_def.h"
+#include "server/acl/validator.h"
 #include "server/command_registry.h"
 #include "server/test_utils.h"
 
@@ -717,6 +718,9 @@ TEST_F(AclFamilyTest, TestDryRun) {
   resp = Run("ACL DRYRUN default SELECT 5");
   EXPECT_THAT(resp, "OK");
 
+  resp = Run("ACL DRYRUN default FLUSHALL");
+  EXPECT_THAT(resp, "OK");
+
   // A user pinned to a single db can SELECT into it, but never leave it via MOVE/SELECT.
   resp = Run("ACL SETUSER db-user +@all $2");
   EXPECT_THAT(resp, "OK");
@@ -727,8 +731,17 @@ TEST_F(AclFamilyTest, TestDryRun) {
   resp = Run("ACL DRYRUN db-user SELECT 3");
   EXPECT_THAT(resp, "This user has no permissions to run the 'SELECT' command");
 
+  resp = Run("ACL DRYRUN db-user SELECT -0");
+  EXPECT_THAT(resp, "This user has no permissions to run the 'SELECT' command");
+
   resp = Run("ACL DRYRUN db-user MOVE key 3");
   EXPECT_THAT(resp, "This user has no permissions to run the 'MOVE' command");
+
+  resp = Run("ACL DRYRUN db-user FLUSHALL");
+  EXPECT_THAT(resp, "This user has no permissions to run the 'FLUSHALL' command");
+
+  resp = Run("ACL DRYRUN db-user FLUSHDB");
+  EXPECT_THAT(resp, "OK");
 
   resp = Run("ACL DRYRUN db-user MULTI");
   EXPECT_THAT(resp, "OK");
@@ -750,6 +763,16 @@ TEST_F(AclFamilyTest, TestDryRun) {
   // Unknown ACL sub-commands must be reported by their full simulated name, not just "ACL".
   resp = Run("ACL DRYRUN default ACL BOGUSSUBCMD");
   EXPECT_THAT(resp, ErrArg("ERR Command 'ACL BOGUSSUBCMD' not found"));
+}
+
+// ACL LOAD drops connections whose subscriptions the reloaded rules forbid, shard ones included.
+TEST_F(AclFamilyTest, ForbiddenShardSubscription) {
+  ConnectionContext cntx{nullptr, {}};
+  cntx.conn_state.subscribe_info = std::make_unique<ConnectionState::SubscribeInfo>();
+  cntx.conn_state.subscribe_info->Add("secret", SubscriptionKind::kShardChannel);
+  EXPECT_TRUE(acl::HasForbiddenSubscription(cntx, acl::AclPubSub{}));
+  EXPECT_FALSE(acl::HasForbiddenSubscription(cntx, acl::AclPubSub{{}, true}));
+  cntx.conn_state.subscribe_info.reset();
 }
 
 TEST_F(AclFamilyTest, GeoSearchStoreDryRun) {
@@ -920,6 +943,17 @@ TEST_F(AclFamilyTest, CommandsReturningDataRequireReadPermission) {
       {"%RW~k", "MOVE k 1", true},
       {"%W~k", "MOVE k 1", false},
       {"~other", "MOVE k 1", false},
+
+      // SORT patterns form keys from the elements, so they need read access to all keys.
+      {"~k", "SORT k BY nosort GET *", false},
+      {"~k", "SORT_RO k by nosort get #", false},
+      {"~k", "SORT k by w*", false},
+      {"~k", "SORT k BY nosort", true},
+      {"~k %W~*", "SORT_RO k GET *", false},
+      {"~k %R~*", "SORT_RO k GET *", true},
+      {"~*", "SORT k BY w* GET *", true},
+      {"~k ~GET", "SORT k STORE GET ALPHA", true},
+      {"~k", "SORT_RO k BY GET ALPHA", true},
   };
 
   for (const auto& [keys, command, allowed] : cases) {

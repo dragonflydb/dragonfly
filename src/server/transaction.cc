@@ -7,6 +7,7 @@
 #include <absl/strings/match.h>
 
 #include <memory>
+#include <utility>
 
 #include "base/flags.h"
 #include "base/logging.h"
@@ -605,7 +606,12 @@ bool Transaction::RunInShard(EngineShard* shard, bool allow_q_removal) {
   CHECK(cb_ptr_) << DebugId();
 
   unsigned idx = SidToId(shard->shard_id());
-  auto& sd = shard_data_[idx];
+  PerShardData& sd = shard_data_[idx];
+
+  // A queue scan or continuation can claim this hop before replay. Unlink it before the
+  // coordinator can reuse the transaction, and use its reference to guard the barrier decrement.
+  auto guard = sd.deferred_poll.IsLinked() ? shard->TakeDeferredPoll(this)
+                                           : boost::intrusive_ptr<Transaction>(this);
 
   sd.stats.total_runs++;
 
@@ -689,8 +695,13 @@ bool Transaction::RunInShard(EngineShard* shard, bool allow_q_removal) {
     }
   }
 
-  FinishHop();  // From this point on we can not access 'this'.
+  run_barrier_.Dec();  // As in FinishHop, the coordinator can now reuse the transaction.
   return is_concluding;
+}
+
+DbContext Transaction::GetDbContext() const {
+  // A single-shard EVAL stub has no command until the script's first key command.
+  return DbContext{namespace_, db_index_, time_now_ms_, false, !(cid_ && cid_->IsJournaled())};
 }
 
 void Transaction::RunCallback(EngineShard* shard) {
@@ -1055,71 +1066,6 @@ void Transaction::Conclude() {
   Execute(std::move(cb), true);
 }
 
-bool Transaction::CancelScheduledTx() {
-  // For safety reasons we don't cancel those - requires more investigation
-  if (IsGlobal())
-    return false;
-
-  DCHECK(coordinator_state_ & COORD_SCHED);
-  bool is_safe = cid_->IsReadOnly();
-
-  // First, try to clear all is_armed flags
-  std::bitset<1024> disarmed_shards;
-  IterateActiveShards([&](auto& sd, ShardId i) {
-    if (sd.is_armed.exchange(false, memory_order_acquire))
-      disarmed_shards.set(i);
-  });
-
-  // Issue PollExecutions to shards that were disarmed
-  auto poll_disarmed = [this, &disarmed_shards](bool rearm) {
-    IterateActiveShards([&](auto& sd, ShardId i) {
-      if (disarmed_shards.test(i)) {
-        use_count_.fetch_add(1, memory_order_relaxed);
-        shard_set->Add(i, [this, rearm] {
-          EngineShard::tlocal()->PollExecution(rearm ? "cancel_rearm" : "cancel_cancel",
-                                               rearm ? this : nullptr);
-          intrusive_ptr_release(this);
-        });
-      }
-    });
-  };
-
-  // For mutable transctions we can cancel only if all shards can be stopped.
-  // Reads do not cause any inconsistencies if stopped mid-read, so any condition is ok
-  unsigned disarmed_cnt = disarmed_shards.count();
-  if (disarmed_cnt == unique_shard_cnt_ || is_safe) {
-    // Cancel the transaction
-    auto is_active = [this](uint32_t i) { return IsActive(i); };
-    shard_set->RunBriefInParallel([this](EngineShard* shard) { CancelShardCb(shard); }, is_active);
-    coordinator_state_ = (coordinator_state_ & ~COORD_SCHED) | COORD_CANCELLED;
-
-    // Signal the run_barrier_ for all shards we disarmed so the coordinator unblocks.
-    for (unsigned i = 0; i < disarmed_cnt; i++)
-      run_barrier_.Dec();
-
-    // Issue polls after cancels (like in schedule)
-    poll_disarmed("cancel_cancel");
-
-    // If readonly and some shards already ran, wait for them to finish naturally.
-    if (disarmed_cnt < unique_shard_cnt_)
-      run_barrier_.Wait();
-
-    return true;
-  } else {
-    // Rearm to ensure atomicity of execution on all shards
-    std::atomic_thread_fence(memory_order_release);
-    IterateActiveShards([&](auto& sd, ShardId i) {
-      if (disarmed_shards.test(i)) {
-        sd.is_armed.store(true, memory_order_relaxed);
-      }
-    });
-
-    // Submit poll tasks for re-armed shards so they get picked up.
-    poll_disarmed("cancel_rearm");
-    return false;
-  }
-}
-
 void Transaction::Refurbish() {
   txid_ = 0;
   coordinator_state_ = 0;
@@ -1214,6 +1160,34 @@ pair<uint16_t, bool> Transaction::DisarmInShardWhen(ShardId sid, uint16_t releva
     return {sd.local_mask, relevant};
   }
   return {0, false};
+}
+
+bool Transaction::LinkDeferredPoll(ShardId sid, Transaction* tail) {
+  DeferredPoll& poll = GetDeferredPoll(sid);
+  if (poll.IsLinked())
+    return false;
+
+  if (tail) {
+    DeferredPoll& tail_poll = tail->GetDeferredPoll(sid);
+    DCHECK(tail_poll.IsLinked());
+    poll = {tail, tail_poll.next};
+    poll.next->GetDeferredPoll(sid).prev = this;
+    tail_poll.next = this;
+  } else {
+    poll = {this, this};
+  }
+  return true;
+}
+
+Transaction* Transaction::UnlinkDeferredPoll(ShardId sid) {
+  DeferredPoll poll = std::exchange(GetDeferredPoll(sid), {});
+  DCHECK(poll.IsLinked() && poll.prev);
+  if (poll.next == this)
+    return nullptr;
+
+  poll.prev->GetDeferredPoll(sid).next = poll.next;
+  poll.next->GetDeferredPoll(sid).prev = poll.prev;
+  return poll.prev;
 }
 
 bool Transaction::IsActive(ShardId sid) const {

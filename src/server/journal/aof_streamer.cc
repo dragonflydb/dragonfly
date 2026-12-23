@@ -106,6 +106,7 @@ void AofStreamer::PrepareSpare(uint64_t seq) {
       }
       prev_log_size_ += standby_->WrittenSize();
       prev_fsync_ += standby_->fsync_stats();
+      prev_write_failures_ += bool(standby_->error());
       standby_.reset();
     }
 
@@ -193,6 +194,8 @@ AofStats AofStreamer::GetStats() const {
   }
   st.throttle_usec = throttle_usec_;
   st.write_ok = !active_->error() && !retired_ec_ && !(Retiring() && standby_->error());
+  st.write_failures =
+      prev_write_failures_ + bool(active_->error()) + (Retiring() && standby_->error());
   return st;
 }
 

@@ -14,6 +14,9 @@ reprepro tool.
 
 RELEASE_URL = "https://api.github.com/repos/dragonflydb/dragonfly/releases"
 
+RPM_MAGIC = b"\xed\xab\xee\xdb"
+DEB_MAGIC = b"!<arch>\n"
+
 
 class AssetKind(enum.Enum):
     RPM = 1
@@ -58,7 +61,9 @@ def collect_download_urls() -> list[Package]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     response = requests.get(RELEASE_URL, headers=headers)
-    releases = response.json()
+    response.raise_for_status()
+
+    releases = [r for r in response.json() if not r["draft"] and not r["prerelease"]]
     for release in releases[:5]:
         for asset in release["assets"]:
             if asset["name"].endswith(".rpm") or asset["name"].endswith(".deb"):
@@ -93,6 +98,15 @@ def download_packages(root: str, packages: list[Package]):
 
         # TODO retry logic
         response = requests.get(package.download_url)
+        response.raise_for_status()
+
+        magic = RPM_MAGIC if package.kind == AssetKind.RPM else DEB_MAGIC
+        if not response.content.startswith(magic):
+            raise ValueError(
+                f"{package.download_url} is not a valid {package.kind.name} package, "
+                f"starts with {response.content[:16]!r}"
+            )
+
         with open(target, "wb") as f:
             f.write(response.content)
         print(f"Downloaded {package.download_url}")

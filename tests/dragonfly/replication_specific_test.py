@@ -1882,13 +1882,14 @@ async def test_shrink_emptied_key_replication_lag(df_factory: DflyInstanceFactor
         # wrapper pauses nothing, SIGSTOP on the child cannot be resumed with SIGCONT.
         pytest.skip("SIGSTOP-based lag simulation cannot pause a gdb-traced server")
 
-    # DenseSet compaction expires members. OAHSet compaction preserves them and SREM
-    # already compacts its bucket array, so use DenseSet on both sides for this regression.
+    # DenseSet compaction expires members. OAHSet/OAHMap compaction preserves them and SREM/HDEL
+    # already compact the bucket array, so use DenseSet on both sides for this regression.
     # Set up replication before writing data so any later mismatch is real divergence.
+    dense_args = {"proactor_threads": 2, "use_oah_set": False, "use_oah_map": False}
     master, [replica], c_master, [c_replica] = await setup_replication(
         df_factory,
-        master_args={"proactor_threads": 2, "use_oah_set": False},
-        replica_args={"proactor_threads": 2, "use_oah_set": False},
+        master_args=dense_args,
+        replica_args=dense_args,
     )
 
     # Seed one entry at a time: a single bulk insert presizes the bucket array

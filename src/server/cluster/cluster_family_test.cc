@@ -25,6 +25,7 @@
 #include "core/detail/gen_utils.h"
 #include "core/page_usage/page_usage_stats.h"
 #include "facade/facade_test.h"
+#include "server/cluster/incoming_slot_migration.h"
 #include "server/cluster_support.h"
 #include "server/db_slice.h"
 #include "server/engine_shard_set.h"
@@ -91,6 +92,28 @@ class ClusterFamilyTest : public BaseFamilyTest {
     EXPECT_EQ(RunPrivileged({"dflycluster", "config", config}), "OK");
   }
 };
+
+// Concurrent ReportError() and ReportFatalError() used to take the mutexes in opposite order
+TEST_F(ClusterFamilyTest, IncomingMigrationConcurrentErrorsNoDeadlock) {
+  IncomingSlotMigration migration("source", service_.get(), SlotRanges({{0, 16383}}), false);
+  constexpr int kIters = 20000;
+  auto fatal = pp_->at(0)->LaunchFiber([&] {
+    for (int i = 0; i < kIters; ++i) {
+      migration.ReportFatalError(GenericError("fatal"));
+    }
+  });
+  auto error = pp_->at(1)->LaunchFiber([&] {
+    for (int i = 0; i < kIters; ++i) {
+      migration.ReportError(GenericError("error"));
+    }
+  });
+  fatal.Join();
+  error.Join();
+
+  EXPECT_EQ(migration.GetState(), MigrationState::C_FATAL);
+  EXPECT_EQ(migration.GetErrorStr(), "fatal");
+  EXPECT_EQ(migration.GetErrorsCount(), 2 * kIters);
+}
 
 TEST_F(ClusterFamilyTest, ClusterConfigInvalidJSON) {
   EXPECT_THAT(RunPrivileged({"dflycluster", "config", "invalid JSON"}),
@@ -1739,6 +1762,74 @@ TEST_F(ClusterFamilyTest, FlushSlotsStopsAfterDatabaseFlush) {
   });
 }
 
+// In cache mode, bumping a fetched entry first runs the change callbacks for the buckets the bump
+// touches. FlushSlots' callback deletes the entry when it belongs to a flushed slot, so the bump
+// must skip it instead of moving a freed slot.
+TEST_F(ClusterFamilyTest, FlushSlotsDuringCacheModeBump) {
+  absl::FlagSaver flag_saver;
+  SetTestFlag("cache_mode", "true");
+  ResetService();
+  ConfigSingleNodeCluster(GetMyId());
+
+  pp_->at(0)->Await([&] {
+    auto* es = EngineShard::tlocal();
+    ASSERT_NE(es, nullptr);
+    auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(es->shard_id());
+    DbContext cntx{
+        .ns = &namespaces->GetDefaultNamespace(), .db_index = 0, .time_now_ms = GetCurrentTimeMs()};
+
+    auto* table = db_slice.GetTables(0);
+    auto in_stash = [](PrimeTable::iterator it) {
+      return it.bucket_id() >= PrimeTable::kBucketNum;
+    };
+
+    // Only a bump from a stash bucket invokes the change callbacks.
+    string stash_key;
+    size_t num_keys = 0;
+    for (; stash_key.empty(); ++num_keys) {
+      ASSERT_LT(num_keys, 5000u) << "Failed to populate a stash bucket";
+      string key = absl::StrCat("key:", num_keys);
+      PrimeValue value;
+      value.SetString(key);
+      auto res = db_slice.AddOrUpdate(cntx, key, std::move(value), 0);
+      ASSERT_TRUE(res.ok());
+      if (in_stash(res->it.GetInnerIt()))
+        stash_key = key;
+    }
+
+    const SlotId slot = KeySlot(stash_key);
+    es->shard_lock()->Acquire(IntentLock::EXCLUSIVE);
+    db_slice.FlushSlots(SlotRanges({{.start = slot, .end = slot}}));
+    es->shard_lock()->Release(IntentLock::EXCLUSIVE);
+
+    ASSERT_TRUE(db_slice.HasRegisteredCallbacks());
+    ASSERT_TRUE(db_slice.FindReadOnly(cntx, stash_key, OBJ_STRING).ok());
+    ASSERT_TRUE(in_stash(table->Find(stash_key)));
+    const auto bumps_before = db_slice.GetStats().events.bumpups;
+    db_slice.OnCbFinishBlocking();
+
+    // We haven't yielded to the flush fiber, so only the callback could have deleted the key.
+    EXPECT_FALSE(IsValid(table->Find(stash_key)));
+    EXPECT_EQ(db_slice.GetStats().events.bumpups, bumps_before);
+
+    ASSERT_TRUE(WaitUntilCondition([&] { return !db_slice.HasRegisteredCallbacks(); }, 5s));
+    size_t survivors = 0;
+    for (size_t i = 0; i < num_keys; ++i) {
+      string key = absl::StrCat("key:", i);
+      auto it = table->Find(key);
+      if (KeySlot(key) == slot) {
+        EXPECT_FALSE(IsValid(it)) << key;
+      } else {
+        ASSERT_TRUE(IsValid(it)) << key;
+        EXPECT_EQ(it->second.ToString(), key);
+        ++survivors;
+      }
+    }
+    EXPECT_EQ(db_slice.DbSize(0), survivors);
+    EXPECT_EQ(db_slice.entries_count(), survivors);
+  });
+}
+
 TEST_F(ClusterFamilyTest, ClusterCrossSlot) {
   ConfigSingleNodeCluster(GetMyId());
 
@@ -1754,6 +1845,22 @@ TEST_F(ClusterFamilyTest, ClusterCrossSlot) {
 
   EXPECT_EQ(Run({"MSET", "key{tag}", "value", "key2{tag}", "value2"}), "OK");
   EXPECT_THAT(Run({"MGET", "key{tag}", "key2{tag}"}), RespArray(ElementsAre("value", "value2")));
+
+  // SORT BY and GET patterns may only form keys in the slot of the sorted key.
+  constexpr string_view kByErr = "BY option of SORT denied in Cluster mode";
+  constexpr string_view kGetErr = "GET option of SORT denied in Cluster mode";
+  const auto kNil = ArgType(RespExpr::NIL);
+  Run({"RPUSH", "{a}list", "2", "1"});
+  Run({"MSET", "{a}w_1", "20", "{a}w_2", "10", "{a}o_2", "two"});
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "w_*{a}"}), ErrArg(kByErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "{b}w_*"}), ErrArg(kByErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "w_?{a}*"}), ErrArg(kByErr));
+  EXPECT_THAT(Run({"SORT_RO", "{a}list", "GET", "#", "GET", "{b}o_*"}), ErrArg(kGetErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "GET", "{b}fixed"}), ErrArg(kGetErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "GET", "[{a}fixed"}), ErrArg(kGetErr));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "{b}nosort"}), RespElementsAre("2", "1"));
+  EXPECT_THAT(Run({"SORT", "{a}list", "BY", "{a}w_*", "GET", "#", "GET", "{a}o_*", "GET", "{a}x"}),
+              RespElementsAre("2", "two", kNil, "1", kNil, kNil));
 }
 
 class ClusterFamilyEmulatedTest : public ClusterFamilyTest {
@@ -1876,15 +1983,20 @@ TEST_F(ClusterFamilyTest, DflyMigrateRealModeWithoutConfig) {
   EXPECT_THAT(Run({"DFLYMIGRATE", "FLOW", "src", "1"}), ErrArg("syncid not found"));
 }
 
-TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
+string IncomingMigrationConfig(string_view target, bool paused) {
   constexpr string_view kConfig = R"json([
     {"slot_ranges": [{"start": 0, "end": 16383}], "replicas": [],
      "master": {"id": "src", "ip": "10.0.0.1", "port": 7000},
      "migrations": [{"slot_ranges": [{"start": 0, "end": 16383}], "node_id": "$0",
-                     "ip": "10.0.0.2", "port": 7001}]},
+                     "ip": "10.0.0.2", "port": 7001, "paused": $1}]},
     {"slot_ranges": [], "replicas": [], "master": {"id": "$0", "ip": "10.0.0.2", "port": 7001}}
   ])json";
-  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", absl::Substitute(kConfig, GetMyId())}), "OK");
+  return absl::Substitute(kConfig, target, paused);
+}
+
+TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
+  ASSERT_EQ(RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(GetMyId(), false)}),
+            "OK");
   ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
 
   // Paused flows do not read the socket; a test connection has no fd.
@@ -1903,6 +2015,43 @@ TEST_F(ClusterFamilyTest, MigrationFlowMatchesNoClientType) {
   for (string_view type : {"normal", "pubsub", "replica"})
     EXPECT_THAT(Run("flow", {"CLIENT", "KILL", "TYPE", type, "SKIPME", "no"}), IntArg(0)) << type;
   EXPECT_THAT(Run("flow", {"CLIENT", "KILL", "SKIPME", "no"}), IntArg(1));
+}
+
+TEST_F(ClusterFamilyTest, PausedIncomingMigration) {
+  auto set_paused = [&](bool paused) {
+    return RunPrivileged({"DFLYCLUSTER", "CONFIG", IncomingMigrationConfig(GetMyId(), paused)});
+  };
+  auto expect_state = [&](string_view state) {
+    EXPECT_THAT(RunPrivileged({"DFLYCLUSTER", "SLOT-MIGRATION-STATUS"}),
+                RespElementsAre(RespElementsAre("in", "src", state, _, "0", _)));
+  };
+
+  ASSERT_EQ(set_paused(false), "OK");
+  ASSERT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+  ASSERT_EQ(Run({"DEBUG", "POPULATE", "10", "partial", "4"}), "OK");
+
+  // Pause must wake an ACK already waiting for the missing FLOW.
+  auto ack = pp_->at(0)->LaunchFiber(Launch::dispatch, [&] {
+    EXPECT_THAT(Run("ack", {"DFLYMIGRATE", "ACK", "src", "1"}), ErrArg("MIGRATION_PAUSED"));
+  });
+  EXPECT_EQ(set_paused(true), "OK");
+  ack.Join();
+  expect_state("PAUSED");
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "1"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "FLOW", "src", "0"}), ErrArg("MIGRATION_PAUSED"));
+  EXPECT_THAT(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), ErrArg("MIGRATION_PAUSED"));
+  expect_state("PAUSED");
+  EXPECT_EQ(CheckedInt({"DBSIZE"}), 10);
+
+  // Only a fresh INIT can restart the migration and flush the partial copy.
+  ASSERT_EQ(set_paused(false), "OK");
+  expect_state("SYNC");
+  EXPECT_THAT(Run({"DFLYMIGRATE", "ACK", "src", "-1"}), ErrArg("Join timeout happened"));
+  expect_state("SYNC");
+  EXPECT_EQ(Run({"DFLYMIGRATE", "INIT", "src", "1", "0", "16383"}), "OK");
+  expect_state("SYNC");
+  ExpectConditionWithinTimeout([&] { return CheckedInt({"DBSIZE"}) == 0; });
 }
 
 static uint16_t RedisCrc16(string_view data) {

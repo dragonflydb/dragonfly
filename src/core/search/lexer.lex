@@ -73,6 +73,7 @@ sep_ch     [.!#&=<>^?+/']
 "{"                  return Parser::make_LCURLBR (loc());
 "}"                  return Parser::make_RCURLBR (loc());
 "|"                  return Parser::make_OR_OP (loc());
+"%"                  return Parser::make_PERCENT (loc());
 ","                  return Parser::make_COMMA (loc());
 ";"                  return Parser::make_SEMICOLON (loc());
 "KNN"                return Parser::make_KNN (loc());

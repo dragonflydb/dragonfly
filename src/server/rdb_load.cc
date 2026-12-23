@@ -38,6 +38,7 @@ extern "C" {
 #include "core/cuckoo.h"
 #include "core/detail/listpack_wrap.h"
 #include "core/json/json_object.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/qlist.h"
 #include "core/sorted_map.h"
@@ -84,6 +85,11 @@ using rdb::errc;
 using namespace tiering::literals;
 
 namespace {
+
+// The AOF base keeps keys past their deadline: the log deletes them where they expired.
+bool KeepExpired() {
+  return GetFlag(FLAGS_aof) && ServerState::tlocal()->gstate() == GlobalState::LOADING;
+}
 
 int64_t LpGetIntegerIfValid(unsigned char* ele, int* valid) {
   int64_t v = 0;
@@ -584,7 +590,7 @@ void RdbLoaderBase::OpaqueObjLoader::CreateSet(const LoadTrace* ltrace) {
         set = static_cast<Set*>(pv_->RObjPtr());
       } else {
         set = CompactObj::AllocateMR<Set>();
-        set->set_time(MemberTimeSeconds(GetCurrentTimeMs()));
+        set->set_time(MemberTimeSeconds(config_.now_ms ? config_.now_ms : GetCurrentTimeMs()));
         inner_obj = set;
 
         // Expand the set up front to avoid rehashing.
@@ -630,6 +636,8 @@ void RdbLoaderBase::OpaqueObjLoader::CreateSet(const LoadTrace* ltrace) {
       }
       if (set->Empty() && values_expired) {
         ec_ = RdbError(errc::value_expired);
+      } else if (set->Empty() && !config_.chunked && !config_.append) {
+        ec_ = RdbError(errc::empty_key);
       }
     };
     if (g_use_oah_set)
@@ -698,70 +706,77 @@ void RdbLoaderBase::OpaqueObjLoader::CreateHMap(const LoadTrace* ltrace) {
     lp = lpShrinkToFit(lp);
     pv_->InitRobj(OBJ_HASH, kEncodingListPack, lp);
   } else {
-    StringMap* string_map;
-    if (config_.append) {
-      // Note we always use StringMap when the object is being streamed.
-      if (!EnsureObjEncoding(OBJ_HASH, kEncodingStrMap2)) {
-        return;
-      }
-
-      string_map = static_cast<StringMap*>(pv_->RObjPtr());
-    } else {
-      string_map = CompactObj::AllocateMR<StringMap>();
-      string_map->set_time(MemberTimeSeconds(GetCurrentTimeMs()));
-
-      // Expand the map up front to avoid rehashing.
-      string_map->Reserve((config_.reserve > len) ? config_.reserve : len);
-    }
-
-    auto cleanup = absl::MakeCleanup([&] {
-      if (!config_.append) {
-        CompactObj::DeleteMR<StringMap>(string_map);
-      }
-    });
-    bool values_expired = false;
-    for (size_t i = 0; i < ltrace->arr.size(); i += increment) {
-      string_view key = ToSV(ltrace->arr[i].rdb_var, &buf1_);
-      string_view val = ToSV(ltrace->arr[i + 1].rdb_var, &buf2_);
-
-      if (ec_)
-        return;
-
-      uint32_t ttl_sec = UINT32_MAX;
-      if (increment == 3) {
-        int64_t ttl_time = -1;
-        string_view ttl_str = ToSV(ltrace->arr[i + 2].rdb_var, &buf3_);
-        if (!absl::SimpleAtoi(ttl_str, &ttl_time)) {
-          LOG(ERROR) << "Can't parse hashmap TTL for " << key << ", ttl='" << ttl_str
-                     << "', val=" << val;
-          ec_ = RdbError(errc::rdb_file_corrupted);
+    auto load = [&]<typename Map>() {
+      Map* string_map;
+      if (config_.append) {
+        // Note we always use a hash table when the object is being streamed.
+        if (!EnsureObjEncoding(OBJ_HASH, kEncodingStrMap2)) {
           return;
         }
 
-        if (ttl_time != -1) {
-          if (ttl_time <= string_map->time_now()) {
-            values_expired = true;
-            continue;
+        string_map = static_cast<Map*>(pv_->RObjPtr());
+      } else {
+        string_map = CompactObj::AllocateMR<Map>();
+        string_map->set_time(
+            MemberTimeSeconds(config_.now_ms ? config_.now_ms : GetCurrentTimeMs()));
+
+        // Expand the map up front to avoid rehashing.
+        string_map->Reserve((config_.reserve > len) ? config_.reserve : len);
+      }
+
+      auto cleanup = absl::MakeCleanup([&] {
+        if (!config_.append) {
+          CompactObj::DeleteMR<Map>(string_map);
+        }
+      });
+      bool values_expired = false;
+      for (size_t i = 0; i < ltrace->arr.size(); i += increment) {
+        string_view key = ToSV(ltrace->arr[i].rdb_var, &buf1_);
+        string_view val = ToSV(ltrace->arr[i + 1].rdb_var, &buf2_);
+
+        if (ec_)
+          return;
+
+        uint32_t ttl_sec = UINT32_MAX;
+        if (increment == 3) {
+          int64_t ttl_time = -1;
+          string_view ttl_str = ToSV(ltrace->arr[i + 2].rdb_var, &buf3_);
+          if (!absl::SimpleAtoi(ttl_str, &ttl_time)) {
+            LOG(ERROR) << "Can't parse hashmap TTL for " << key << ", ttl='" << ttl_str
+                       << "', val=" << val;
+            ec_ = RdbError(errc::rdb_file_corrupted);
+            return;
           }
 
-          ttl_sec = ttl_time - string_map->time_now();
+          if (ttl_time != -1) {
+            if (ttl_time <= string_map->time_now()) {
+              values_expired = true;
+              continue;
+            }
+
+            ttl_sec = ttl_time - string_map->time_now();
+          }
+        }
+
+        if (!string_map->AddOrSkip(key, val, ttl_sec)) {
+          LOG(ERROR) << "Duplicate hash field detected";
+          ec_ = RdbError(errc::rdb_file_corrupted);
+          return;
         }
       }
-
-      if (!string_map->AddOrSkip(key, val, ttl_sec)) {
-        LOG(ERROR) << "Duplicate hash field detected";
-        ec_ = RdbError(errc::rdb_file_corrupted);
+      if (string_map->Empty() && values_expired) {
+        ec_ = RdbError(errc::value_expired);
         return;
       }
-    }
-    if (string_map->Empty() && values_expired) {
-      ec_ = RdbError(errc::value_expired);
-      return;
-    }
-    if (!config_.append) {
-      pv_->InitRobj(OBJ_HASH, kEncodingStrMap2, string_map);
-    }
-    std::move(cleanup).Cancel();
+      if (!config_.append) {
+        pv_->InitRobj(OBJ_HASH, kEncodingStrMap2, string_map);
+      }
+      std::move(cleanup).Cancel();
+    };
+    if (g_use_oah_map)
+      load.template operator()<OAHMap>();
+    else
+      load.template operator()<StringMap>();
   }
 }
 
@@ -802,7 +817,10 @@ void RdbLoaderBase::OpaqueObjLoader::CreateList(const LoadTrace* ltrace) {
 
     if (rdb_type_ == RDB_TYPE_LIST_QUICKLIST_2) {
       uint8_t* src = (uint8_t*)sv.data();
-      if (!lpValidateIntegrity(src, sv.size(), config_.deep_integrity ? 1 : 0, nullptr, nullptr)) {
+
+      // Validate deeply on every load path, not only RESTORE: the list node is built by walking
+      // the listpack, so a forged entry length would read past the allocation during that walk.
+      if (!lpValidateIntegrity(src, sv.size(), /*deep=*/1, nullptr, nullptr)) {
         LOG(ERROR) << "Listpack integrity check failed.";
         ec_ = RdbError(errc::rdb_file_corrupted);
         return false;
@@ -2624,7 +2642,8 @@ RdbLoader::RdbLoader(Service* service, RdbLoadContext* load_context, std::string
       rdb_ignore_expiry_{GetFlag(FLAGS_rdb_ignore_expiry)},
       deserialize_hnsw_index_{GetFlag(FLAGS_deserialize_hnsw_index)},
       script_mgr_{service == nullptr ? nullptr : service->script_mgr()},
-      shard_buf_{shard_set->size()} {
+      shard_buf_{shard_set->size()},
+      expired_skipped_(shard_set->size(), 0) {
 }
 
 RdbLoader::~RdbLoader() {
@@ -3010,7 +3029,7 @@ void RdbLoader::DiscardChunkedValuesOnFinish() {
   {
     std::unique_lock l{now_chunked_mu_};
     for (auto& [key, pv] : now_chunked_)
-      by_shard[Shard(key.second, shard_set->size())].push_back(std::move(pv));
+      by_shard[Shard(std::get<string>(key), shard_set->size())].push_back(std::move(pv));
     now_chunked_.clear();
   }
 
@@ -3057,6 +3076,12 @@ void RdbLoader::FinishLoad(absl::Time start_time, size_t* keys_loaded) {
   absl::Duration dur = absl::Now() - start_time;
   load_time_ = double(absl::ToInt64Milliseconds(dur)) / 1000;
   keys_loaded_ = *keys_loaded;
+
+  for (unsigned i = 0; i < expired_skipped_.size(); ++i) {
+    if (expired_skipped_[i] > 0)
+      LOG(INFO) << "Shard " << i << " skipped " << expired_skipped_[i]
+                << " sets/hashes whose members all expired";
+  }
 }
 
 auto RdbLoaderBase::EnsureRead(size_t min_sz) -> Error {
@@ -3478,7 +3503,7 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
   DbIndex db_ind = db_cntx.db_index;
 
   LoadConfig config_copy = item->load_config;
-  ChunkedKey chunked_key{db_ind, item->key};
+  ChunkedKey chunked_key{db_ind, item->key, item->stream_id};
 
   bool failed_should_cleanup = false;
   absl::Cleanup maybe_remove_chunk_entry = [&] {
@@ -3517,9 +3542,10 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
     if (ec.value() == errc::value_expired) {
       // hmap and sset values can expire and we ok with it,
       // so we don't set ec_ in this case
+      if (!item->load_config.chunked || item->load_config.finalize)
+        ++expired_skipped_[db_slice->shard_id()];
       return;
     }
-    ec_ = ec;
     if (ec.value() == errc::empty_key) {
       auto error = error_msg(item, db_ind);
       if (RdbTypeAllowedEmpty(item->val.rdb_type)) {
@@ -3529,6 +3555,7 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
       }
       return;
     }
+    ec_ = ec;
     LOG(ERROR) << "Could not load value for key '" << absl::CHexEscape(item->key) << "' in DB "
                << db_ind << " " << item->load_config.chunked << " " << item->load_config.append
                << " " << item->val.rdb_type;
@@ -3553,7 +3580,7 @@ void RdbLoader::CreateObjectOnShard(const DbContext& db_cntx, const Item* item, 
     return;
   }
 
-  if (item->expire_ms > 0 && db_cntx.time_now_ms >= item->expire_ms) {
+  if (item->expire_ms > 0 && db_cntx.time_now_ms >= item->expire_ms && !KeepExpired()) {
     VLOG(2) << "Expire key on load: " << item->key;
     return;
   }
@@ -3759,6 +3786,7 @@ auto RdbLoader::ReadAndDispatchObject(int object_type, std::string& key,
   item->mc_flags = obj_settings.mc_flags;
   item->expire_ms = obj_settings.expiretime;
   item->db_index = db_index;
+  item->stream_id = current_chunk_state_ ? current_chunk_state_->stream_id : 0;
 
   std::move(cleanup).Cancel();
 
@@ -3796,7 +3824,7 @@ bool RdbLoader::ShouldDiscardKey(std::string_view key, const ObjSettings& settin
    * Similarly if the RDB is the preamble of an AOF file, we want to
    * load all the keys as they are, since the log of operations later
    * assume to work in an exact keyspace state. */
-  if (ServerState::tlocal()->is_master && (settings.has_expired)) {
+  if (ServerState::tlocal()->is_master && settings.has_expired && !KeepExpired()) {
     VLOG(3) << "Expire key on read: " << key;
     return true;
   }

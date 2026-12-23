@@ -233,9 +233,12 @@ TEST_F(RespSrvParserTest, BulkOverEagerLimitAssembled) {
 
   string chunk(100'000, 'x');
   chunk.front() = 'F';
+  const char* half_arrived = nullptr;
   for (unsigned i = 0; i < kLen / chunk.size(); ++i) {
     ASSERT_EQ(RespSrvParser::INPUT_PENDING, Parse(chunk));
     ASSERT_EQ(chunk.size(), consumed_);
+    if (!half_arrived && 2 * (i + 1) * chunk.size() >= kLen)
+      half_arrived = args_.data(0);
   }
   ASSERT_EQ(RespSrvParser::OK, Parse("\r\n"));
   ASSERT_EQ(1u, args_.size());
@@ -243,6 +246,27 @@ TEST_F(RespSrvParserTest, BulkOverEagerLimitAssembled) {
   EXPECT_EQ('F', args_[0][0]);
   EXPECT_EQ('F', args_[0][kLen - chunk.size()]);
   EXPECT_EQ('x', args_[0][kLen - 1]);
+  EXPECT_TRUE(args_.data(0) == half_arrived);
+  EXPECT_EQ(kLen + 1, args_.HeapMemory());
+}
+
+TEST_F(RespSrvParserTest, PendingBulkBeforeMoreArgs) {
+  const size_t kLen = 2'000'000;
+  ASSERT_EQ(RespSrvParser::INPUT_PENDING,
+            Parse(absl::StrCat("*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$", kLen, "\r\n")));
+
+  string chunk(100'000, 'x');
+  const char* half_arrived = nullptr;
+  for (unsigned i = 0; i < kLen / chunk.size(); ++i) {
+    ASSERT_EQ(RespSrvParser::INPUT_PENDING, Parse(chunk));
+    if (!half_arrived && 2 * (i + 1) * chunk.size() >= kLen)
+      half_arrived = args_.data(0);
+  }
+  ASSERT_EQ(RespSrvParser::OK, Parse("\r\n$2\r\nEX\r\n$2\r\n10\r\n"));
+  ASSERT_EQ(5u, args_.size());
+  EXPECT_EQ(kLen, args_[2].size());
+  EXPECT_EQ("10", args_[4]);
+  EXPECT_TRUE(args_.data(0) == half_arrived);
 }
 
 TEST_F(RespSrvParserTest, Eol) {

@@ -72,9 +72,24 @@ std::error_code RemoveAofFilesExceptManifest(std::string_view dir);
 // failed. Touches nothing else, so it is safe while saves or spare segments are being written.
 std::error_code RemoveAofOwnedBase(std::string_view dir, uint64_t checkpoint_id);
 
-// Deletes the segments below each shard's cut, owned bases the manifest does not name and leftover
-// tmp files. *.discarded are kept until the next checkpoint, which passes remove_discarded.
+struct AofGcOptions {
+  // Only at startup: while the server runs, a tmp file may be a spare segment being prepared.
+  bool remove_tmp = false;
+
+  // Discarded segments are kept until the next checkpoint commits.
+  bool remove_discarded = false;
+};
+
+// Deletes the segments below each shard's cut or of shard ids without a cut, and owned bases the
+// manifest does not name. No chain replays a shard id without a cut. Such segments are left when
+// fewer shards load the AOF (the old shards' segments, once the checkpoint commits), or when more
+// shards load it and crash before the checkpoint commits (the new shards' empty segments).
 std::error_code CollectAofGarbage(std::string_view dir, const AofManifest& manifest,
-                                  bool remove_discarded = false);
+                                  AofGcOptions opts);
+
+// Renames to *.discarded each segment whose header has another shard count than the manifest:
+// the empty leftover of a shard count change that crashed before its checkpoint committed.
+std::error_code DiscardMismatchedShardCountSegments(std::string_view dir,
+                                                    const AofManifest& manifest);
 
 }  // namespace dfly

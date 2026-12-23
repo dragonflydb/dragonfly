@@ -53,6 +53,9 @@ class BorrowedString {
     Unpin();
   }
 
+  // Retain the same bytes independently, including when replaying a captured reply.
+  BorrowedString Clone() const noexcept;
+
   void* pin() const noexcept {
     return pin_;
   }
@@ -90,6 +93,8 @@ class BorrowedString {
 class BorrowedStringOps {
  public:
   virtual ~BorrowedStringOps() = default;
+
+  virtual void Retain(const BorrowedString& bs) noexcept = 0;
 
   // Consume the borrow: extract pin via bs.ReleasePin() and decrement its
   // refcount. Called by BorrowedString::Unpin() / destructor.
@@ -136,6 +141,11 @@ class BorrowedStringOps {
  private:
   inline static BorrowedStringOps* s_ops_ = nullptr;
 };
+
+inline BorrowedString BorrowedString::Clone() const noexcept {
+  BorrowedStringOps::Get()->Retain(*this);
+  return {encoded_, 0, encoding_, pin_};
+}
 
 inline void BorrowedString::Unpin() noexcept {
   if (pin_)

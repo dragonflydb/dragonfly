@@ -10,6 +10,7 @@
 
 #include "core/dense_set.h"
 #include "core/memory_accounting.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/qlist.h"
 #include "strings/human_readable.h"
@@ -54,12 +55,18 @@ ABSL_FLAG(std::string, notify_keyspace_events, "",
 
 ABSL_FLAG(bool, cluster_flush_decommit_memory, false, "Decommit memory after flushing slots");
 
-ABSL_FLAG(bool, replica_delete_expired, true,
-          "If true, replicas proactively delete expired keys on the read path.");
+ABSL_FLAG(bool, replica_delete_expired, false,
+          "If true, replicas proactively delete expired keys on the read path. A lagging replica "
+          "can then delete a key whose TTL the master already extended.");
 
 ABSL_FLAG(bool, journal_omit_redundant_writes, true,
           "If true, omit journal writes for keys during full sync that are yet to be reached by "
           "the serialization loop. Reduces full sync overhead");
+
+ABSL_FLAG(int64_t, tracking_table_max_keys, -1,
+          "Maximum number of keys in the client tracking tables of all namespaces. When exceeded, "
+          "tracked keys are dropped and their clients get invalidation messages. 0 - no limit, "
+          "-1 - the estimated memory of the tables is limited to ~10% of maxmemory instead.");
 
 namespace dfly {
 
@@ -288,9 +295,9 @@ __thread AsyncDeleter::ClearNode* AsyncDeleter::head_ = nullptr;
 
 // ClearStep returns the next cursor; the table is empty when it equals the
 // underlying entries-vector size. DenseSet exposes that as BucketCount();
-// OAHSet exposes it as Capacity() (BucketCount() omits displacement slots).
+// OAHSet and OAHMap expose it as Capacity() (BucketCount() omits displacement slots).
 template <typename Set> uint32_t ClearStepEnd(Set* s) {
-  if constexpr (std::is_same_v<Set, OAHSet>)
+  if constexpr (std::is_same_v<Set, OAHSet> || std::is_same_v<Set, OAHMap>)
     return s->Capacity();
   else
     return s->BucketCount();
@@ -455,7 +462,7 @@ DbStats& DbStats::operator+=(const DbStats& o) {
 }
 
 SliceEvents& SliceEvents::operator+=(const SliceEvents& o) {
-  static_assert(sizeof(SliceEvents) == 120, "You should update this function with new fields");
+  static_assert(sizeof(SliceEvents) == 144, "You should update this function with new fields");
 
   ADD(hard_evictions);
   ADD(garbage_collected);
@@ -472,6 +479,9 @@ SliceEvents& SliceEvents::operator+=(const SliceEvents& o) {
   ADD(ram_misses);
   ADD(journal_omit);
   ADD(serialize_skip);
+  ADD(tracking_keys);
+  ADD(tracking_keys_conn_mem);
+  ADD(tracking_evicted_keys);
   return *this;
 }
 
@@ -522,6 +532,7 @@ bool DbSlice::TEST_IsAsyncDeletionQueueEmpty() {
 
 void DbSlice::PrepareForSingleShotHeapDestroy() {
   client_tracking_map_.clear();
+  tracking_keys_conn_mem_ = 0;
   pending_send_map_.clear();
   doc_del_cb_ = {};
 
@@ -541,6 +552,8 @@ void DbSlice::PrepareForSingleShotHeapDestroy() {
 auto DbSlice::GetStats() const -> Stats {
   Stats s;
   s.events = events_;
+  s.events.tracking_keys = client_tracking_map_.size();
+  s.events.tracking_keys_conn_mem = tracking_keys_conn_mem_;
   s.db_stats.resize(db_arr_.size());
 
   for (size_t i = 0; i < db_arr_.size(); ++i) {
@@ -789,8 +802,10 @@ auto DbSlice::FindInternal(const Context& cntx, string_view key, optional<unsign
 
     // Hide expired keys that were not deleted from read lookups. Mutable lookups must still see
     // paused ones: the entry is physically present, and reporting it missing would make AddOrFind
-    // insert a duplicate.
-    const bool hide_expired = mode == LookupMode::kReadOnly;
+    // insert a duplicate. On a replica only replicated writes mutate, so client commands that
+    // look up keys mutably (e.g. XPENDING) must not see them either.
+    const bool hide_expired =
+        mode == LookupMode::kReadOnly || (owner_->IsReplica() && cntx.hide_expired);
     if (res == ExpireResult::Deleted || (res != ExpireResult::Valid && hide_expired)) {
       record_miss();
       return OpStatus::KEY_NOTFOUND;
@@ -976,6 +991,7 @@ OpResult<DbSlice::ItAndUpdater> DbSlice::AddOrFind(const Context& cntx, string_v
   events_.garbage_collected = db.prime.garbage_collected();
   events_.stash_unloaded = db.prime.stash_unloaded();
   db.stats.events.evicted_keys += evp.evicted();
+  events_.hard_evictions += evp.evicted();
   events_.garbage_checked += evp.checked();
   if (slot) {
     db.slots_stats[*slot].key_count += 1;
@@ -1225,8 +1241,10 @@ util::fb2::Fiber DbSlice::FlushDbIndexes(const std::vector<DbIndex>& indexes) {
 util::fb2::Fiber DbSlice::FlushDb(DbIndex db_ind) {
   DVLOG(1) << "Flushing db " << db_ind;
 
-  // clear client tracking map.
+  // clear client tracking map and free the copy of a key held by the cursor.
   client_tracking_map_.clear();
+  tracking_keys_conn_mem_ = 0;
+  std::string{}.swap(tracking_trim_cursor_);
 
   if (db_ind != kDbAll)  // Flush a single database if a specific index is provided
     return FlushDbIndexes({db_ind});
@@ -1432,8 +1450,9 @@ OpResult<int64_t> DbSlice::UpdateExpire(const Context& cntx, Iterator prime_it,
     return OpStatus::SKIPPED;
   }
 
-  // Delete an already expired key; the caller emits the event after journaling.
-  if (rel_msec <= 0) {
+  // Delete an already expired key; the caller emits the event after journaling. Replicas and replay
+  // keep it until the logged DEL.
+  if (rel_msec <= 0 && AllowExpiredDeletions()) {
     DelAtomic(cntx, prime_it.GetInnerIt());
     db_arr_[cntx.db_index]->stats.events.expired_keys++;
     return -1;
@@ -1446,8 +1465,8 @@ OpResult<int64_t> DbSlice::UpdateExpire(const Context& cntx, Iterator prime_it,
 void DbSlice::SendExpiredKeyEvent(const Context& cntx, std::string_view key) const {
   if (!expired_keys_events_recording_)
     return;
-  channel_store->SendMessages(absl::StrCat("__keyevent@", cntx.db_index, "__:expired"),
-                              absl::Span<const std::string_view>{&key, 1}, false);
+  channel_store->Channels().SendMessages(absl::StrCat("__keyevent@", cntx.db_index, "__:expired"),
+                                         absl::Span<const std::string_view>{&key, 1});
 }
 
 OpResult<DbSlice::ItAndUpdater> DbSlice::AddOrUpdateInternal(const Context& cntx,
@@ -1615,8 +1634,16 @@ auto DbSlice::TryExpire(const Context& cntx, PrimeIterator it) const -> ExpireRe
   if (!it->first.IsExpired(cntx.time_now_ms))
     return ExpireResult::Valid;
 
-  if (!AllowExpiredDeletions())
-    return expire_allowed_ ? ExpireResult::Valid : ExpireResult::ExpiryPaused;
+  // A replica keeps expired keys until the master's DEL arrives. Client reads must not see them,
+  // and a replica only runs writes that the master replicated.
+  // TODO: replicas still expire hash fields and set members by their own clock; see
+  // test_replica_expires_hash_field_on_own_clock.
+  // Expiry paused while LOADING is the AOF restore: replayed commands see expired keys, reads too.
+  if (!AllowExpiredDeletions()) {
+    const bool visible = expire_allowed_ ? !cntx.hide_expired
+                                         : ServerState::tlocal()->gstate() == GlobalState::LOADING;
+    return visible ? ExpireResult::Valid : ExpireResult::ExpiryPaused;
+  }
 
   // A serializer may still reference the entry, and the journal append may block.
   if (!CanDeleteWithoutBlocking(it.bucket_address()))
@@ -1641,7 +1668,7 @@ auto DbSlice::TryExpire(const Context& cntx, PrimeIterator it) const -> ExpireRe
 }
 
 void DbSlice::SendExpiredKeyEvents(DbIndex db_index, const vector<string>& keys) const {
-  channel_store->SendMessages(absl::StrCat("__keyevent@", db_index, "__:expired"), keys, false);
+  channel_store->Channels().SendMessages(absl::StrCat("__keyevent@", db_index, "__:expired"), keys);
 }
 
 void DbSlice::QueueExpiredKeyEventSlow(DbIndex db_index, string_view key) const {
@@ -1821,11 +1848,13 @@ auto DbSlice::DeleteExpiredStep(const Context& cntx, unsigned count,
 
   while (result.traversed < count / 3 && quota_remains()) {
     db.expire_cursor = db.prime.TraverseBySegmentOrder(db.expire_cursor, cb, kStep);
+    if (!db.expire_cursor)
+      return result;
   }
 
   // Continue traversing if we had a strong deletion rate among checked TTL keys.
   if (result.deleted * 4 > checked) {
-    while (result.traversed < count && quota_remains()) {
+    while (db.expire_cursor && result.traversed < count && quota_remains()) {
       db.expire_cursor = db.prime.TraverseBySegmentOrder(db.expire_cursor, cb, kStep);
     }
   }
@@ -2039,6 +2068,89 @@ void DbSlice::ResetEvents() {
   }
 }
 
+void DbSlice::TrackKeys(const facade::ConnectionRef& conn_ref, const ShardArgs& keys) {
+  for (std::string_view key : keys) {
+    auto [it, inserted] = client_tracking_map_.try_emplace(key);
+    if (inserted)
+      tracking_keys_conn_mem_ += TrackedKeyConnMem(key, 0);
+    if (it->second.insert(conn_ref).second)
+      tracking_keys_conn_mem_ += kTrackedConnMem;
+  }
+
+  // The request's own keys are kept, so a read may exceed the limit by them: their invalidation
+  // would usually reach the client before this reply, which it would then cache untracked.
+  TrimTrackingTable(&keys);
+}
+
+size_t DbSlice::TrackedKeyConnMem(std::string_view key, size_t conns) {
+  // A slot with its control byte, the key and the client set. Ignores the free slots, as the
+  // load factor of both tables varies.
+  return sizeof(TrackingMap::value_type) + 1 + key.size() + conns * kTrackedConnMem;
+}
+
+void DbSlice::TrimTrackingTable(const ShardArgs* keep) {
+  int64_t max_keys = GetFlag(FLAGS_tracking_table_max_keys);
+  if (max_keys == 0)
+    return;
+
+  // erase never shrinks the table, so it would keep its peak capacity. Only the heartbeat shrinks
+  // it, so that the work of a read stays bounded. Growth happens at 7/8 load, so shrinking below
+  // 1/4 cannot thrash.
+  if (!keep && client_tracking_map_.size() * 4 < client_tracking_map_.capacity())
+    client_tracking_map_.rehash(0);
+
+  // -1 limits the estimated memory of the tables to ~10% of maxmemory, > 0 the number of keys.
+  // The limit is split evenly across the tables, one per shard and namespace, and a table keeps at
+  // least one key.
+  const bool by_bytes = max_keys < 0;
+  size_t tables = shard_set->size() * std::max<size_t>(namespaces ? namespaces->Size() : 1, 1);
+  size_t limit = by_bytes ? max_memory_limit.load(memory_order_relaxed) / 10 / tables
+                          : std::max<size_t>(max_keys / tables, 1);
+  auto usage = [&] { return by_bytes ? tracking_keys_conn_mem_ : client_tracking_map_.size(); };
+  if (usage() <= limit)
+    return;
+
+  // Drop 1/32 of the limit more than needed, to batch the evictions and their messages. Bounded
+  // per call, so that a read does not stall on a huge table: a lowered limit is reached gradually.
+  constexpr size_t kMaxExtraEvictions = 128;
+  size_t low_mark = limit - limit / 32;
+  size_t max_evictions = (keep ? keep->Size() : 0) + kMaxExtraEvictions;
+  absl::flat_hash_set<std::string_view> keep_set;
+  if (keep)
+    keep_set.insert(keep->begin(), keep->end());
+
+  // Resumes where the last call stopped and visits each key at most once. Restarting from the table
+  // start would, once its front is emptied, evict only the keys tracked since the last call and
+  // keep the older ones forever. Erasing does not invalidate the other iterators.
+  auto it = client_tracking_map_.find(tracking_trim_cursor_);
+  for (size_t n = client_tracking_map_.size(); n > 0 && usage() > low_mark && max_evictions > 0;
+       --n) {
+    if (it == client_tracking_map_.end())
+      it = client_tracking_map_.begin();
+    if (keep_set.contains(it->first)) {
+      ++it;
+      continue;
+    }
+    ++events_.tracking_evicted_keys;
+    tracking_keys_conn_mem_ -= TrackedKeyConnMem(it->first, it->second.size());
+    QueueInvalidation(it->first, std::move(it->second));
+    client_tracking_map_.erase(it++);
+    --max_evictions;
+  }
+  tracking_trim_cursor_ = it == client_tracking_map_.end() ? std::string_view{} : it->first;
+
+  // Last, as it might preempt. As with writes, the messages bypass the reply order and the
+  // connections queue them without bound, so one may reach a client before the reply of its read
+  // of that key, still in flight.
+  SendQueuedInvalidationMessagesAsync();
+}
+
+void DbSlice::QueueInvalidation(std::string_view key, ConnectionHashSet clients) {
+  auto [it, inserted] = pending_send_map_.try_emplace(key, std::move(clients));
+  if (!inserted)
+    it->second.insert(clients.begin(), clients.end());
+}
+
 void DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
   FiberAtomicGuard guard;
   auto it = client_tracking_map_.find(key);
@@ -2047,6 +2159,7 @@ void DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
   }
 
   ConnectionHashSet moved_set = std::move(it->second);
+  tracking_keys_conn_mem_ -= TrackedKeyConnMem(key, moved_set.size());
   client_tracking_map_.erase(it);
 
   // The writer stops tracking the key as well, it just gets no message. Other fibers may change
@@ -2059,13 +2172,7 @@ void DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
       return;
   }
 
-  auto [pend_it, inserted] = pending_send_map_.emplace(key, std::move(moved_set));
-  if (!inserted) {
-    ConnectionHashSet& client_set = pend_it->second;
-    for (auto& weak_ref : moved_set) {
-      client_set.insert(weak_ref);
-    }
-  }
+  QueueInvalidation(key, std::move(moved_set));
 }
 
 void DbSlice::SendQueuedInvalidationMessagesCb(const TrackingMap& track_map,
@@ -2106,9 +2213,11 @@ void DbSlice::SendQueuedInvalidationMessagesAsync() {
   if (pending_send_map_.empty()) {
     return;
   }
-  // DispatchBrief will copy local_map
-  auto cb = [lm = std::move(pending_send_map_), this](unsigned idx, util::ProactorBase*) {
-    SendQueuedInvalidationMessagesCb(lm, idx);
+  // DispatchBrief copies the callback for every thread, so they share the map.
+  auto lm = std::make_shared<const TrackingMap>(std::move(pending_send_map_));
+  pending_send_map_ = {};
+  auto cb = [lm = std::move(lm), this](unsigned idx, util::ProactorBase*) {
+    SendQueuedInvalidationMessagesCb(*lm, idx);
   };
 
   shard_set->pool()->DispatchBrief(std::move(cb));
@@ -2273,11 +2382,10 @@ void DbSlice::PerformDeletionAtomic(PrimeIterator del_it, string_view key, DbTab
     };
     void* obj_ptr = pv.RObjPtr();
     pv.SetRObjPtr(nullptr);
-    // SET dispatches via VisitSet (StringSet/OAHSet); HASH is always StringMap (DenseSet-derived).
     if (obj_type == OBJ_SET)
       VisitSet(obj_ptr, schedule);
     else
-      schedule(static_cast<DenseSet*>(obj_ptr));
+      VisitMap(obj_ptr, schedule);
   }
 
   if (slot) {
@@ -2300,46 +2408,52 @@ void DbSlice::PerformDeletionAtomic(PrimeIterator del_it, string_view key, DbTab
   memory_budget_ += (value_heap_size + key_size_used);
 }
 
+void DbSlice::BumpFetchedItem(DbIndex db_index, uint64_t key_hash) {
+  auto& db = *db_arr_[db_index];
+
+  // FindFirst matches only short fingerprints, so compare the full hash: BumpUp relies on it
+  // to locate the entry's home bucket. It is computed only for entries whose fingerprint
+  // matches, usually just the fetched one.
+  auto matches_hash = [&](const PrimeKey& key) { return db.prime.DoHash(key) == key_hash; };
+
+  const PrimeIterator it = db.prime.FindFirst(key_hash, matches_hash);
+  if (!IsValid(it))
+    return;
+
+  if (!change_cb_.empty()) {
+    // CVCUponBump reports no bucket for a regular-bucket entry, but BumpUp still swaps slots
+    // within its bucket.
+    absl::InlinedVector<BucketIdentity, 4> touched{it.bucket_address()};
+    auto bump_cb = [&](PrimeTable::bucket_iterator bit) {
+      CallChangeCallbacks(db_index, ChangeReq{bit});
+      touched.push_back(bit.bucket_address());
+    };
+    db.prime.CVCUponBump(it, key_hash, bump_cb);
+
+    // We must not change the order of the touched buckets during serialization
+    for (const BucketIdentity bucket : touched)
+      WaitForBucketUnblocked(bucket);
+
+    // A change callback may have deleted the entry, e.g. FlushSlots or another entry may have taken
+    // its place.
+    if (!it.IsOccupied() || !matches_hash(it->first))
+      return;
+  }
+
+  PrimeBumpPolicy policy;
+  const auto bump_it = db.prime.BumpUp(it, key_hash, policy);
+  if (bump_it != it)  // the item was bumped
+    ++events_.bumpups;
+}
+
 void DbSlice::OnCbFinishBlocking() {
   if (IsCacheMode() && !fetched_items_.empty()) {
     // The loop below may suspend and lookups may refill fetched_items_ meanwhile, so iterate a
     // moved-out local.
     auto fetched_items = std::move(fetched_items_);
     fetched_items_ = {};
-    for (const auto& [key_hash, db_index] : fetched_items) {
-      auto& db = *db_arr_[db_index];
-
-      // FindFirst matches only short fingerprints, so compare the full hash: BumpUp relies on it
-      // to locate the entry's home bucket. It is computed only for entries whose fingerprint
-      // matches, usually just the fetched one.
-      auto predicate = [&](const PrimeKey& key) { return db.prime.DoHash(key) == key_hash; };
-
-      PrimeIterator it = db.prime.FindFirst(key_hash, predicate);
-
-      if (!IsValid(it)) {
-        continue;
-      }
-
-      if (!change_cb_.empty()) {
-        // CVCUponBump reports no bucket for a regular-bucket entry, but BumpUp still swaps slots
-        // within its bucket.
-        absl::InlinedVector<BucketIdentity, 4> touched{it.bucket_address()};
-        auto bump_cb = [&](PrimeTable::bucket_iterator bit) {
-          CallChangeCallbacks(db_index, ChangeReq{bit});
-          touched.push_back(bit.bucket_address());
-        };
-        db.prime.CVCUponBump(it, key_hash, bump_cb);
-
-        // We must not change the order of the touched buckets during serialization
-        for (BucketIdentity bucket : touched)
-          WaitForBucketUnblocked(bucket);
-      }
-      PrimeBumpPolicy policy;
-      auto bump_it = db.prime.BumpUp(it, key_hash, policy);
-      if (bump_it != it) {  // the item was bumped
-        ++events_.bumpups;
-      }
-    }
+    for (const auto& [key_hash, db_index] : fetched_items)
+      BumpFetchedItem(db_index, key_hash);
 
     // Hand the allocation back unless lookups refilled the set while the loop was suspended.
     // clear() keeps small allocations.

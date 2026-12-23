@@ -43,15 +43,16 @@ bool IsDbAllowed(size_t acl_db, size_t db_index, const CommandId& id, const Pars
     return true;
 
   // Once we support db ranges this must change.
-  if (id.name() == "MOVE")
+  if (id.name() == "MOVE" || id.name() == "FLUSHALL")
     return false;
 
   if (acl_db != db_index && id.IsTransactional())
     return false;
 
-  size_t target_db = 0;
+  // Same parsing as the SELECT handler, which reads "-0" as db 0.
+  int64_t target_db = 0;
   return !(tail_args.size() == 1 && id.name() == "SELECT" &&
-           absl::SimpleAtoi(tail_args[0], &target_db) && target_db != acl_db);
+           absl::SimpleAtoi(tail_args[0], &target_db) && target_db != static_cast<int64_t>(acl_db));
 }
 
 // PSUBSCRIBE patterns are compared literally against the user's channel globs.
@@ -165,9 +166,37 @@ bool CanWriteAllKeys(const AclKeys& keys) {
   });
 }
 
+// SORT BY and GET patterns form keys from the elements, so they need read access to every key.
+bool CanReadAllKeys(const AclKeys& keys) {
+  return absl::c_any_of(keys.key_globs, [](const GlobType& glob) {
+    return glob.first == "*" && glob.second != KeyOp::WRITE;
+  });
+}
+
+// Whether SORT has a GET or a BY pattern with '*'. Skips operands, which may be spelled "GET".
+bool SortHasPatterns(const ParsedArgs& tail_args) {
+  for (size_t i = 1; i + 1 < tail_args.size();) {
+    string_view opt = tail_args[i];
+    if (absl::EqualsIgnoreCase(opt, "GET") ||
+        (absl::EqualsIgnoreCase(opt, "BY") && absl::StrContains(tail_args[i + 1], '*')))
+      return true;
+    if (absl::EqualsIgnoreCase(opt, "LIMIT"))
+      i += 3;
+    else if (absl::EqualsIgnoreCase(opt, "BY") || absl::EqualsIgnoreCase(opt, "STORE"))
+      i += 2;
+    else
+      i += 1;
+  }
+  return false;
+}
+
 bool AreKeysAllowed(const AclKeys& keys, const CommandId& id, const ParsedArgs& tail_args) {
   if (keys.all_keys)
     return true;
+
+  if ((id.name() == "SORT" || id.name() == "SORT_RO") && SortHasPatterns(tail_args) &&
+      !CanReadAllKeys(keys))
+    return false;
 
   if (id.first_key_pos() != 0 && (id.IsReadOnly() || id.IsJournaled())) {
     // Also covers MOVE, the only keyed global transaction: DetermineKeys returns its key.
@@ -219,7 +248,8 @@ bool HasForbiddenSubscription(const ConnectionContext& cntx, const AclPubSub& pu
       return !IsChannelAllowed(pub_sub, channel, literal);
     });
   };
-  return any_denied(info->Channels(), false) || any_denied(info->Patterns(), true);
+  return any_denied(info->Channels(), false) || any_denied(info->Patterns(), true) ||
+         any_denied(info->ShardChannels(), false);
 }
 
 std::optional<AclLog::Reason> CheckCommand(const AclRulesView& rules, size_t db_index,

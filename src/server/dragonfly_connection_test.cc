@@ -28,10 +28,14 @@
 #include "server/test_utils.h"
 #include "util/accept_server.h"
 
+ABSL_DECLARE_FLAG(uint32_t, tcp_rto_min_us);
+ABSL_DECLARE_FLAG(bool, enable_tcp_defer_accept);
 ABSL_DECLARE_FLAG(bool, enable_resp_io_loop_v2);
 ABSL_DECLARE_FLAG(bool, enable_shared_read_buffer);
 ABSL_DECLARE_FLAG(bool, enable_pipeline_squashing_v2);
 ABSL_DECLARE_FLAG(bool, multi_exec_squash);
+ABSL_DECLARE_FLAG(bool, enable_memcache_io_loop_v2);
+ABSL_DECLARE_FLAG(uint32_t, max_multi_bulk_len);
 
 namespace dfly {
 namespace {
@@ -139,8 +143,8 @@ class DragonflyConnectionTest : public BaseFamilyTest {
 
     acceptor_ = std::make_unique<util::AcceptServer>(pp_.get(), /*break_on_int=*/false);
     pp_->at(0)->Await([this] {
-      listener_ = new facade::Listener(facade::Protocol::REDIS, service_.get(),
-                                       facade::Listener::Role::MAIN);
+      listener_ =
+          new facade::Listener(ListenerProtocol(), service_.get(), facade::Listener::Role::MAIN);
     });
     port_ = acceptor_->AddListener(0, listener_);
     acceptor_->Run();
@@ -205,11 +209,47 @@ class DragonflyConnectionTest : public BaseFamilyTest {
     return false;
   }
 
+  virtual facade::Protocol ListenerProtocol() const {
+    return facade::Protocol::REDIS;
+  }
+
   uint16_t port_ = 0;
   facade::Listener* listener_ = nullptr;
   std::unique_ptr<util::AcceptServer> acceptor_;
   absl::FlagSaver flag_saver_;
 };
+
+#ifdef __linux__
+class TcpTimeoutTest : public DragonflyConnectionTest {
+ protected:
+  void SetUp() override {
+    absl::SetFlag(&FLAGS_tcp_rto_min_us, 20000);
+    absl::SetFlag(&FLAGS_enable_tcp_defer_accept, false);
+    DragonflyConnectionTest::SetUp();
+  }
+};
+
+TEST_F(TcpTimeoutTest, InheritsMinimumRetransmissionTimeout) {
+  RawRespClient client{port_};
+  ASSERT_TRUE(client.SendAll("PING\r\n"));
+  ASSERT_EQ(client.ReadLine(), "+PONG\r\n");
+
+  int rto_us = 0;
+  int error = 0;
+  pp_->at(0)->Await([&] {
+    listener_->TraverseConnections([&](unsigned, util::Connection* conn) {
+      socklen_t len = sizeof(rto_us);
+      if (getsockopt(conn->socket()->native_handle(), IPPROTO_TCP, facade::kTcpRtoMinUs, &rto_us,
+                     &len) < 0)
+        error = errno;
+    });
+  });
+  if (error == ENOPROTOOPT)
+    GTEST_SKIP() << "Kernel does not support TCP_RTO_MIN_US";
+  ASSERT_EQ(error, 0);
+  EXPECT_EQ(rto_us, 20000);
+}
+#endif
 
 // Run V2 connection tests with private and shared read buffers.
 class DragonflyV2ConnectionTest : public DragonflyConnectionTest,
@@ -561,6 +601,35 @@ TEST_P(DragonflyV2ConnectionTest, RejectsControlMessagesAfterProtocolError) {
 
 INSTANTIATE_TEST_SUITE_P(PrivateAndSharedReadBuffer, DragonflyV2ConnectionTest,
                          testing::Values(false, true));
+
+class MemcacheConnectionTest : public DragonflyConnectionTest {
+ protected:
+  facade::Protocol ListenerProtocol() const final {
+    return facade::Protocol::MEMCACHE;
+  }
+};
+
+// A line over either limit closes the connection, so a value can not run as a command.
+TEST_F(MemcacheConnectionTest, LineLimits) {
+  absl::SetFlag(&FLAGS_max_multi_bulk_len, 4);
+  for (bool v2 : {true, false}) {
+    SCOPED_TRACE(v2);
+    absl::SetFlag(&FLAGS_enable_memcache_io_loop_v2, v2);
+    for (const std::string& line :
+         {std::string("ms k 9 F0 F0\r\nflush_all\r\n"), "get " + std::string(1000, 'a') + " b"}) {
+      RawRespClient client{port_};
+      ASSERT_TRUE(client.valid());
+
+      // A full first line ends the HTTP probe, which otherwise waits for '\n'.
+      ASSERT_TRUE(client.SendAll("get a\r\n"));
+      ASSERT_EQ(client.ReadLine(), "END\r\n");
+
+      ASSERT_TRUE(client.SendAll(line));
+      ASSERT_EQ(client.ReadLine(), "CLIENT_ERROR bad command line format\r\n");
+      EXPECT_TRUE(client.ReadEof());
+    }
+  }
+}
 
 // Real main and admin listeners. No OpenSSL use: the last destroyed listener cleans it up.
 class ClientKillTest : public BaseFamilyTest {

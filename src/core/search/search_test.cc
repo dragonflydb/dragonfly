@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <memory_resource>
 #include <random>
@@ -483,6 +484,35 @@ TEST_F(SearchTest, CheckPrefix) {
   }
 }
 
+TEST_F(SearchTest, CheckFuzzy) {
+  {
+    // Levenshtein distance: a swap of two letters is two edits.
+    PrepareQuery("%jane%");
+
+    ExpectAll("jane", "jan", "janet", "jayne", "jone", "JANE doe", "about jane");
+    ExpectNone("janexy", "jnae", "joan", "john", "maryjane", "dev");
+
+    EXPECT_TRUE(Check()) << GetError();
+  }
+  {
+    PrepareQuery("%%%jane%%%");
+
+    ExpectAll("ab", "joan", "janexyz");
+    ExpectNone("dev", "abcdefgh");
+
+    EXPECT_TRUE(Check()) << GetError();
+  }
+  {
+    // Edits count letters, not bytes: an added Cyrillic letter is one edit.
+    PrepareQuery("%джейн%");
+
+    ExpectAll("джейн", "ДЖЕЙНИ", "джейк");
+    ExpectNone("джекки");
+
+    EXPECT_TRUE(Check()) << GetError();
+  }
+}
+
 using Map = MockedDocument::Map;
 
 TEST_F(SearchTest, MatchField) {
@@ -545,6 +575,31 @@ TEST_F(SearchTest, MatchDoubleRange) {
 
     EXPECT_TRUE(Check()) << GetError();
   }
+}
+
+// A repeated value is indexed once, also when its document is updated during the initial build.
+TEST(NumericIndexTest, RepeatedValue) {
+  struct NumbersDoc : public MockedDocument {
+    explicit NumbersDoc(NumsList v) : values{std::move(v)} {
+    }
+
+    std::optional<NumsList> GetNumbers(string_view) const override {
+      return values;
+    }
+
+    NumsList values;
+  };
+
+  NumericIndex index{RangeTree::kDefaultMaxRangeBlockSize, PMR_NS::get_default_resource()};
+  index.Add(0, NumbersDoc{{5, 7, 5}}, "n");
+  index.Remove(0, NumbersDoc{{5, 7, 5}}, "n");
+  index.Add(0, NumbersDoc{{5}}, "n");
+
+  // A non-finite value rejects the document; NaN would also keep the two 5s apart in sorting.
+  EXPECT_FALSE(index.Add(1, NumbersDoc{{5, NAN, 5}}, "n"));
+  index.FinalizeInitialization(nullptr);
+
+  EXPECT_THAT(index.Range(5, 5).Take(), testing::ElementsAre(0));
 }
 
 TEST_F(SearchTest, MatchStar) {
@@ -2306,6 +2361,19 @@ TEST_F(SearchTest, HalfBf16SpecialValues) {
   EXPECT_EQ(FloatToBf16(INFINITY), 0x7F80);
   EXPECT_TRUE(std::isnan(Bf16ToFloat(FloatToBf16(std::nanf("")))));
 
+  // Bfloat conversions are exact one way and round to nearest even the other way.
+  auto from_bits = [](uint32_t u) { return std::bit_cast<float>(u); };
+  EXPECT_EQ(FloatToBf16(from_bits(0x3F808000)), 0x3F80);  // tie, rounds down to even
+  EXPECT_EQ(FloatToBf16(from_bits(0x3F818000)), 0x3F82);  // tie, rounds up to even
+  EXPECT_EQ(FloatToBf16(from_bits(0x3F808001)), 0x3F81);  // above the tie
+  EXPECT_EQ(FloatToBf16(from_bits(0x7F7FFFFF)), 0x7F80);  // FLT_MAX overflows to inf
+  EXPECT_EQ(FloatToBf16(from_bits(0x00018000)), 0x0002);  // subnormal tie, not flushed to zero
+  EXPECT_EQ(FloatToBf16(-0.0f), 0x8000);
+  EXPECT_EQ(FloatToBf16(-std::nanf("")) & 0x8000, 0x8000);
+  EXPECT_TRUE(std::isnan(Bf16ToFloat(FloatToBf16(from_bits(0x7F800001)))));  // low-bit payload
+  EXPECT_TRUE(std::signbit(Bf16ToFloat(0x8000)));
+  EXPECT_EQ(Bf16ToFloat(0x0001), from_bits(0x00010000));  // subnormal
+
   // Smallest positive subnormal half round-trips and stays finite.
   float sub = HalfToFloat(0x0001);
   EXPECT_GT(sub, 0.0f);
@@ -2714,6 +2782,31 @@ BENCHMARK(BM_SearchByType_Diverse)
     ->Args({10000, 5, static_cast<int>(SearchType::INFIX)})
     ->ArgNames({"docs", "pattern_len", "search_type"})
     ->Unit(benchmark::kMicrosecond);
+
+// A fuzzy query walks the dictionary of the field: e-mail words as in one shard of a big index,
+// mostly a name with a number.
+static void BM_SearchFuzzy(benchmark::State& state) {
+  auto schema = MakeSimpleSchema({{"email", SchemaField::TEXT}});
+  FieldIndices indices{schema, kEmptyOptions, PMR_NS::get_default_resource(), nullptr};
+
+  const string_view kNames[] = {"jane", "john", "mary", "joan", "dane", "emma", "jan", "june"};
+  for (size_t i = 0; i < 50'000; i++) {
+    string word{kNames[i % size(kNames)]};
+    if (i % 49 != 0)
+      absl::StrAppend(&word, i);
+    indices.Add(i, MockedDocument{Map{{"email", word}}});
+  }
+
+  string percents(state.range(0), '%');
+  SearchAlgorithm algo{};
+  QueryParams params;
+  CHECK(algo.Init(absl::StrCat(percents, "jane", percents), &params));
+  while (state.KeepRunning()) {
+    auto result = algo.Search(&indices);
+    benchmark::DoNotOptimize(result);
+  }
+}
+BENCHMARK(BM_SearchFuzzy)->DenseRange(1, 3)->ArgName("distance")->Unit(benchmark::kMicrosecond);
 
 // Helper function to generate random vector
 static std::vector<float> GenerateRandomVector(size_t dims, unsigned seed = 42) {
@@ -3486,6 +3579,28 @@ TEST_F(ScoringTest, SearchPrefixWithScorer) {
   EXPECT_GT(score0, score1) << "Doc matching more prefix terms should score higher";
   EXPECT_GT(score0, 0.0f);
   EXPECT_GT(score1, 0.0f);
+}
+
+TEST_F(ScoringTest, SearchFuzzyWithScorer) {
+  Schema schema = MakeSimpleSchema({{"field", SchemaField::TEXT}});
+  FieldIndices index{schema, kEmptyOptions, PMR_NS::get_default_resource(), nullptr};
+
+  index.Add(0, MockedDocument{"jane jayne janet"});  // 3 terms within one edit of "jane"
+  index.Add(1, MockedDocument{"jane world"});
+  index.Add(2, MockedDocument{"goodbye world"});
+  index.FinalizeInitialization();
+
+  QueryParams params;
+  SearchAlgorithm algo;
+  ASSERT_TRUE(algo.Init("%jane%", &params));
+  algo.SetScorer(ScorerSpec{});
+  auto result = algo.Search(&index);
+
+  // Every matched term is scored, so the doc with more of them ranks higher.
+  ASSERT_EQ(result.text_scores.size(), 2u);
+  absl::flat_hash_map<DocId, float> scores(result.text_scores.begin(), result.text_scores.end());
+  EXPECT_GT(scores[0], scores[1]);
+  EXPECT_GT(scores[1], 0.0f);
 }
 
 TEST_F(ScoringTest, SearchWithoutScorerNoScores) {

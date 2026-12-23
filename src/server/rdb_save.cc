@@ -30,6 +30,7 @@ extern "C" {
 #include "core/cms.h"
 #include "core/cuckoo.h"
 #include "core/json/json_object.h"
+#include "core/oah_map.h"
 #include "core/oah_set.h"
 #include "core/qlist.h"
 #include "core/size_tracking_channel.h"
@@ -503,28 +504,30 @@ error_code RdbSerializer::SaveHSetObject(const PrimeValue& pv) {
     // We don't expire any data during serialization
     pv.SetMemberTime(0);
 
-    StringMap* string_map = (StringMap*)pv.RObjPtr();
     const bool has_expiry = pv.HasMemberExpiration();
+    auto save_loop = [&](auto* map) -> error_code {
+      // due to we avoid expiring we can use UpperBoundSize() instead of SlowSize()
+      RETURN_ON_ERR(SaveLen(map->UpperBoundSize()));
 
-    // due to we avoid expiring we can use UpperBoundSize() instead of SlowSize()
-    RETURN_ON_ERR(SaveLen(string_map->UpperBoundSize()));
-
-    for (auto it = string_map->begin(); it != string_map->end();) {
-      const auto& [k, v] = *it;
-      RETURN_ON_ERR(SaveString(string_view{k, sdslen(k)}));
-      RETURN_ON_ERR(SaveString(string_view{v, sdslen(v)}));
-      if (has_expiry) {
-        int64_t expiry = -1;
-        if (it.HasExpiry())
-          expiry = it.ExpiryTime();
-        RETURN_ON_ERR(SaveHSetExpiry(expiry));
+      for (auto it = map->begin(); it != map->end();) {
+        auto key = Key(it);
+        RETURN_ON_ERR(SaveString(GetKeyView(key)));
+        RETURN_ON_ERR(SaveString(Value(it)));
+        if (has_expiry) {
+          int64_t expiry = -1;
+          if (it.HasExpiry())
+            expiry = it.ExpiryTime();
+          RETURN_ON_ERR(SaveHSetExpiry(expiry));
+        }
+        ++it;
+        FlushState flush_state = FlushState::kFlushMidEntry;
+        if (it == map->end())
+          flush_state = FlushState::kFlushEndEntry;
+        RETURN_ON_ERR(PushToConsumerIfNeeded(flush_state));
       }
-      ++it;
-      FlushState flush_state = FlushState::kFlushMidEntry;
-      if (it == string_map->end())
-        flush_state = FlushState::kFlushEndEntry;
-      RETURN_ON_ERR(PushToConsumerIfNeeded(flush_state));
-    }
+      return error_code{};
+    };
+    RETURN_ON_ERR(VisitMap(pv.RObjPtr(), save_loop));
 
     pv.SetMemberTime(MemberTimeSeconds(GetCurrentTimeMs()));
   } else {

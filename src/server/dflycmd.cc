@@ -950,14 +950,16 @@ std::vector<std::shared_ptr<DflyCmd::ReplicaInfo>> DflyCmd::GetReplicaInfoSnapsh
   return result;
 }
 
-std::vector<ReplicaRoleInfo> DflyCmd::GetReplicasRoleInfo() const {
+std::vector<ReplicaRoleInfo> DflyCmd::GetReplicasRoleInfo(bool include_lag) const {
   std::vector<ReplicaRoleInfo> vec;
   auto replica_infos = tl_replica_infos;
   if (!replica_infos)
     return vec;
 
   vec.reserve(replica_infos->size());
-  std::map<uint32_t, LSN> replication_lags = ReplicationLags(*replica_infos);
+  std::map<uint32_t, LSN> replication_lags;
+  if (include_lag)
+    replication_lags = ReplicationLags(*replica_infos);
 
   for (const auto& [id, info] : *replica_infos) {
     SyncState state = info->GetReplicaState();
@@ -1116,6 +1118,23 @@ void DflyCmd::CancelReplicas() {
   for (auto& [_, replica_ptr] : pending) {
     replica_ptr->Cancel();
   }
+}
+
+void DflyCmd::ForceReplicasToFullSync() {
+  CancelReplicas();
+  shard_set->RunBriefInParallel([](EngineShard* shard) {
+    if (shard->journal())
+      journal::ClearBuffer();
+  });
+}
+
+bool DflyCmd::AreAllReplicasInStableSync() const {
+  auto roles = GetReplicasRoleInfo(/*include_lag=*/true);
+  if (roles.empty()) {
+    return true;
+  }
+  auto match = SyncStateName(DflyCmd::SyncState::STABLE_SYNC);
+  return std::ranges::all_of(roles, [&match](auto& elem) { return elem.state == match; });
 }
 
 void FlowInfo::TryShutdownSocket() {

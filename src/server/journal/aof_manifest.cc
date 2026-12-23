@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <unistd.h>
 
+#include <algorithm>
+
 #include "base/logging.h"
 #include "io/file_util.h"
 #include "server/error.h"
@@ -156,8 +158,7 @@ bool IsCurrentBaseFile(string_view name, const AofManifest& manifest) {
 error_code RemoveFiles(string_view dir, const vector<string>& paths) {
   for (const string& path : paths) {
     LOG(INFO) << "Removing AOF file " << path;
-    if (unlink(path.c_str()) != 0)
-      return LastErrno();
+    RETURN_ON_ERR(util::fb2::Unlink(path.c_str()));
   }
   return paths.empty() ? error_code{} : AofSyncDir(string(dir));
 }
@@ -246,7 +247,7 @@ error_code WriteAofManifest(string_view dir, const AofManifest& manifest) {
     return file.error();
 
   // On failure, drop the tmp file: the old manifest stays in place until the rename.
-  absl::Cleanup remove_tmp = [&] { unlink(tmp_path.c_str()); };
+  absl::Cleanup remove_tmp = [&] { std::ignore = util::fb2::Unlink(tmp_path.c_str()); };
   RETURN_ON_ERR((*file)->Write(io::Buffer(text), 0, 0));
   RETURN_ON_ERR((*file)->FSync(IORING_FSYNC_DATASYNC));
   RETURN_ON_ERR((*file)->Close());
@@ -288,7 +289,7 @@ error_code RemoveAofOwnedBase(string_view dir, uint64_t checkpoint_id) {
   return RemoveFiles(dir, *files);
 }
 
-error_code CollectAofGarbage(string_view dir, const AofManifest& manifest, bool remove_discarded) {
+error_code CollectAofGarbage(string_view dir, const AofManifest& manifest, AofGcOptions opts) {
   io::Result<vector<string>> files = ListAofFiles(dir);
   if (!files)
     return files.error();
@@ -297,14 +298,52 @@ error_code CollectAofGarbage(string_view dir, const AofManifest& manifest, bool 
     string_view name = GetBaseName(path);
     uint32_t sid;
     uint64_t seq;
-    if (name.ends_with(".tmp") || (remove_discarded && name.ends_with(".discarded")) ||
-        (AofSegmentWriter::ParseSegmentName(name, &sid, &seq) && sid < manifest.cuts.size() &&
-         seq < manifest.cuts[sid].seq) ||
+    if ((opts.remove_tmp && name.ends_with(".tmp")) ||
+        (opts.remove_discarded && name.ends_with(".discarded")) ||
+        (AofSegmentWriter::ParseSegmentName(name, &sid, &seq) &&
+         (sid >= manifest.cuts.size() || seq < manifest.cuts[sid].seq)) ||
         (IsOwnedBaseFileName(name) && !IsCurrentBaseFile(name, manifest))) {
       garbage.push_back(path);
     }
   }
   return RemoveFiles(dir, garbage);
+}
+
+error_code DiscardMismatchedShardCountSegments(string_view dir, const AofManifest& manifest) {
+  io::Result<vector<string>> files = ListAofFiles(dir);
+  if (!files)
+    return files.error();
+
+  // Highest seq first, as Repair() does, so an interrupted pass leaves each chain contiguous.
+  vector<pair<uint64_t, string>> mismatched;
+  for (const string& path : *files) {
+    uint32_t sid;
+    uint64_t seq;
+    if (!AofSegmentWriter::ParseSegmentName(GetBaseName(path), &sid, &seq) ||
+        sid >= manifest.cuts.size() || seq < manifest.cuts[sid].seq) {
+      continue;
+    }
+    auto file = util::fb2::OpenLinux(path, O_RDONLY, 0);
+    if (!file)
+      return file.error();
+    string hdr_bytes(kAofSegmentHeaderSize, '\0');
+    iovec v{hdr_bytes.data(), hdr_bytes.size()};
+    RETURN_ON_ERR((*file)->Read(&v, 1, 0, 0));
+
+    // An invalid header is the chain reader's to report.
+    auto hdr = DecodeAofSegmentHeader(hdr_bytes);
+    if (hdr && hdr->shard_count != manifest.cuts.size())
+      mismatched.emplace_back(seq, path);
+  }
+  sort(mismatched.rbegin(), mismatched.rend());
+  for (const auto& [seq, path] : mismatched) {
+    LOG(WARNING) << "Discarding AOF segment " << path
+                 << " of a shard count change whose checkpoint did not commit";
+    if (rename(path.c_str(), absl::StrCat(path, ".discarded").c_str()) != 0)
+      return LastErrno();
+    RETURN_ON_ERR(AofSyncDir(string(dir)));
+  }
+  return {};
 }
 
 io::Result<AofManifest> ReadAofManifest(string_view dir) {
