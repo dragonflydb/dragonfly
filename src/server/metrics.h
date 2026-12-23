@@ -23,6 +23,7 @@
 #include "server/replica_types.h"
 #include "server/server_state.h"
 #include "server/stats.h"
+#include "util/fibers/proactor_base.h"
 #include "util/http/http_server_utils.h"
 
 struct hdr_histogram;
@@ -73,6 +74,7 @@ struct Metrics {
   EngineShard::Stats shard_stats;  // per-shard stats
 
   facade::FacadeStats facade_stats;  // client stats and buffer sizes
+  util::fb2::ProactorBase::Stats proactor_stats;
   TieredStats tiered_stats;
 
   SearchStats search_stats;
@@ -96,6 +98,7 @@ struct Metrics {
   int64_t tls_bytes = 0;
   uint64_t refused_conn_max_clients_reached_count = 0;
   uint64_t serialization_bytes = 0;
+  size_t zero_copy_pending_bytes = 0;  // held until the peers acknowledge them
 
   // Statistics about fibers running for a long time (more than 1ms).
   uint64_t fiber_longrun_cnt = 0;

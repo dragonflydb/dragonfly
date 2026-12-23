@@ -552,6 +552,10 @@ void EngineShard::DestroyThreadLocal() {
 
   shard_->Shutdown();
 
+  // Zero-copy sends that outlived the shutdown timeout still read values from this heap.
+  CompactObj::DrainPendingReads();
+  const bool heap_in_use = CompactObj::HasPendingReads();
+
   QList::ShutdownThread();
   detail::InternedString::ResetPool();
 
@@ -560,7 +564,7 @@ void EngineShard::DestroyThreadLocal() {
   shard_->~EngineShard();
   CleanupStatelessAllocMR();
 
-  // shard_ itself lives in `tlh`; mi_heap_destroy below reclaims it, no need to mi_free it.
+  // shard_ itself lives in `tlh`, which is reclaimed below, no need to mi_free it.
   shard_ = nullptr;
   CompactObj::ClearThreadLocalStats();
   CompactObj::InitThreadLocal(nullptr);
@@ -570,7 +574,11 @@ void EngineShard::DestroyThreadLocal() {
 
   // Bulk-reclaim bypasses destructors
   zmalloc_used_memory_tl = 0;
-  mi_heap_destroy(tlh);
+  if (heap_in_use) {
+    mi_heap_delete(tlh);  // Keeps the live blocks until the process exits.
+  } else {
+    mi_heap_destroy(tlh);
+  }
 
   VLOG(1) << "Shard reset " << shard_id;
 }

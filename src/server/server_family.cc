@@ -3618,6 +3618,10 @@ string ServerFamily::FormatInfoMetrics(
     append("defrag_task_invocation_total", m.shard_stats.defrag_task_invocation_total);
     append("async_delete_task_invocation_total", m.shard_stats.async_delete_task_invocation_total);
     append("borrowed_strings_sent_total", reply_stats.borrowed_string_sent_cnt);
+    append("zero_copy_send_bytes", m.proactor_stats.uring_zc_send_bytes);
+    append("zero_copy_copied_sends", m.proactor_stats.uring_zc_copied_sends);
+    append("zero_copy_fallbacks", m.proactor_stats.uring_zc_fallbacks);
+    append("zero_copy_pending_bytes", m.zero_copy_pending_bytes);
 
     // Number of connections that are currently blocked on grabbing interpreter.
     append("blocked_on_interpreter", m.coordinator_stats.blocked_on_interpreter);

@@ -5,20 +5,30 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <absl/container/fixed_array.h>
+#include <absl/debugging/leak_check.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
 
 #include <limits>
+#include <memory>
 
 #include "absl/strings/escaping.h"
 #include "absl/types/span.h"
 #include "base/cycle_clock.h"
+#include "base/flags.h"
 #include "base/logging.h"
 #include "common/borrowed_string.h"
 #include "common/dtoa.h"
 #include "facade/error.h"
 #include "util/fiber_socket_base.h"
 #include "util/fibers/proactor_base.h"
+
+#ifdef __linux__
+#include "util/fibers/uring_socket.h"
+#endif
+
+ABSL_FLAG(bool, zero_copy_send, false,
+          "Use io_uring zero-copy sends for large borrowed replies on Linux 6.2 or later.");
 
 #ifdef __APPLE__
 #ifndef UIO_MAXIOV
@@ -66,9 +76,59 @@ char* write_piece(string_view str, char* dest) {
   return str.empty() ? dest : (char*)memcpy(dest, str.data(), str.size()) + str.size();
 }
 
+#ifdef __linux__
+constexpr size_t kZeroCopyMinBytes = 64 * 1024;
+
+// Limits the memory a thread retains for peers that do not acknowledge their replies. Replies
+// over the limit are copied into the socket buffer.
+constexpr size_t kZeroCopyMaxPendingBytes = 256 * 1024 * 1024;
+#endif
+
+// Zero-copy state of a proactor thread. A lease is created and released by the same thread: the
+// ring that issued a send also completes it, or drops its callback when the proactor stops.
+struct ZeroCopyState {
+  size_t pending_bytes = 0;  // retained by live leases
+
+  // Set at shutdown, see SinkReplyBuilder::KeepZeroCopyReplies().
+  bool keep_replies = false;
+};
+
+thread_local ZeroCopyState tl_zero_copy;
+
+// Keeps a zero-copy reply alive while the kernel reads its pages, which lasts until the peer
+// acknowledges them. Every send the kernel has not released holds a reference, so Send() moves
+// the reply buffer and pins here instead of waiting for the peer.
+struct ZeroCopyLease {
+  explicit ZeroCopyLease(size_t reply_bytes) : bytes(reply_bytes) {
+    tl_zero_copy.pending_bytes += bytes;
+  }
+
+  ~ZeroCopyLease() {
+    DCHECK_GE(tl_zero_copy.pending_bytes, bytes);
+    tl_zero_copy.pending_bytes -= bytes;
+
+    if (tl_zero_copy.keep_replies) [[unlikely]] {
+      absl::IgnoreLeak(new optional<base::IoBuf>(std::move(buffer)));
+      absl::IgnoreLeak(new vector<cmn::BorrowedString>(std::move(pins)));
+    }
+  }
+
+  const size_t bytes;
+  optional<base::IoBuf> buffer;
+  vector<cmn::BorrowedString> pins;
+};
+
 }  // namespace
 
 thread_local SinkReplyBuilder::PendingList SinkReplyBuilder::pending_list;
+
+size_t SinkReplyBuilder::ZeroCopyBytes() {
+  return tl_zero_copy.pending_bytes;
+}
+
+void SinkReplyBuilder::KeepZeroCopyReplies() {
+  tl_zero_copy.keep_replies = true;
+}
 
 SinkReplyBuilder::ReplyAggregator::~ReplyAggregator() {
   rb->batched_ = prev;
@@ -213,12 +273,42 @@ void SinkReplyBuilder::Send() {
   iovec* const end = v + vecs.size();
   size_t remaining = batch_.TotalSize();
 
+  shared_ptr<ZeroCopyLease> lease;
+#ifdef __linux__
+
+  // Only external references with pins may outlive the reply scope. TLS wraps the socket
+  // and must encrypt the bytes through its regular WriteSome path.
+  util::fb2::UringSocket* uring = nullptr;
+  if (borrowed_bytes_ >= kZeroCopyMinBytes && batch_.ExternalBytes() == borrowed_bytes_ &&
+      absl::GetFlag(FLAGS_zero_copy_send)) {
+    const size_t lease_bytes = borrowed_bytes_ + batch_.BufferCapacity();
+    if (tl_zero_copy.pending_bytes + lease_bytes <= kZeroCopyMaxPendingBytes)
+      uring = dynamic_cast<util::fb2::UringSocket*>(socket_);
+    if (uring)
+      lease = make_shared<ZeroCopyLease>(lease_bytes);
+  }
+#endif
+
   pending_list.push_back(pin);
   while (true) {
-    io::Result<size_t> res = socket_->WriteSome(v, end - v);
+    io::Result<size_t> res =
+#ifdef __linux__
+        uring ? uring->WriteSomeZeroCopy(v, end - v, lease) :
+#endif
+              socket_->WriteSome(v, end - v);
     if (!res) {
       if (res.error() == errc::interrupted)
         continue;
+
+#ifdef __linux__
+      // The kernel charges zero-copy pages against RLIMIT_MEMLOCK. Over the limit nothing was
+      // sent, so copy the rest of the reply instead of dropping the connection.
+      if (uring && res.error() == errc::not_enough_memory) {
+        uring = nullptr;
+        continue;
+      }
+#endif
+
       ec_ = res.error();
       break;
     }
@@ -256,6 +346,13 @@ void SinkReplyBuilder::Send() {
       pending_list.erase(PendingList::s_iterator_to(pin));
       pending_list.push_back(pin);
     }
+  }
+
+  // A send the kernel has not released still holds the lease: hand it the reply.
+  if (lease.use_count() > 1) {
+    lease->buffer.emplace(batch_.DetachBuffer());
+    lease->pins = std::move(borrowed_strings_);
+    borrowed_strings_.clear();
   }
 
   pending_list.erase(PendingList::s_iterator_to(pin));
@@ -326,6 +423,10 @@ void SinkReplyBuilder::PendingBatch::CopyExternalRefs() {
     vecs_[i].iov_base = dest;
   }
   buffered_vec_cnt_ = vecs_.size();
+}
+
+base::IoBuf SinkReplyBuilder::PendingBatch::DetachBuffer() {
+  return std::exchange(buffer_, base::IoBuf(buffer_.Capacity()));
 }
 
 void SinkReplyBuilder::PendingBatch::Reset(size_t additional_bytes) {

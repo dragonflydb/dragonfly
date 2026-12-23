@@ -950,6 +950,28 @@ class CommandCache {
   const CommandId* last_cid_ = nullptr;
 };
 
+// Waits for the kernel to release the replies sent with zero-copy. A peer that stopped reading can
+// hold them for minutes, so after the timeout they are kept until the process exits.
+void DrainZeroCopySends(util::ProactorPool* pool, absl::Duration timeout) {
+  const absl::Time deadline = absl::Now() + timeout;
+  while (true) {
+    atomic<size_t> pending{0};
+    pool->AwaitBrief([&](unsigned, ProactorBase*) {
+      pending.fetch_add(SinkReplyBuilder::ZeroCopyBytes(), memory_order_relaxed);
+    });
+    if (pending == 0)
+      return;
+
+    if (absl::Now() >= deadline) {
+      LOG(WARNING) << pending << " zero-copy bytes are still pending at shutdown, keeping their "
+                   << "replies until the process exits";
+      pool->AwaitBrief([](unsigned, ProactorBase*) { SinkReplyBuilder::KeepZeroCopyReplies(); });
+      return;
+    }
+    ThisFiber::SleepFor(1ms);
+  }
+}
+
 }  // namespace
 
 Service::Service(ProactorPool* pp)
@@ -1179,6 +1201,9 @@ void Service::Shutdown() {
   server_family_.Shutdown();
 
   engine_varz.reset();
+
+  // Connections are closed by now, and a timeout is safe, so don't let slow peers delay the exit.
+  DrainZeroCopySends(&pp_, absl::Milliseconds(100));
 
   uint64_t shard_shutdown_start = absl::GetCurrentTimeNanos();
   shard_set->PreShutdown();
