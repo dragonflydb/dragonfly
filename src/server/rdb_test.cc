@@ -1200,6 +1200,30 @@ TEST_F(RdbTest, SBF) {
   EXPECT_THAT(Run({"BF.EXISTS", "k", "1"}), IntArg(1));
 }
 
+// A filter small enough to compress must still be compressed in legacy mode, even though its
+// bitmap is flushed as an unbuffered tail.
+TEST_F(RdbTest, SBFSmallFilterCompressedFlush) {
+  Run({"BF.RESERVE", "small_key", "0.01", "10000"});
+  EXPECT_THAT(Run({"BF.ADD", "small_key", "item"}), IntArg(1));
+
+  const auto sid = Shard("small_key", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    const DbContext ctx{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()};
+    auto it = ctx.GetDbSlice(sid).FindReadOnly(ctx, "small_key", OBJ_SBF);
+    ASSERT_TRUE(it.ok());
+
+    std::vector<std::string> blobs;
+    RdbSerializer serializer(CompressionMode::MULTI_ENTRY_LZ4, [&](std::string blob) {
+      blobs.push_back(std::move(blob));
+      return std::error_code{};
+    });
+    serializer.SetTagEntries(false);
+    ASSERT_TRUE(serializer.SaveEntry(it.value()->first, it.value()->second, 0, 0, 0).has_value());
+    ASSERT_EQ(blobs.size(), 1u);
+    EXPECT_EQ(uint8_t(blobs[0][0]), RDB_OPCODE_COMPRESSED_LZ4_BLOB_START);
+  });
+}
+
 TEST_F(RdbTest, SBFLargeFilterChunking) {
   max_memory_limit = 200000000;
 
@@ -1218,6 +1242,33 @@ TEST_F(RdbTest, SBFLargeFilterChunking) {
       collisions++;
   }
   EXPECT_LT(static_cast<double>(collisions) / num_items, error_rate);
+
+  // A flushed bitmap should never grow the serializer's scratch buffer, even when the
+  // retention cap would allow it to keep a whole chunk.
+  const auto sid = Shard("large_key", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    absl::FlagSaver fs;
+    SetFlag(&FLAGS_max_rdb_save_serialize_buffer_capacity, 128u << 20);
+    const DbContext ctx{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()};
+    auto it = ctx.GetDbSlice(sid).FindReadOnly(ctx, "large_key", OBJ_SBF);
+    ASSERT_TRUE(it.ok());
+    for (auto mode : {CompressionMode::NONE, CompressionMode::MULTI_ENTRY_LZ4}) {
+      for (bool tagged : {false, true}) {
+        size_t chunks = 0;
+        RdbSerializer serializer(mode, [&](std::string blob) {
+          EXPECT_GE(blob.size(), 64u << 20);
+          ++chunks;
+          return std::error_code{};
+        });
+        serializer.SetTagEntries(tagged);
+        const auto initial_capacity = serializer.GetBufferCapacity();
+        ASSERT_TRUE(
+            serializer.SaveEntry(it.value()->first, it.value()->second, 0, 0, 0).has_value());
+        EXPECT_GE(chunks, 2u);
+        EXPECT_EQ(serializer.GetBufferCapacity(), initial_capacity);
+      }
+    }
+  });
 
   Run({"debug", "reload"});
   EXPECT_EQ(Run({"type", "large_key"}), "MBbloom--");
@@ -2249,8 +2300,18 @@ TEST_F(MemBufControllerTest, TaggedData) {
   const auto saved_id = SplitAndSuspend(data, 1);
   EXPECT_TRUE(HasSplitEntries());
 
-  Write("a");
+  // Interleaved bytes stay outside the tag. The unbuffered tail belongs inside it.
+  Write("prefix");
   Restore(saved_id);
+  Write("header");
+  const auto chunk = controller_.BuildBlob("payload");
+  ASSERT_EQ(chunk.substr(0, 6), "prefix");
+  AssertTaggedData(chunk.substr(6), "headerpayload");
+  ASSERT_EQ(controller_.FlushableSize(), 0);
+
+  const auto resumed_id = controller_.SaveStateBeforeConsume();
+  Write("a");
+  Restore(resumed_id);
   ASSERT_EQ(controller_.FlushableSize(), 1);
 
   Write("b");
