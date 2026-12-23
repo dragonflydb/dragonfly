@@ -88,6 +88,24 @@ ccache -M 50G              # per-user, global; applies to all projects
 ccache -p | grep max_size  # verify
 ```
 
+### Shared third-party dependencies across worktrees
+
+Each build directory normally downloads and builds all third-party dependencies (Abseil,
+GoogleTest, mimalloc, Lua, jsoncons, ...) under `<build-dir>/third_party`. When you
+work in several git worktrees, opt in to helio's shared dependency cache instead:
+
+```bash
+./helio/blaze.sh -DHELIO_SHARED_DEPS=ON
+```
+
+The first configuration builds the dependencies of both helio and Dragonfly
+(`src/external_libs.cmake`) once in `~/.cache/helio/deps` (or `$XDG_CACHE_HOME/helio/deps`);
+later configurations with matching options, compiler and dependency definitions reuse them.
+Use `-DHELIO_SHARED_DEPS_DIR=<path>` to choose another location. Each worktree still needs its
+own build directory. The cache does not support `-march=native`, PGO, multi-config generators
+or custom toolchains. After upgrading system libraries or headers, delete the cache directory
+and reconfigure. See `helio/README.md` for details.
+
 ## Step 4 - voilà
 
 ```bash
