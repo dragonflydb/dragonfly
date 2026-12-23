@@ -3260,6 +3260,58 @@ TEST(VectorDistanceTest, NearEqualHalfVectorsL2) {
   }
 }
 
+// Identical vectors are an exact cosine match, so VECTOR_RANGE 0 must include them.
+TEST(CosineDistanceTest, IdenticalVectors) {
+  InitNumKong();
+  for (const std::vector<float>& v :
+       {std::vector<float>{1, 1}, std::vector<float>{0.1f, -0.7f, 3, 0.25f, 5, 1.5f, -2}}) {
+    const size_t dims = v.size();
+    std::vector<double> d(v.begin(), v.end());
+    std::vector<uint16_t> h(dims), bf(dims);
+    std::vector<int8_t> i8(dims);
+    std::vector<uint8_t> u8(dims);
+    for (size_t i = 0; i < dims; ++i) {
+      h[i] = FloatToHalf(v[i]);
+      bf[i] = FloatToBf16(v[i]);
+      i8[i] = static_cast<int8_t>(v[i] * 10);
+      u8[i] = static_cast<uint8_t>(std::abs(v[i]) * 10);
+    }
+    auto cos = [&](const auto& x, VectorDataType dt) {
+      return VectorDistance(x.data(), x.data(), dims, VectorSimilarity::COSINE, dt);
+    };
+    EXPECT_EQ(VectorDistance(v.data(), v.data(), dims, VectorSimilarity::COSINE), 0.0f);
+    EXPECT_EQ(cos(v, VectorDataType::FLOAT32), 0.0f);
+    EXPECT_EQ(cos(d, VectorDataType::FLOAT64), 0.0f);
+
+    // NumKong's rsqrt-based normalization (as in SimSIMD before) leaves a ~1e-7 error floor.
+    EXPECT_NEAR(cos(h, VectorDataType::FLOAT16), 0.0f, 1e-6);
+    EXPECT_NEAR(cos(bf, VectorDataType::BFLOAT16), 0.0f, 1e-6);
+    EXPECT_NEAR(cos(i8, VectorDataType::INT8), 0.0f, 1e-6);
+    EXPECT_NEAR(cos(u8, VectorDataType::UINT8), 0.0f, 1e-6);
+  }
+}
+
+// NaN inputs must not produce a NaN cosine distance, which would break KNN ordering.
+TEST(CosineDistanceTest, NanInputs) {
+  InitNumKong();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  std::vector<float> a{nan, 1, 2, 3}, b{1, 1, 2, 3};
+  std::vector<uint16_t> ha(4), hb(4), ba(4), bb(4);
+  for (size_t i = 0; i < 4; ++i) {
+    ha[i] = FloatToHalf(a[i]);
+    hb[i] = FloatToHalf(b[i]);
+    ba[i] = FloatToBf16(a[i]);
+    bb[i] = FloatToBf16(b[i]);
+  }
+  EXPECT_FALSE(std::isnan(VectorDistance(a.data(), b.data(), 4, VectorSimilarity::COSINE)));
+  EXPECT_FALSE(std::isnan(
+      VectorDistance(a.data(), b.data(), 4, VectorSimilarity::COSINE, VectorDataType::FLOAT32)));
+  EXPECT_FALSE(std::isnan(
+      VectorDistance(ha.data(), hb.data(), 4, VectorSimilarity::COSINE, VectorDataType::FLOAT16)));
+  EXPECT_FALSE(std::isnan(
+      VectorDistance(ba.data(), bb.data(), 4, VectorSimilarity::COSINE, VectorDataType::BFLOAT16)));
+}
+
 // i8/u8 sums exceed 32 bits for large vectors of extreme values.
 TEST(VectorDistanceTest, LargeIntegerVectors) {
   InitNumKong();

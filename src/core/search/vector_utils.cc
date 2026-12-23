@@ -55,6 +55,11 @@ __attribute__((noinline)) float CosineFromSums(double ab, double a2, double b2) 
     return 0.0f;
   if (ab == 0)
     return 1.0f;
+
+  // Identical vectors: separately rounded square roots could otherwise leave ~1e-16 and drop an
+  // exact match from a VECTOR_RANGE 0 query.
+  if (ab == a2 && a2 == b2)
+    return 0.0f;
   double result = 1 - ab / (std::sqrt(a2) * std::sqrt(b2));
   return result > 0 ? static_cast<float>(result) : 0.0f;
 }
@@ -279,6 +284,9 @@ template <class T, class Out> using NkMetric = void (*)(const T*, const T*, nk_s
 
 // Distance between two native-width blobs via NumKong, mapped to our conventions:
 // L2 = Euclidean distance, IP = 1 - dot product, COSINE = 1 - cosine similarity (angular).
+// NumKong's cosine normalizes with an rsqrt estimate plus one Newton step (as SimSIMD did), so
+// f16/bf16/i8/u8 identical vectors get ~1e-7 instead of exactly 0. That is the precision these
+// types offer anyway, so we don't special-case it (f32/f64 go through CosineFromSums instead).
 // NumKong uses unaligned vector loads, so unaligned query blobs and borrowed HNSW storage work;
 // the raw bytes already match NumKong's element layout (fp16/bf16 as unsigned short). Its scalar
 // tail loads dereference uint16_t* even when unaligned (formally UB, as in SimSIMD before); this
@@ -302,7 +310,10 @@ float NkDist(NkMetric<T, L2Out> l2, NkMetric<T, DotOut> dot, NkMetric<T, CosOut>
     case VectorSimilarity::COSINE: {
       CosOut d = 0;
       cos(a, b, dims, &d);
-      return static_cast<float>(d);
+
+      // NumKong's clamp (d < 0 ? 0 : d) lets NaN through for NaN/Inf inputs, while SimSIMD's
+      // (d > 0 ? d : 0) mapped it to 0. Keep NaN out of KNN ordering.
+      return std::isnan(d) ? 0.0f : static_cast<float>(d);
     }
   }
   return 0.0f;
