@@ -412,21 +412,19 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (const auto* error = get_if<ErrorReply>(&req))
     return cmd_cntx->SendError(*error);
 
-  auto& update = get<User::UpdateRequest>(req);
-  const bool reset_channels = update.reset_channels;
-  const User& user = UpsertUser(username, std::move(update), &reg.registry);
+  const User& user = UpsertUser(username, std::move(get<User::UpdateRequest>(req)), &reg.registry);
 
   // Reply first because the connection might get evicted.
   cmd_cntx->SendOk();
   if (!exists)
     return;
 
-  if (reset_channels)
-    EvictConnections(
-        [username](const ConnectionContext& cntx) { return cntx.authed_username == username; });
-  else
-    StreamUpdatesToConnections(
-        [&](string_view name) { return name == username ? &user : nullptr; });
+  StreamUpdatesToConnections([&](string_view name) { return name == username ? &user : nullptr; });
+
+  // First update the rules, then evict connections that are no longer allowed by the rules.
+  EvictConnections([&](const ConnectionContext& cntx) {
+    return cntx.authed_username == username && HasForbiddenSubscription(cntx, user.PubSub());
+  });
 }
 
 void AclFamily::DelUser(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -854,7 +852,6 @@ variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(facade::Pars
       }
 
       req.all_channels = channel->all_channels;
-      req.reset_channels = channel->reset_channels;
       req.pub_sub.push_back(std::move(*channel));
       continue;
     }

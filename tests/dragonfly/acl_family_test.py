@@ -929,6 +929,57 @@ async def test_acl_revoke_pub_sub_while_subscribed(df_factory):
         await subscribe_task
 
 
+async def test_acl_setuser_evicts_forbidden_subscribers(df_factory):
+    df = df_factory.create()
+    df.start()
+    admin = df.client()
+    await admin.execute_command("ACL SETUSER user ON >tmp +@all ~* allchannels")
+
+    async def connect(*command):
+        reader, writer = await asyncio.open_connection("127.0.0.1", df.port)
+        writer.write(b"AUTH user tmp\r\n")
+        assert await reader.readline() == b"+OK\r\n"
+        if command:
+            writer.write(" ".join(command).encode() + b"\r\n")
+            await reader.readuntil(b":1\r\n")
+        return reader, writer
+
+    async def assert_dropped(conn):
+        async with async_timeout.timeout(5):
+            assert await conn[0].read() == b""
+        conn[1].close()
+
+    idle = await connect()
+    kept = await connect("SUBSCRIBE", "news")
+    dropped = [
+        await connect("SUBSCRIBE", "secret"),
+        await connect("PSUBSCRIBE", "secret*"),
+        await connect("SSUBSCRIBE", "secret"),
+    ]
+
+    # Only the news channel remains, secret is gone
+    await admin.execute_command("ACL SETUSER user resetchannels &news")
+    for conn in dropped:
+        await assert_dropped(conn)
+
+    await admin.execute_command("PUBLISH news hello")
+    async with async_timeout.timeout(5):
+        await kept[0].readuntil(b"hello\r\n")
+
+    idle[1].write(b"PUBLISH secret hello\r\n")
+    async with async_timeout.timeout(5):
+        assert (await idle[0].readline()).startswith(b"-NOPERM")
+
+    # news is gone too
+    await admin.execute_command("ACL SETUSER user resetchannels &other")
+    await assert_dropped(kept)
+
+    idle[1].write(b"PING\r\n")
+    async with async_timeout.timeout(5):
+        assert await idle[0].readline() == b"+PONG\r\n"
+    idle[1].close()
+
+
 async def test_acl_select(async_client):
     await async_client.execute_command("ACL SETUSER kostas on >tmp +@all $1 ~*")
     assert await async_client.execute_command("AUTH kostas tmp") == "OK"
@@ -1004,8 +1055,9 @@ async def test_acl_setuser_updates_memcached_connections(df_server):
     await admin.execute_command("ACL SETUSER default +@read")
     await wait_for(True)
 
-    # resetchannels evicts the default user's connections, memcached ones included.
+    # Only forbidden subscribers are evicted, so the memcached connection survives resetchannels and
+    # still gets updates.
     await admin.execute_command("ACL SETUSER default resetchannels")
-    async with async_timeout.timeout(5):
-        assert await reader.read() == b""
+    await admin.execute_command("ACL SETUSER default -@read")
+    await wait_for(False)
     writer.close()
