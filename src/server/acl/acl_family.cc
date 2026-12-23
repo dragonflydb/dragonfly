@@ -412,9 +412,9 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (const auto* error = get_if<ErrorReply>(&req))
     return cmd_cntx->SendError(*error);
 
-  const auto update = get<User::UpdateRequest>(req);
+  auto& update = get<User::UpdateRequest>(req);
   const bool channels_updated = !update.pub_sub.empty();
-  const User& user = UpsertUser(username, update, &reg.registry);
+  const User& user = UpsertUser(username, std::move(update), &reg.registry);
 
   // Reply first because the connection might get evicted.
   cmd_cntx->SendOk();
