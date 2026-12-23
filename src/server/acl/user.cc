@@ -84,7 +84,8 @@ void User::Update(UpdateRequest&& req) {
 
   SetSelectDb(req.select_db);
 
-  SetNamespace(req.ns);
+  if (req.ns)
+    namespace_ = std::move(*req.ns);
 }
 
 void User::SetPasswordHash(std::string_view password, bool is_hashed) {
@@ -101,10 +102,6 @@ void User::SetPasswordHash(std::string_view password, bool is_hashed) {
 
 void User::UnsetPassword(std::string_view password) {
   password_hashes_.erase(StringSHA256(password));
-}
-
-void User::SetNamespace(const std::string& ns) {
-  namespace_ = ns;
 }
 
 void User::SetSelectDb(std::optional<size_t> db) {

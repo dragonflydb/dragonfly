@@ -865,7 +865,8 @@ async def test_acl_pub_sub_auth(df_factory):
     assert res == ["psubscribe", "bar", 3]
 
 
-async def test_acl_revoke_pub_sub_while_subscribed(df_factory):
+@pytest.mark.parametrize("rules", ["resetchannels", "resetchannels &other"])
+async def test_acl_revoke_pub_sub_while_subscribed(df_factory, rules):
     df = df_factory.create()
     df.start()
     publisher = df.client()
@@ -923,61 +924,64 @@ async def test_acl_revoke_pub_sub_while_subscribed(df_factory):
     await publisher.execute_command("ACL SETUSER kostas +SUBSCRIBE +UNSUBSCRIBE")
 
     subscribe_task = asyncio.create_task(subscribe_worker(subscriber_obj))
-    await publisher.execute_command("ACL SETUSER kostas resetchannels")
+    await publisher.execute_command(f"ACL SETUSER kostas {rules}")
     await publish_worker(publisher)
     with pytest.raises((redis.exceptions.ConnectionError, redis.exceptions.NoPermissionError)):
         await subscribe_task
 
 
-async def test_acl_setuser_evicts_forbidden_subscribers(df_factory):
-    df = df_factory.create()
+async def test_acl_setuser_namespace(df_factory, tmp_dir):
+    acl = create_temp_file("user default on nopass ~* &* +@all\n", tmp_dir)
+    df = df_factory.create(aclfile=acl)
     df.start()
     admin = df.client()
-    await admin.execute_command("ACL SETUSER user ON >tmp +@all ~* allchannels")
+    await admin.set("k", "default-data")
+    await admin.execute_command("ACL SETUSER user NAMESPACE:ns1 ON >tmp +@all ~* allchannels")
 
-    async def connect(*command):
-        reader, writer = await asyncio.open_connection("127.0.0.1", df.port)
-        writer.write(b"AUTH user tmp\r\n")
-        assert await reader.readline() == b"+OK\r\n"
-        if command:
-            writer.write(" ".join(command).encode() + b"\r\n")
-            await reader.readuntil(b":1\r\n")
-        return reader, writer
+    def connect():
+        return df.client(username="user", password="tmp", single_connection_client=True)
 
-    async def assert_dropped(conn):
-        async with async_timeout.timeout(5):
-            assert await conn[0].read() == b""
-        conn[1].close()
+    async def update_and_disconnect(user, rules):
+        client_id = await user.client_id()
+        await admin.execute_command(f"ACL SETUSER user {rules}")
 
-    idle = await connect()
-    kept = await connect("SUBSCRIBE", "news")
-    dropped = [
-        await connect("SUBSCRIBE", "secret"),
-        await connect("PSUBSCRIBE", "secret*"),
-        await connect("SSUBSCRIBE", "secret"),
-    ]
+        # The server replies before closing connections. Check the original ID to rule out
+        # transparent reconnects.
+        @assert_eventually
+        async def disconnected():
+            assert all(int(c["id"]) != client_id for c in await admin.client_list())
 
-    # Only the news channel remains, secret is gone
-    await admin.execute_command("ACL SETUSER user resetchannels &news")
-    for conn in dropped:
-        await assert_dropped(conn)
+        await disconnected()
 
-    await admin.execute_command("PUBLISH news hello")
-    async with async_timeout.timeout(5):
-        await kept[0].readuntil(b"hello\r\n")
+    async with connect() as user:
+        await user.set("k", "ns1-data")
+        client_id = await user.client_id()
+        await admin.execute_command("ACL SETUSER user +get")
+        await admin.execute_command("ACL SETUSER user NAMESPACE:ns1 resetchannels allchannels")
+        assert await user.client_id() == client_id
+        await update_and_disconnect(user, "resetchannels &news")
 
-    idle[1].write(b"PUBLISH secret hello\r\n")
-    async with async_timeout.timeout(5):
-        assert (await idle[0].readline()).startswith(b"-NOPERM")
+    # A channel reset forces reauthentication in the same namespace.
+    async with connect() as user:
+        assert await user.get("k") == "ns1-data"
+        await admin.execute_command("ACL SAVE")
 
-    # news is gone too
-    await admin.execute_command("ACL SETUSER user resetchannels &other")
-    await assert_dropped(kept)
+        # A namespace that cannot be saved as one token must leave the saved file intact.
+        await admin.execute_command("ACL", "SETUSER", "other", "NAMESPACE:two words")
+        with pytest.raises(redis.exceptions.ResponseError, match="Cannot save namespace"):
+            await admin.execute_command("ACL SAVE")
+        await admin.execute_command("ACL LOAD")
+        assert "other" not in await admin.execute_command("ACL USERS")
+        async with connect() as fresh:
+            assert await fresh.get("k") == "ns1-data"
+        await update_and_disconnect(user, "NAMESPACE:ns2")
 
-    idle[1].write(b"PING\r\n")
-    async with async_timeout.timeout(5):
-        assert await idle[0].readline() == b"+PONG\r\n"
-    idle[1].close()
+    async with connect() as user:
+        assert await user.get("k") is None
+        await update_and_disconnect(user, "NAMESPACE:")
+
+    async with connect() as user:
+        assert await user.get("k") == "default-data"
 
 
 async def test_acl_select(async_client):
@@ -1055,9 +1059,8 @@ async def test_acl_setuser_updates_memcached_connections(df_server):
     await admin.execute_command("ACL SETUSER default +@read")
     await wait_for(True)
 
-    # Only forbidden subscribers are evicted, so the memcached connection survives resetchannels and
-    # still gets updates.
+    # resetchannels evicts the default user's connections, memcached ones included.
     await admin.execute_command("ACL SETUSER default resetchannels")
-    await admin.execute_command("ACL SETUSER default -@read")
-    await wait_for(False)
+    async with async_timeout.timeout(5):
+        assert await reader.read() == b""
     writer.close()

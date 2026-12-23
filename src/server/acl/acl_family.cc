@@ -243,6 +243,11 @@ string DbToString(size_t db) {
   return db == kAllDbs ? "all" : absl::StrCat(db);
 }
 
+// Empty for the default namespace, otherwise starts with a space.
+string NamespaceToString(string_view ns, bool file_format) {
+  return ns.empty() ? "" : absl::StrCat(file_format ? " NAMESPACE:" : " namespace:", ns);
+}
+
 string CategoryRuleToString(uint32_t category, Sign sign) {
   string_view name = category == ALL ? "all" : kCategoryNames[absl::countr_zero(category)];
   return absl::StrCat(SignPrefix(sign), "@", absl::AsciiStrToLower(name));
@@ -288,7 +293,8 @@ string UserToString(string_view username, const User& user, bool file_format,
   return absl::StrCat(file_format ? "USER " : "user ", username, " ", status, " ",
                       PasswordsToString(user, file_format), keys, keys.empty() ? "" : " ",
                       ChannelsToString(user.PubSub()), " ",
-                      CommandRulesToString(user, family_commands), " $", DbToString(user.Db()));
+                      CommandRulesToString(user, family_commands), " $", DbToString(user.Db()),
+                      NamespaceToString(user.Namespace(), file_format));
 }
 
 string_view ReasonName(AclLog::Reason reason) {
@@ -413,7 +419,8 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
     return cmd_cntx->SendError(*error);
 
   auto& update = get<User::UpdateRequest>(req);
-  const bool channels_updated = !update.pub_sub.empty();
+  const bool namespace_changed = exists && update.ns && *update.ns != it->second.Namespace();
+  const bool reset_channels = rng::any_of(update.pub_sub, &User::UpdatePubSub::reset_channels);
   const User& user = UpsertUser(username, std::move(update), &reg.registry);
 
   // Reply first because the connection might get evicted.
@@ -421,14 +428,14 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!exists)
     return;
 
-  // First update the rules, then evict connections that are no longer allowed by the rules.
-  StreamUpdatesToConnections([&](string_view name) { return name == username ? &user : nullptr; });
-
-  if (channels_updated) {
-    EvictConnections([&](const ConnectionContext& cntx) {
-      return cntx.authed_username == username && HasForbiddenSubscription(cntx, user.PubSub());
-    });
-  }
+  // AUTH binds the namespace. A channel reset can also invalidate subscriptions, including
+  // ones that passed the ACL check but have not yet been registered.
+  if (namespace_changed || (reset_channels && !user.PubSub().all_channels))
+    EvictConnections(
+        [username](const ConnectionContext& cntx) { return cntx.authed_username == username; });
+  else
+    StreamUpdatesToConnections(
+        [&](string_view name) { return name == username ? &user : nullptr; });
 }
 
 void AclFamily::DelUser(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -459,8 +466,13 @@ void AclFamily::Save(CmdArgParser parser, CommandContext* cmd_cntx) {
   string contents;
   {
     const auto reg = registry_->GetRegistryWithLock();
-    for (const auto& [username, user] : reg.registry)
+    for (const auto& [username, user] : reg.registry) {
+      // The ACL file stores each namespace as a single unquoted token at the end of a line.
+      const auto& ns = user.Namespace();
+      if (ns.find_first_of(" \n") != string::npos || ns.ends_with('\r'))
+        return cmd_cntx->SendError("Cannot save namespace name in ACL file");
       absl::StrAppend(&contents, UserToString(username, user, true, family_commands_), "\n");
+    }
   }
 
   // Written next to the aclfile and renamed over it, so a reader never sees a partial file.
@@ -533,9 +545,13 @@ GenericError AclFamily::ParseAclFile(string_view path, UserRequests* requests) c
 
 void AclFamily::AddUsers(UserRequests requests, UserRegistry::RegistryType* registry) {
   for (auto& [username, req] : requests) {
-    // Each record starts without commands, also when the file repeats a username.
-    if (registry->contains(username))
+    // Each record starts without commands and in the default namespace, also when the file repeats
+    // a username.
+    if (registry->contains(username)) {
       req.updates.insert(req.updates.begin(), CategoryRule(Sign::MINUS, ALL, category_commands_));
+      if (!req.ns)
+        req.ns.emplace();
+    }
     UpsertUser(username, std::move(req), registry);
   }
 

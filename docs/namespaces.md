@@ -42,6 +42,13 @@ ACL SETUSER user1 NAMESPACE:namespace1 ON >user_pass +@all ~*
 
 This sets / creates user `user`, using password `user_pass`, using namespace `namespace1`.
 
+`ACL SETUSER` preserves the user's namespace when you omit `NAMESPACE:`. An empty name
+(`NAMESPACE:`) moves the user back to the default namespace. Changing the namespace closes the
+user's existing connections so that the next authentication selects the new namespace.
+
+`ACL SAVE` stores namespace names as single tokens. It rejects names containing a space or line
+feed, or ending in a carriage return.
+
 For more examples check out `tests/dragonfly/acl_family_test.py` - specifically the
 `test_namespaces` function.
 
