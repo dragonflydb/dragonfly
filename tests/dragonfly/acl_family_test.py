@@ -376,26 +376,33 @@ async def test_good_acl_file(df_factory, tmp_dir):
 
     await client.execute_command("ACL SETUSER roy ON >mypass +@string +hset $1")
     await client.execute_command("ACL SETUSER shahar >mypass +@set $2")
-    await client.execute_command("ACL SETUSER vlad ~foo ~bar* +@string $3")
+    await client.execute_command("ACL SETUSER vlad ~foo ~bar* +@string $3 NAMESPACE:team")
+    vlad_rule = "user vlad off ~foo ~bar* resetchannels -@all +@string $3 namespace:TEAM"
 
     result = await client.execute_command("ACL LIST")
     assert 4 == len(result)
     assert "user roy on #ea71c25a7a60224 resetchannels -@all +@string +hset $1" in result
     assert "user shahar off #ea71c25a7a60224 resetchannels -@all +@set $2" in result
-    assert "user vlad off ~foo ~bar* resetchannels -@all +@string $3" in result
+    assert vlad_rule in result
     assert "user default on nopass ~* &* +@all $all" in result
 
     result = await client.execute_command("ACL DELUSER shahar")
     assert result == 1
 
-    result = await client.execute_command("ACL SAVE")
+    await client.execute_command("ACL SAVE")
 
-    result = await client.execute_command("ACL LOAD")
+    # A failed save must leave the previous file intact.
+    for name in ("two words", "two\nlines", "trailing\r"):
+        await client.execute_command("ACL", "SETUSER", "vlad", f"NAMESPACE:{name}")
+        with pytest.raises(redis.exceptions.ResponseError, match="Cannot save namespace"):
+            await client.execute_command("ACL SAVE")
+
+    await client.execute_command("ACL LOAD")
 
     result = await client.execute_command("ACL LIST")
     assert 3 == len(result)
     assert "user roy on #ea71c25a7a60224 resetchannels -@all +@string +hset $1" in result
-    assert "user vlad off ~foo ~bar* resetchannels -@all +@string $3" in result
+    assert vlad_rule in result
     assert "user default on nopass ~* &* +@all $all" in result
 
 
@@ -472,9 +479,11 @@ async def test_acl_load_keeps_connections_of_remaining_users(df_factory, tmp_dir
     moved_reader, moved_writer = await connect("moved")
     gone_reader, gone_writer = await connect("gone")
 
+    # The last record for kept omits NAMESPACE, so it uses the default namespace.
     with open(acl, "w") as f:
         f.write(
             "user default on nopass ~* +@all\n"
+            "user kept on >pass NAMESPACE:other ~* +@all\n"
             "user kept on >pass ~* -@all +ping\n"
             "user moved on >pass NAMESPACE:other ~* +@all\n"
         )
@@ -806,7 +815,33 @@ async def test_namespaces(df_server):
 
     roman = df_server.client()
     assert await roman.execute_command("AUTH roman roman_pass") == "OK"
-    assert await roman.execute_command("GET foo") == None
+    assert await roman.execute_command("GET foo") is None
+
+    # An unrelated update must preserve the namespace for both existing and new connections.
+    client_id = await adi.client_id()
+    await admin.execute_command("ACL SETUSER adi +get")
+    async with df_server.client(username="adi", password="adi_pass") as fresh:
+        assert await fresh.get("foo") == "bar2"
+    await admin.execute_command("ACL SETUSER adi NAMESPACE:ns1")
+    assert await adi.client_id() == client_id
+
+    async def move_adi(client, namespace):
+        old_id = await client.client_id()
+        await admin.execute_command(f"ACL SETUSER adi NAMESPACE:{namespace}")
+
+        # SETUSER replies before disconnecting clients. Check the old ID in case of a reconnect.
+        @assert_eventually
+        async def disconnected():
+            assert all(int(c["id"]) != old_id for c in await admin.client_list())
+
+        await disconnected()
+
+    await move_adi(adi, "ns2")
+    async with df_server.client(username="adi", password="adi_pass") as moved:
+        assert await moved.get("foo") is None
+        await move_adi(moved, "")
+    async with df_server.client(username="adi", password="adi_pass") as restored:
+        assert await restored.get("foo") == "admin"
 
 
 async def test_default_user_bug(df_server):

@@ -22,7 +22,6 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/flags/commandlineflag.h"
-#include "absl/numeric/bits.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
@@ -243,6 +242,11 @@ string DbToString(size_t db) {
   return db == kAllDbs ? "all" : absl::StrCat(db);
 }
 
+// Default namespace is represented as empty string
+string NamespaceToString(string_view ns, bool for_acl_save) {
+  return ns.empty() ? "" : absl::StrCat(for_acl_save ? " NAMESPACE:" : " namespace:", ns);
+}
+
 string CategoryRuleToString(uint32_t category, Sign sign) {
   string_view name = category == ALL ? "all" : kCategoryNames[absl::countr_zero(category)];
   return absl::StrCat(SignPrefix(sign), "@", absl::AsciiStrToLower(name));
@@ -280,15 +284,16 @@ string CommandRulesToString(const User& user, const RevCommandsIndexStore& famil
 
 // Serializes the user to a rule line. The ACL file format has upper-case keywords and full
 // password hashes, the ACL LIST format lower-case keywords and truncated hashes.
-string UserToString(string_view username, const User& user, bool file_format,
+string UserToString(string_view username, const User& user, bool for_acl_save,
                     const RevCommandsIndexStore& family_commands) {
   string_view status =
-      user.IsActive() ? (file_format ? "ON" : "on") : (file_format ? "OFF" : "off");
+      user.IsActive() ? (for_acl_save ? "ON" : "on") : (for_acl_save ? "OFF" : "off");
   const string keys = KeysToString(user.Keys());
-  return absl::StrCat(file_format ? "USER " : "user ", username, " ", status, " ",
-                      PasswordsToString(user, file_format), keys, keys.empty() ? "" : " ",
+  return absl::StrCat(for_acl_save ? "USER " : "user ", username, " ", status, " ",
+                      PasswordsToString(user, for_acl_save), keys, keys.empty() ? "" : " ",
                       ChannelsToString(user.PubSub()), " ",
-                      CommandRulesToString(user, family_commands), " $", DbToString(user.Db()));
+                      CommandRulesToString(user, family_commands), " $", DbToString(user.Db()),
+                      NamespaceToString(user.Namespace(), for_acl_save));
 }
 
 string_view ReasonName(AclLog::Reason reason) {
@@ -340,7 +345,7 @@ void AclFamily::List(CmdArgParser parser, CommandContext* cmd_cntx) {
   auto* rb = GetRedisReplyBuilder(cmd_cntx);
   rb->StartArray(reg.registry.size());
   for (const auto& [username, user] : reg.registry)
-    rb->SendSimpleString(UserToString(username, user, false, family_commands_));
+    rb->SendBulkString(UserToString(username, user, false, family_commands_));
 }
 
 void AclFamily::StreamUpdatesToConnections(
@@ -413,6 +418,7 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
     return cmd_cntx->SendError(*error);
 
   auto& update = get<User::UpdateRequest>(req);
+  const bool namespace_changed = exists && update.ns && *update.ns != it->second.Namespace();
   const bool reset_channels = update.reset_channels;
   const User& user = UpsertUser(username, std::move(update), &reg.registry);
 
@@ -421,7 +427,9 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!exists)
     return;
 
-  if (reset_channels)
+  // Namespace is set during auth step, it cannot be updated by StreamUpdatesToConnections, so evict
+  // connections for old namespaces if any.
+  if (namespace_changed || reset_channels)
     EvictConnections(
         [username](const ConnectionContext& cntx) { return cntx.authed_username == username; });
   else
@@ -457,8 +465,13 @@ void AclFamily::Save(CmdArgParser parser, CommandContext* cmd_cntx) {
   string contents;
   {
     const auto reg = registry_->GetRegistryWithLock();
-    for (const auto& [username, user] : reg.registry)
+    for (const auto& [username, user] : reg.registry) {
+      // The ACL file stores each namespace as a single unquoted token at the end of a line.
+      const auto& ns = user.Namespace();
+      if (ns.find_first_of(" \n") != string::npos || ns.ends_with('\r'))
+        return cmd_cntx->SendError("Cannot save namespace name in ACL file");
       absl::StrAppend(&contents, UserToString(username, user, true, family_commands_), "\n");
+    }
   }
 
   // Written next to the aclfile and renamed over it, so a reader never sees a partial file.
@@ -531,9 +544,12 @@ GenericError AclFamily::ParseAclFile(string_view path, UserRequests* requests) c
 
 void AclFamily::AddUsers(UserRequests requests, UserRegistry::RegistryType* registry) {
   for (auto& [username, req] : requests) {
-    // Each record starts without commands, also when the file repeats a username.
-    if (registry->contains(username))
+    // Each record starts without commands and in the default namespace, even for repeated users.
+    if (registry->contains(username)) {
       req.updates.insert(req.updates.begin(), CategoryRule(Sign::MINUS, ALL, category_commands_));
+      if (!req.ns)
+        req.ns.emplace();
+    }
     UpsertUser(username, std::move(req), registry);
   }
 
