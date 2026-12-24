@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -37,8 +38,10 @@ template <typename T = Nothing> struct MutateCallbackResult {
 };
 
 template <typename T>
-using JsonPathMutateCallback =
-    absl::FunctionRef<MutateCallbackResult<T>(std::optional<std::string_view>, JsonType*)>;
+using JsonPathMutateCallback = absl::FunctionRef<MutateCallbackResult<T>(JsonType*)>;
+
+using JsonPathCheckCallback = absl::FunctionRef<OpStatus(const JsonType&)>;
+using JsonPathChangeCallback = absl::FunctionRef<void(JsonType*)>;
 
 enum class JsonPathType { kV2, kLegacy /*Or V1*/ };
 constexpr JsonPathType kDefaultJsonPathType = JsonPathType::kV2;
@@ -75,6 +78,12 @@ template <typename T> class JsonCallbackResult {
 
   void AddValue(T value);
 
+  // Allocates the memory for `count` more values.
+  void Reserve(size_t count);
+
+  // Replaces all the values, a V1 result has one at most.
+  void SetValues(std::vector<T> values);
+
   bool Empty() const;
 
   bool IsV1() const;
@@ -104,9 +113,21 @@ class WrappedJsonPath {
                                                 JsonPathReadOnlyCallback<T> cb,
                                                 CallbackResultOptions options) const;
 
+  // Calls `cb` for every match, an inner match before the one that holds it. Nothing is changed if
+  // `check` fails for any of them.
   template <typename T>
   OpResult<JsonCallbackResult<std::optional<T>>> ExecuteMutateCallback(
-      JsonType* json_entry, JsonPathMutateCallback<T> cb, CallbackResultOptions options) const;
+      JsonType* json_entry, JsonPathMutateCallback<T> cb, CallbackResultOptions options,
+      std::optional<JsonPathCheckCallback> check) const;
+
+  // Calls `change` for the matches. Those that can nest or repeat are collected first and `mutate`
+  // decides which of them to change and in which order.
+  OpStatus MutateMatches(JsonType* json_entry,
+                         absl::FunctionRef<void(json::PathMatches*, JsonPathChangeCallback)> mutate,
+                         JsonPathChangeCallback change) const;
+
+  // Calls `cb` once with all the matches, which are valid only until it returns.
+  OpStatus VisitMatches(JsonType* json_entry, absl::FunctionRef<void(json::PathMatches*)> cb) const;
 
   bool IsLegacyModePath() const;
 
@@ -173,6 +194,19 @@ template <typename T> void JsonCallbackResult<T>::AddValue(T value) {
 
   details::OptionalEmplace(options_.saving_order == SavingOrder::kSaveFirst, std::move(value),
                            &result_.front());
+}
+
+template <typename T> void JsonCallbackResult<T>::Reserve(size_t count) {
+  size_t size = IsV1() ? 1 : result_.size() + count;
+
+  // Doubles the capacity, because every container with matches asks for a bit more.
+  if (size > result_.capacity())
+    result_.reserve(std::max(size, 2 * result_.capacity()));
+}
+
+template <typename T> void JsonCallbackResult<T>::SetValues(std::vector<T> values) {
+  DCHECK(!IsV1() || values.size() <= 1);
+  result_ = std::move(values);
 }
 
 template <typename T> bool JsonCallbackResult<T>::Empty() const {
@@ -243,53 +277,115 @@ JsonCallbackResult<T> WrappedJsonPath::ExecuteReadOnlyCallback(
 
 template <typename T>
 OpResult<JsonCallbackResult<std::optional<T>>> WrappedJsonPath::ExecuteMutateCallback(
-    JsonType* json_entry, JsonPathMutateCallback<T> cb, CallbackResultOptions options) const {
+    JsonType* json_entry, JsonPathMutateCallback<T> cb, CallbackResultOptions options,
+    std::optional<JsonPathCheckCallback> check) const {
+  DCHECK(options.saving_order == CallbackResultOptions::SavingOrder::kSaveLast);
   JsonCallbackResult<std::optional<T>> mutate_result{InitializePathType(options)};
 
-  auto mutate_callback = [&cb, &mutate_result](std::optional<std::string_view> path,
-                                               JsonType* val) -> bool {
-    auto res = cb(path, val);
-    if (res.value.has_value()) {
-      mutate_result.AddValue(std::move(res.value).value());
-    } else if (!mutate_result.IsV1()) {
-      mutate_result.AddValue(std::nullopt);
+  // The changes made during the walk go in the order of the reply.
+  auto change = [&](absl::Span<JsonType> vals) {
+    mutate_result.Reserve(vals.size());
+    for (JsonType& val : vals) {
+      MutateCallbackResult<T> res = cb(&val);
+      if (res.value || !mutate_result.IsV1())
+        mutate_result.AddValue(std::move(res.value));
     }
-    return res.should_be_deleted;
+  };
+  if (!check && HoldsJsonPath() && json::TryMutateInPlace(AsJsonPath(), json_entry, change))
+    return mutate_result;
+
+  OpStatus check_status = OpStatus::OK;
+
+  OpStatus status = VisitMatches(json_entry, [&](json::PathMatches* matches) {
+    if (check) {
+      for (const json::PathMatch& match : *matches) {
+        check_status = (*check)(*match.val);
+        if (check_status != OpStatus::OK)
+          return;
+      }
+    }
+
+    // The matches are changed in another order than the reply lists them. A V1 reply has only the
+    // last value, so the others are dropped at once.
+    const bool is_v1 = mutate_result.IsV1();
+    std::vector<std::optional<T>> values(is_v1 ? 1 : matches->size());
+    uint32_t last_pos = 0;
+
+    json::MutateInnerFirst(matches, [&](const json::PathMatch& match) {
+      MutateCallbackResult<T> res = cb(match.val);
+      if (!is_v1) {
+        values[match.pos] = std::move(res.value);
+      } else if (res.value && match.pos >= last_pos) {
+        values[0] = std::move(res.value);
+        last_pos = match.pos;
+      }
+    });
+
+    if (!is_v1 || values[0])
+      mutate_result.SetValues(std::move(values));
+  });
+
+  if (status != OpStatus::OK)
+    return status;
+  if (check_status != OpStatus::OK)
+    return check_status;
+  return mutate_result;
+}
+
+inline OpStatus WrappedJsonPath::MutateMatches(
+    JsonType* json_entry,
+    absl::FunctionRef<void(json::PathMatches*, JsonPathChangeCallback)> mutate,
+    JsonPathChangeCallback change) const {
+  auto change_all = [&](absl::Span<JsonType> vals) {
+    for (JsonType& val : vals)
+      change(&val);
+  };
+  if (HoldsJsonPath() && json::TryMutateInPlace(AsJsonPath(), json_entry, change_all))
+    return OpStatus::OK;
+
+  return VisitMatches(json_entry, [&](json::PathMatches* matches) { mutate(matches, change); });
+}
+
+inline OpStatus WrappedJsonPath::VisitMatches(
+    JsonType* json_entry, absl::FunctionRef<void(json::PathMatches*)> cb) const {
+  if (HoldsJsonPath()) {
+    json::PathMatches matches = json::FindMatches(AsJsonPath(), json_entry);
+    cb(&matches);
+    return OpStatus::OK;
+  }
+
+  using namespace jsoncons::jsonpath;
+  using namespace jsoncons::jsonpath::detail;
+  using Evaluator = jsonpath_evaluator<JsonType, JsonType&>;
+  using ValueType = Evaluator::value_type;
+  using Reference = Evaluator::reference;
+  using JsonSelector = Evaluator::path_expression_type;
+
+  custom_functions<JsonType> funcs = custom_functions<JsonType>();
+
+  std::error_code ec;
+  static_resources static_res(funcs);
+  Evaluator e;
+
+  JsonSelector expr = e.compile(static_res, path_.view(), ec);
+  if (ec) {
+    VLOG(1) << "Failed to mutate json with error: " << ec.message();
+    return OpStatus::SYNTAX_ERR;
+  }
+
+  // Also owns the temporary values that a path like $.arr.length matches.
+  eval_context<ValueType, Reference> resources;
+
+  json::PathMatches matches;
+  auto f = [&matches](const basic_path_node<char>& path, JsonType& val) {
+    uint32_t level = path.size(), pos = matches.size();
+    matches.push_back({&val, level, pos});
   };
 
-  if (HoldsJsonPath()) {
-    const auto& json_path = AsJsonPath();
-    json::MutatePath(json_path, mutate_callback, json_entry);
-  } else {
-    using namespace jsoncons::jsonpath;
-    using namespace jsoncons::jsonpath::detail;
-    using Evaluator = jsonpath_evaluator<JsonType, JsonType&>;
-    using ValueType = Evaluator::value_type;
-    using Reference = Evaluator::reference;
-    using JsonSelector = Evaluator::path_expression_type;
-
-    custom_functions<JsonType> funcs = custom_functions<JsonType>();
-
-    std::error_code ec;
-    static_resources static_res(funcs);
-    Evaluator e;
-
-    JsonSelector expr = e.compile(static_res, path_.view(), ec);
-    if (ec) {
-      VLOG(1) << "Failed to mutate json with error: " << ec.message();
-      return OpStatus::SYNTAX_ERR;
-    }
-
-    eval_context<ValueType, Reference> resources;
-
-    auto f = [&mutate_callback](const basic_path_node<char>& path, JsonType& val) {
-      mutate_callback(to_string(path), &val);
-    };
-
-    expr.evaluate(resources, *json_entry, JsonSelector::path_node_type{}, *json_entry, std::move(f),
-                  result_options::nodups | result_options::path);
-  }
-  return mutate_result;
+  expr.evaluate(resources, *json_entry, JsonSelector::path_node_type{}, *json_entry, std::move(f),
+                result_options::nodups | result_options::path);
+  cb(&matches);
+  return OpStatus::OK;
 }
 
 inline bool WrappedJsonPath::IsLegacyModePath() const {

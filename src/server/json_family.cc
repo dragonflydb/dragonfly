@@ -619,21 +619,19 @@ OpResult<bool> SetPartialJson(const OpArgs& op_args, string_view key,
   bool path_exists = false;
   bool value_was_set = false;
 
-  // If the path exists, this callback will be called
-  auto mutate_cb = [&](std::optional<std::string_view>, JsonType* val) -> MutateCallbackResult<> {
+  auto set = [&](JsonType* val) {
     path_exists = true;
     if (!is_nx_condition) {
       value_was_set = true;
       *val = JsonType(parsed_json.value(), StatelessAllocator<char>{});
     }
-    return {};
   };
 
-  auto mutate_res = json_path.ExecuteMutateCallback<Nothing>(
-      updater.GetJson(), mutate_cb, CallbackResultOptions::DefaultMutateOptions());
+  // The new value replaces the matches nested inside the old one as well.
+  OpStatus status = json_path.MutateMatches(updater.GetJson(), json::MutateOutermost, set);
 
   // Set a new value if the path doesn't exist and the xx condition is not set.
-  if (mutate_res && !path_exists && !is_xx_condition) {
+  if (status == OpStatus::OK && !path_exists && !is_xx_condition) {
     auto pointer = ConvertJsonPathToJsonPointer(json_path.Path());
     if (!pointer) {
       return OpStatus::SYNTAX_ERR;
@@ -873,13 +871,15 @@ template <typename T>
 OpResult<JsonCallbackResult<optional<T>>> JsonMutateOperation(
     const OpArgs& op_args, std::string_view key, const WrappedJsonPath& json_path,
     JsonPathMutateCallback<T> cb,
-    CallbackResultOptions cb_result_options = CallbackResultOptions::DefaultMutateOptions()) {
+    CallbackResultOptions cb_result_options = CallbackResultOptions::DefaultMutateOptions(),
+    std::optional<JsonPathCheckCallback> check = nullopt) {
   auto it_res = op_args.GetDbSlice().FindMutable(op_args.db_cntx, key, OBJ_JSON);
   RETURN_ON_BAD_STATUS(it_res);
 
   JsonAutoUpdater updater(op_args, key, *std::move(it_res));
 
-  auto mutate_res = json_path.ExecuteMutateCallback(updater.GetJson(), cb, cb_result_options);
+  auto mutate_res =
+      json_path.ExecuteMutateCallback(updater.GetJson(), cb, cb_result_options, check);
 
   updater.SetJsonSize();
 
@@ -1044,8 +1044,7 @@ OpResult<JsonCallbackResult<OptSize>> OpArrLen(const OpArgs& op_args, string_vie
 template <typename T>
 auto OpToggle(const OpArgs& op_args, string_view key,
               const WrappedJsonPath& json_path) {  // TODO(change the output type for enhanced path)
-  auto cb = [](std::optional<std::string_view>,
-               JsonType* val) -> MutateCallbackResult<std::optional<T>> {
+  auto cb = [](JsonType* val) -> MutateCallbackResult<std::optional<T>> {
     if (val->is_bool()) {
       bool next_val = val->as_bool() ^ true;
       *val = next_val;
@@ -1151,23 +1150,21 @@ OpStatus OpDoubleArithmetic(const OpArgs& op_args, string_view key,
 
   JsonAutoUpdater updater(op_args, key, *std::move(it_res));
 
-  // Allocates before the first change, so a bad_alloc can't leave the matches half changed.
-  absl::InlinedVector<JsonType*, 1> matches;
-  auto collect = [&](std::optional<std::string_view>, JsonType* val) -> MutateCallbackResult<> {
-    matches.push_back(val);
-    return {};
-  };
-  auto res = json_path.ExecuteMutateCallback<Nothing>(
-      updater.GetJson(), collect, CallbackResultOptions::DefaultMutateOptions());
-  result.values.reserve(matches.size());
-  for (JsonType* val : matches)
-    apply(val);
+  OpStatus status = json_path.VisitMatches(updater.GetJson(), [&](json::PathMatches* matches) {
+    // Allocates before the first change, so a bad_alloc can't leave the matches half changed.
+    result.values.reserve(matches->size());
+
+    // Only numbers change and nothing is nested inside them, so any order is safe.
+    for (const json::PathMatch& match : *matches)
+      apply(match.val);
+  });
   updater.SetJsonSize();
 
   if (is_result_overflow)
     return OpStatus::INVALID_NUMERIC_RESULT;
 
-  RETURN_ON_BAD_STATUS(res);
+  if (status != OpStatus::OK)
+    return status;
 
   *values = std::move(result.values);
 
@@ -1275,7 +1272,7 @@ auto OpObjKeys(const OpArgs& op_args, string_view key, const WrappedJsonPath& js
 
 OpResult<JsonCallbackResult<OptSize>> OpStrAppend(const OpArgs& op_args, string_view key,
                                                   const WrappedJsonPath& path, string_view value) {
-  auto cb = [&](optional<string_view>, JsonType* val) -> MutateCallbackResult<size_t> {
+  auto cb = [&](JsonType* val) -> MutateCallbackResult<size_t> {
     if (!val->is_string())
       return {};
 
@@ -1290,12 +1287,16 @@ OpResult<JsonCallbackResult<OptSize>> OpStrAppend(const OpArgs& op_args, string_
 // Returns the numbers of values cleared.
 // Clears containers(arrays or objects) and zeroing numbers.
 OpResult<long> OpClear(const OpArgs& op_args, string_view key, const WrappedJsonPath& path) {
+  auto it_res = op_args.GetDbSlice().FindMutable(op_args.db_cntx, key, OBJ_JSON);
+  RETURN_ON_BAD_STATUS(it_res);
+
+  JsonAutoUpdater updater(op_args, key, *std::move(it_res));
+
   long clear_items = 0;
 
-  auto cb = [&clear_items](std::optional<std::string_view>,
-                           JsonType* val) -> MutateCallbackResult<> {
+  auto clear = [&clear_items](JsonType* val) {
     if (!(val->is_object() || val->is_array() || val->is_number())) {
-      return {};
+      return;
     }
 
     if (val->is_object()) {
@@ -1307,18 +1308,20 @@ OpResult<long> OpClear(const OpArgs& op_args, string_view key, const WrappedJson
     }
 
     clear_items += 1;
-    return {};
   };
 
-  auto res = JsonMutateOperation<Nothing>(op_args, key, path, std::move(cb));
-  RETURN_ON_BAD_STATUS(res);
+  // Clearing a container removes the matches nested inside it.
+  OpStatus status = path.MutateMatches(updater.GetJson(), json::MutateOutermost, clear);
+  updater.SetJsonSize();
+
+  if (status != OpStatus::OK)
+    return status;
   return clear_items;
 }
 
 // Returns string vector that represents the pop out values.
 auto OpArrPop(const OpArgs& op_args, string_view key, WrappedJsonPath& path, int index) {
-  auto cb = [index](std::optional<std::string_view>,
-                    JsonType* val) -> MutateCallbackResult<std::string> {
+  auto cb = [index](JsonType* val) -> MutateCallbackResult<std::string> {
     if (!val->is_array() || val->empty()) {
       return {};
     }
@@ -1345,7 +1348,7 @@ auto OpArrPop(const OpArgs& op_args, string_view key, WrappedJsonPath& path, int
 // Returns numeric vector that represents the new length of the array at each path.
 auto OpArrTrim(const OpArgs& op_args, string_view key, const WrappedJsonPath& path, int start_index,
                int stop_index) {
-  auto cb = [&](optional<string_view>, JsonType* val) -> MutateCallbackResult<size_t> {
+  auto cb = [&](JsonType* val) -> MutateCallbackResult<size_t> {
     if (!val->is_array()) {
       return {};
     }
@@ -1394,34 +1397,28 @@ OpResult<JsonCallbackResult<OptSize>> OpArrInsert(const OpArgs& op_args, string_
     parsed_values.emplace_back(std::move(*v));
   }
 
-  bool out_of_boundaries_encountered = false;
-
-  // Insert user-supplied value into the supplied index that should be valid.
-  // If at least one index isn't valid within an array in the json doc, the operation is discarded.
   // Negative indexes start from the end of the array.
-  auto cb = [&](std::optional<std::string_view>, JsonType* val) -> MutateCallbackResult<size_t> {
-    if (out_of_boundaries_encountered || !val->is_array()) {
+  auto insert_before_index = [index](const JsonType& val) {
+    return index < 0 ? static_cast<int64_t>(val.size()) + index : index;
+  };
+
+  // If at least one index isn't valid within an array in the json doc, the operation is discarded.
+  auto check = [&](const JsonType& val) {
+    if (!val.is_array())
+      return OpStatus::OK;
+
+    int64_t pos = insert_before_index(val);
+    bool is_valid = pos >= 0 && pos <= static_cast<int64_t>(val.size());
+    return is_valid ? OpStatus::OK : OpStatus::OUT_OF_RANGE;
+  };
+
+  // Insert user-supplied value into the supplied index.
+  auto cb = [&](JsonType* val) -> MutateCallbackResult<size_t> {
+    if (!val->is_array()) {
       return {};
     }
 
-    size_t array_size = val->size();
-    size_t insert_before_index;
-
-    if (index < 0) {
-      if (static_cast<size_t>(-index) > array_size) {
-        out_of_boundaries_encountered = true;
-        return {};
-      }
-      insert_before_index = array_size + index;
-    } else {
-      if (static_cast<size_t>(index) > val->size()) {
-        out_of_boundaries_encountered = true;
-        return {};
-      }
-      insert_before_index = index;
-    }
-
-    auto it = GetJsonArrayIterator(val, insert_before_index);
+    auto it = GetJsonArrayIterator(val, insert_before_index(*val));
     for (auto& new_val : parsed_values) {
       it = val->insert(it, new_val);
       it++;
@@ -1429,11 +1426,8 @@ OpResult<JsonCallbackResult<OptSize>> OpArrInsert(const OpArgs& op_args, string_
     return {false, val->size()};
   };
 
-  auto res = JsonMutateOperation<size_t>(op_args, key, json_path, std::move(cb));
-  if (out_of_boundaries_encountered) {
-    return OpStatus::OUT_OF_RANGE;
-  }
-  return res;
+  return JsonMutateOperation<size_t>(op_args, key, json_path, std::move(cb),
+                                     CallbackResultOptions::DefaultMutateOptions(), check);
 }
 
 OpResult<JsonCallbackResult<optional<optional<unsigned long>>>> OpArrAppend(
@@ -1450,8 +1444,7 @@ OpResult<JsonCallbackResult<optional<optional<unsigned long>>>> OpArrAppend(
     parsed_values.emplace_back(std::move(*parsed));
   }
 
-  auto cb = [&](std::optional<std::string_view>,
-                JsonType* val) -> MutateCallbackResult<std::optional<std::size_t>> {
+  auto cb = [&](JsonType* val) -> MutateCallbackResult<std::optional<std::size_t>> {
     if (!val->is_array()) {
       return {};
     }
@@ -1690,8 +1683,6 @@ OpStatus OpMSet(const OpArgs& op_args, const ShardArgs& args) {
   return result;
 }
 
-// Note that currently OpMerge works only with jsoncons and json::Path support has not been
-// implemented yet.
 OpStatus OpMerge(const OpArgs& op_args, string_view key, string_view path,
                  const WrappedJsonPath& json_path, std::string_view json_str) {
   auto it_res = op_args.GetDbSlice().FindMutable(op_args.db_cntx, key, OBJ_JSON);
@@ -1706,28 +1697,21 @@ OpStatus OpMerge(const OpArgs& op_args, string_view key, string_view path,
       return OpStatus::INVALID_JSON;
     }
 
-    auto cb = [&](std::optional<std::string_view> cur_path,
-                  JsonType* val) -> MutateCallbackResult<> {
-      string_view strpath = cur_path ? *cur_path : string_view{};
-      DVLOG(2) << "Handling " << strpath << " " << val->to_string();
+    auto merge = [&](JsonType* val) {
+      DVLOG(2) << "Handling " << path << " " << val->to_string();
 
       // https://datatracker.ietf.org/doc/html/rfc7386#section-2
       try {
         mergepatch::apply_merge_patch(*val, *parsed_json);
       } catch (const std::exception& e) {
         LOG_EVERY_T(ERROR, 1) << "Exception in OpMerge: " << e.what() << " with obj: " << *val
-                              << " and patch: " << *parsed_json << ", path: " << strpath;
+                              << " and patch: " << *parsed_json << ", path: " << path;
       }
-
-      return {};
     };
 
-    auto opts = CallbackResultOptions::DefaultMutateOptions();
-    auto res = json_path.ExecuteMutateCallback<Nothing>(updater.GetJson(), cb, opts);
+    res_status = json_path.MutateMatches(updater.GetJson(), json::MutateOuterFirst, merge);
     parsed_json.reset();
     updater.SetJsonSize();
-
-    res_status = res.status();
   }
 
   if (res_status != OpStatus::KEY_NOTFOUND)

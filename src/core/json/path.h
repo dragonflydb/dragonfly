@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <absl/container/inlined_vector.h>
 #include <absl/functional/function_ref.h>
+#include <absl/types/span.h>
 
 #include <climits>
 #include <nonstd/expected.hpp>
@@ -117,13 +119,36 @@ using Path = std::vector<PathSegment>;
 // The second argument is a json value of either object fields or array elements.
 using PathCallback = absl::FunctionRef<void(std::optional<std::string_view>, const JsonType&)>;
 
-// Returns true if the entry should be deleted, false otherwise.
-using MutateCallback = absl::FunctionRef<void(std::optional<std::string_view>, JsonType*)>;
+// A value matched by a path.
+struct PathMatch {
+  JsonType* val;
+  uint32_t level;  // nesting depth of the value, the root is at 0
+  uint32_t pos;    // position among the matches, in document order
+};
+
+using PathMatches = absl::InlinedVector<PathMatch, 4>;
 
 void EvaluatePath(const Path& path, const JsonType& json, PathCallback callback);
 
-// returns number of matches found with the given path.
-unsigned MutatePath(const Path& path, MutateCallback callback, JsonType* json);
+// Returns the matches in document order. A match can be nested inside another one, and several
+// recursive descents can match the same value more than once. Changing a match may move or free
+// the ones nested inside it, so use one of the functions below to change them.
+PathMatches FindMatches(const Path& path, JsonType* json);
+
+// Changes the nested matches before the match that holds them.
+void MutateInnerFirst(PathMatches* matches, absl::FunctionRef<void(const PathMatch&)> change);
+
+// Changes the nested matches after the match that holds them. A nested match is found again by its
+// place in the changed value and skipped if it is gone. The change must be idempotent.
+void MutateOuterFirst(PathMatches* matches, absl::FunctionRef<void(JsonType*)> change);
+
+// Changes only the matches that are not nested inside another one.
+void MutateOutermost(PathMatches* matches, absl::FunctionRef<void(JsonType*)> change);
+
+// Changes the matches during the walk, without a list of them. `change` gets the neighbours in one
+// container at once. Returns false if the path has `..`, because its matches can nest or repeat.
+bool TryMutateInPlace(const Path& path, JsonType* json,
+                      absl::FunctionRef<void(absl::Span<JsonType>)> change);
 
 // Simplified deletion operation without callback - more efficient for JSON.DEL operations
 unsigned DeletePath(const Path& path, JsonType* json);

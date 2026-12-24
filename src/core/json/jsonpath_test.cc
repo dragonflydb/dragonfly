@@ -409,14 +409,15 @@ TEST_F(JsonPathTest, Mutate) {
   Path path = driver_.TakePath();
 
   JsonType json = ValidJson(R"([1, 2, 3, 5, 6])");
-  auto cb = [](optional<string_view>, JsonType* val) {
-    int intval = val->as<int>();
-    *val = intval + 1;
+  auto cb = [](const PathMatch& match) {
+    int intval = match.val->as<int>();
+    *match.val = intval + 1;
   };
 
   vector<int> arr;
 
-  MutatePath(path, cb, &json);
+  PathMatches matches = FindMatches(path, &json);
+  MutateInnerFirst(&matches, cb);
 
   for (JsonType& el : json.array_range()) {
     arr.push_back(to_int(el));
@@ -429,17 +430,18 @@ TEST_F(JsonPathTest, Mutate) {
   ASSERT_EQ(0, Parse("$..a.*"));
   path = driver_.TakePath();
 
-  auto cb2 = [](optional<string_view> key, JsonType* val) {
-    if (val->is_int64() && !key) {  // array element
-      *val = 42;
+  auto cb2 = [](const PathMatch& match) {
+    if (match.val->is_int64()) {
+      *match.val = 42;
     }
-    if (val->is_bool()) {
-      *val = false;
+    if (match.val->is_bool()) {
+      *match.val = false;
     }
   };
 
   auto expected = ValidJson(R"({"a":[42],"inner":{"a":{"bool":false,"c":42}}})");
-  MutatePath(path, cb2, &json);
+  matches = FindMatches(path, &json);
+  MutateInnerFirst(&matches, cb2);
 
   ASSERT_EQ(expected, json);
 }
@@ -451,19 +453,80 @@ TEST_F(JsonPathTest, MutateRecursiveDescentKey) {
   JsonType json = ValidJson(R"({"data":{"value":10,"subdata":{"value":20}}})");
   JsonType replacement = ValidJson(R"({"value": 30})");
 
-  auto cb = [&](optional<string_view> key, JsonType* val) {
-    if (key && key.value() == "value" && (val->is_int64() || val->is_double())) {
-      *val = replacement;
-    }
-  };
+  auto cb = [&](const PathMatch& match) { *match.val = replacement; };
 
-  unsigned reported_matches = MutatePath(path, cb, &json);
+  PathMatches matches = FindMatches(path, &json);
+  EXPECT_EQ(2, matches.size());
+  MutateInnerFirst(&matches, cb);
 
   JsonType expected =
       ValidJson(R"({"data":{"subdata":{"value":{"value":30}},"value":{"value":30}}})");
 
   EXPECT_EQ(expected, json);
-  EXPECT_EQ(0, reported_matches);
+}
+
+TEST_F(JsonPathTest, MutateNestedMatches) {
+  // Matches the middle array once and the innermost one twice.
+  ASSERT_EQ(0, Parse("$..a..a"));
+  Path path = driver_.TakePath();
+
+  JsonType json = ValidJson(R"({"a":[{"a":[{"a":[]}]}]})");
+  PathMatches matches = FindMatches(path, &json);
+
+  // Growing the middle array moves the innermost one, so it must be the last to change.
+  vector<uint32_t> order;
+  MutateInnerFirst(&matches, [&](const PathMatch& match) {
+    order.push_back(match.pos);
+    match.val->push_back(match.pos);
+  });
+
+  EXPECT_THAT(order, ElementsAre(1, 2, 0));
+  EXPECT_EQ(ValidJson(R"({"a":[{"a":[{"a":[1,2]},0]}]})"), json);
+}
+
+TEST_F(JsonPathTest, MutateOuterFirst) {
+  ASSERT_EQ(0, Parse("$..a"));
+  Path path = driver_.TakePath();
+
+  JsonType json = ValidJson(R"({"a":{"a":0,"b":"a string that is long enough to be allocated"}})");
+  PathMatches matches = FindMatches(path, &json);
+  ASSERT_EQ(2, matches.size());
+
+  // The parent operator of the other engine can list a nested match first.
+  swap(matches[0], matches[1]);
+
+  size_t used = m_.used();
+  unsigned changes = 0;
+  MutateOuterFirst(&matches, [&](JsonType* val) {
+    // The value can be large, so it must not be copied to find the nested match again.
+    EXPECT_EQ(used, m_.used());
+    *val = 0;
+    ++changes;
+  });
+
+  EXPECT_EQ(1, changes);
+  EXPECT_EQ(ValidJson(R"({"a":0})"), json);
+}
+
+TEST_F(JsonPathTest, MutateInPlace) {
+  JsonType json = ValidJson(R"({"a":[[1],[],[2,3],4],"b":5})");
+
+  vector<size_t> counts;
+  auto add_ten = [&](absl::Span<JsonType> vals) {
+    counts.push_back(vals.size());
+    for (JsonType& val : vals)
+      val = to_int(val) + 10;
+  };
+
+  ASSERT_EQ(0, Parse("$.a[*].*"));
+  EXPECT_TRUE(TryMutateInPlace(driver_.TakePath(), &json, add_ten));
+  EXPECT_THAT(counts, ElementsAre(1, 2));
+
+  // This path can match one value inside another, so nothing is changed.
+  ASSERT_EQ(0, Parse("$..b"));
+  EXPECT_FALSE(TryMutateInPlace(driver_.TakePath(), &json, add_ten));
+
+  EXPECT_EQ(ValidJson(R"({"a":[[11],[],[12,13],4],"b":5})"), json);
 }
 
 TEST_F(JsonPathTest, SubRange) {
