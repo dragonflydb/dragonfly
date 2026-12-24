@@ -343,8 +343,58 @@ TEST_F(TieredStorageTest, IntStrings) {
   ExpectConditionWithinTimeout([this] { return GetMetrics().tiered_stats.total_stashes == 1; });
 }
 
+TEST_F(PureDiskTSTest, ColdStringPromotionPolicy) {
+  const string value(65549, '\x81');
+  for (auto key : {"repeat", "fresh", "write"}) {
+    ASSERT_EQ(Run({"SET", key, value}), "OK");
+  }
+  ExpectConditionWithinTimeout([this] { return GetMetrics().db_stats[0].tiered_entries == 3; });
+
+  // Keep promoted values resident so the next read can verify the absence of disk I/O.
+  ASSERT_EQ(Run({"CONFIG", "SET", "tiered_offload_threshold", "0"}), "OK");
+  constexpr auto policy = "tiered_promotion_policy";
+  EXPECT_THAT(Run({"CONFIG", "GET", policy}).GetVec(), ElementsAre(policy, "second_hit"));
+  ASSERT_EQ(Run({"CONFIG", "SET", policy, "never"}), "OK");
+  EXPECT_THAT(Run({"CONFIG", "SET", policy, "invalid"}), ErrArg("CONFIG SET failed"));
+  EXPECT_THAT(Run({"CONFIG", "GET", policy}).GetVec(), ElementsAre(policy, "never"));
+
+  auto stats = [this] { return GetMetrics().tiered_stats; };
+  EXPECT_EQ(Run({"GET", "repeat"}), value);
+  EXPECT_THAT(Run({"MGET", "repeat"}), RespElementsAre(value));
+  EXPECT_EQ(stats().total_fetches, 2u);
+  EXPECT_EQ(stats().total_uploads, 0u);
+
+  // Neither a metadata lookup nor reads under never count as the first hit.
+  ASSERT_EQ(Run({"CONFIG", "SET", policy, "second_hit"}), "OK");
+  EXPECT_EQ(Run({"STRLEN", "repeat"}), value.size());
+  EXPECT_EQ(Run({"GET", "repeat"}), value);
+  EXPECT_EQ(stats().total_fetches, 3u);
+  EXPECT_EQ(stats().total_uploads, 0u);
+
+  // Switching policies preserves the existing touch.
+  ASSERT_EQ(Run({"CONFIG", "SET", policy, "never"}), "OK");
+  EXPECT_EQ(Run({"GET", "repeat"}), value);
+  EXPECT_EQ(stats().total_uploads, 0u);
+  ASSERT_EQ(Run({"CONFIG", "SET", policy, "second_hit"}), "OK");
+  EXPECT_THAT(Run({"MGET", "repeat"}), RespElementsAre(value));
+  EXPECT_EQ(stats().total_uploads, 1u);
+
+  ASSERT_EQ(Run({"CONFIG", "SET", policy, "first_hit"}), "OK");
+  EXPECT_EQ(Run({"GET", "fresh"}), value);
+  EXPECT_EQ(stats().total_uploads, 2u);
+  EXPECT_THAT(Run({"MGET", "fresh", "repeat"}), RespElementsAre(value, value));
+  EXPECT_EQ(stats().total_fetches, 6u);
+
+  // Modified values must return to RAM even when read promotion is disabled.
+  ASSERT_EQ(Run({"CONFIG", "SET", policy, "never"}), "OK");
+  EXPECT_EQ(Run({"APPEND", "write", "!"}), value.size() + 1);
+  EXPECT_EQ(Run({"GET", "write"}), value + "!");
+  EXPECT_EQ(stats().total_uploads, 3u);
+}
+
 TEST_F(PureDiskTSTest, BorrowLargeStringReplies) {
   DisableUploads();
+  ASSERT_EQ(Run({"CONFIG", "SET", "tiered_promotion_policy", "first_hit"}), "OK");
   const string raw(128 * 1024 + 13, '\x81');
   const string packed(65539, 'a');
   ASSERT_EQ(Run({"SET", "raw", raw}), "OK");
@@ -363,6 +413,7 @@ TEST_F(PureDiskTSTest, BorrowLargeStringReplies) {
   // The duplicate key shares one disk read, but each reply holds its own pin.
   auto after = GetMetrics();
   EXPECT_EQ(after.tiered_stats.total_fetches, before.tiered_stats.total_fetches + 3);
+  EXPECT_EQ(after.tiered_stats.total_uploads, before.tiered_stats.total_uploads);
   EXPECT_EQ(after.facade_stats.reply_stats.borrowed_string_sent_cnt,
             before.facade_stats.reply_stats.borrowed_string_sent_cnt + 4);
 

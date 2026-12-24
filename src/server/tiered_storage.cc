@@ -6,6 +6,7 @@
 
 #include <mimalloc.h>
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -38,6 +39,27 @@ extern "C" {
 #include "redis/listpack.h"
 }
 
+namespace dfly::tiering {
+
+constexpr std::array<std::string_view, 3> kPolicyNames{"first_hit", "second_hit", "never"};
+
+bool AbslParseFlag(std::string_view in, PromotionPolicy* policy, std::string* err) {
+  for (size_t i = 0; i < kPolicyNames.size(); ++i) {
+    if (in == kPolicyNames[i]) {
+      *policy = static_cast<PromotionPolicy>(i);
+      return true;
+    }
+  }
+  *err = "Expected first_hit, second_hit or never";
+  return false;
+}
+
+std::string AbslUnparseFlag(PromotionPolicy policy) {
+  return std::string(kPolicyNames[static_cast<size_t>(policy)]);
+}
+
+}  // namespace dfly::tiering
+
 using namespace facade;
 
 constexpr size_t kMinOffloadSize = 64;
@@ -65,6 +87,10 @@ ABSL_FLAG(strings::MemoryBytesFlag, tiered_max_pending_bytes, 256_KB,
 
 ABSL_FLAG(float, tiered_offload_threshold, 0.5,
           "Ratio of free memory (free/max memory) below which offloading starts");
+
+ABSL_FLAG(dfly::tiering::PromotionPolicy, tiered_promotion_policy,
+          dfly::tiering::PromotionPolicy::kSecondHit,
+          "Promote cold strings to RAM on read (first_hit, second_hit or never).");
 
 ABSL_FLAG(float, tiered_upload_threshold, 0.1,
           "Ratio of free memory (free/max memory) below which uploading stops");
@@ -403,26 +429,20 @@ bool TieredStorage::ShardOpManager::NotifyFetched(const OwnedEntryId& id,
 
   tiering::Decoder::UploadMetrics metrics = decoder->GetMetrics();
 
-  // We must upload the value if it was modified or the caller forces it
-  bool should_upload = metrics.modified || options.force_upload;
+  const bool required = metrics.modified || options.force_upload;
 
-  // Snapshotting casuses reads that are not from clients, so ignore request to upload
-  // List tiering uploads on it own rules from the ends
-  const bool upload_disabled =
-      SliceSnapshot::IsSnaphotInProgress() && !std::holds_alternative<tiering::ListNodeId>(id);
-
-  // Give way for upload by reducing cooled queue if needed
-  constexpr size_t kUploadReclaimMargin = 1_MB;
-  int64_t needed = int64_t(metrics.estimated_mem_usage);
-  if (ts_->UploadBudget() <= needed)
-    RetireColdEntries(needed + kUploadReclaimMargin);
-
-  should_upload |= !upload_disabled && ts_->UploadBudget() > needed;
-
-  if (!should_upload)
-    return false;
+  // Only reclaim cool entries when this read can actually trigger an upload.
+  auto can_upload = [&] {
+    constexpr size_t kUploadReclaimMargin = 1_MB;
+    int64_t needed = int64_t(metrics.estimated_mem_usage);
+    if (ts_->UploadBudget() <= needed)
+      RetireColdEntries(needed + kUploadReclaimMargin);
+    return required || ts_->UploadBudget() > needed;
+  };
 
   if (const auto* key = std::get_if<tiering::ListNodeId>(&id); key) {
+    if (!can_upload())
+      return false;
     DbIndex db_id = std::get<0>(*key);
     QList* ql = reinterpret_cast<QList*>(std::get<1>(*key));
     QList::Node* node = reinterpret_cast<QList::Node*>(std::get<2>(*key));
@@ -434,16 +454,38 @@ bool TieredStorage::ShardOpManager::NotifyFetched(const OwnedEntryId& id,
 
   if (const auto* key = std::get_if<tiering::DbKeyId>(&id); key) {
     auto* pv = Find(key->first, key->second);
-    if (pv && pv->IsExternal() && segment == pv->GetExternalSlice()) {
-      if (metrics.modified || pv->WasTouched() || options.force_upload) {
-        ++stats_.total_uploads;
-        WithAtomicScope(pv->ObjType(), [&] { decoder->Upload(pv); });
-        AccountTieredUpload(*pv, segment.length, key->second, db_slice_.GetDBTable(key->first));
-        return true;
+    if (!pv || !pv->IsExternal() || segment != pv->GetExternalSlice())
+      return false;
+
+    // A write or explicit restore must publish its result even under the never policy.
+    if (!required) {
+      if (SliceSnapshot::IsSnaphotInProgress())
+        return false;
+
+      if (!options.repack) {
+        using tiering::PromotionPolicy;
+        const auto policy = pv->ObjType() == OBJ_STRING ? ts_->config_.promotion_policy
+                                                        : PromotionPolicy::kSecondHit;
+        if (policy == PromotionPolicy::kNever)
+          return false;
+        if (policy == PromotionPolicy::kSecondHit && !pv->WasTouched()) {
+          pv->SetTouched(true);
+          return false;
+        }
       }
-      pv->SetTouched(true);
+    }
+
+    if (!can_upload()) {
+      // Remember a first hit blocked by memory pressure across later policy changes.
+      if (!options.repack && pv->ObjType() == OBJ_STRING)
+        pv->SetTouched(true);
       return false;
     }
+
+    ++stats_.total_uploads;
+    WithAtomicScope(pv->ObjType(), [&] { decoder->Upload(pv); });
+    AccountTieredUpload(*pv, segment.length, key->second, db_slice_.GetDBTable(key->first));
+    return true;
   }
 
   LOG(DFATAL) << "Internal error, should not reach this";
@@ -732,6 +774,7 @@ void TieredStorage::UpdateFromFlags() {
       .max_pending_bytes = absl::GetFlag(FLAGS_tiered_max_pending_bytes),
       .offload_threshold = absl::GetFlag(FLAGS_tiered_offload_threshold),
       .upload_threshold = absl::GetFlag(FLAGS_tiered_upload_threshold),
+      .promotion_policy = absl::GetFlag(FLAGS_tiered_promotion_policy),
       .experimental_hash_offload = absl::GetFlag(FLAGS_tiered_experimental_hash_support),
       .experimental_list_offload = absl::GetFlag(FLAGS_tiered_experimental_list_support),
       .repack_scan_budget_us = absl::GetFlag(FLAGS_tiered_repack_scan_budget_us),
@@ -749,14 +792,14 @@ void TieredStorage::UpdateFromFlags() {
 }
 
 std::vector<std::string> TieredStorage::GetMutableFlagNames() {
-  return base::GetFlagNames(FLAGS_tiered_min_value_size, FLAGS_tiered_experimental_cooling,
-                            FLAGS_tiered_max_pending_bytes, FLAGS_tiered_offload_threshold,
-                            FLAGS_tiered_upload_threshold, FLAGS_tiered_experimental_hash_support,
-                            FLAGS_tiered_experimental_list_support,
-                            FLAGS_tiered_repack_scan_budget_us, FLAGS_tiered_repack_max_reads,
-                            FLAGS_tiered_repack_acceptable_waste,
-                            FLAGS_tiered_min_ttl_to_offload_ms, FLAGS_tiered_offload_scan_budget_us,
-                            FLAGS_tiered_defrag_scan_budget_us, FLAGS_tiered_max_pending_defrags);
+  return base::GetFlagNames(
+      FLAGS_tiered_min_value_size, FLAGS_tiered_experimental_cooling,
+      FLAGS_tiered_max_pending_bytes, FLAGS_tiered_offload_threshold, FLAGS_tiered_upload_threshold,
+      FLAGS_tiered_promotion_policy, FLAGS_tiered_experimental_hash_support,
+      FLAGS_tiered_experimental_list_support, FLAGS_tiered_repack_scan_budget_us,
+      FLAGS_tiered_repack_max_reads, FLAGS_tiered_repack_acceptable_waste,
+      FLAGS_tiered_min_ttl_to_offload_ms, FLAGS_tiered_offload_scan_budget_us,
+      FLAGS_tiered_defrag_scan_budget_us, FLAGS_tiered_max_pending_defrags);
 }
 
 bool TieredStorage::ShouldOffload() const {
@@ -960,11 +1003,10 @@ void TieredStorage::RunRepackScan(DbIndex dbid) {
       if (op_manager_->HasModificationPending(segment))
         continue;
 
-      pv.SetTouched(true);
       string_view key = it->first.GetSlice(&scratch);
       Read(
           tiering::KeyRef{dbid, key}, segment, tiering::StringDecoder{pv},
-          [](io::Result<tiering::StringDecoder*>) {}, tiering::ReadOptions{.read_only = true});
+          [](io::Result<tiering::StringDecoder*>) {}, tiering::ReadOptions{.repack = true});
     }
     issued_reads += pages.size();
   };

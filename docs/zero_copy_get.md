@@ -38,6 +38,22 @@ Later readers get the modified value. Reads that join a pooled operation also ta
 MGET keeps results in their shard slots until all callbacks finish and discards completions
 from superseded transaction attempts.
 
+### Promotion to RAM
+
+Use `--tiered_promotion_policy` at startup or `CONFIG SET tiered_promotion_policy never`
+at runtime to control which cold string reads can bring a value back into RAM.
+
+| Policy | Behavior |
+| --- | --- |
+| `second_hit` (default) | Mark the first disk fetch and promote on a later fetch. |
+| `first_hit` | Try to promote on every disk fetch, including the first. |
+| `never` | Serve the read from SSD without marking the value or promoting it. |
+
+GET and MGET share this policy. Coalesced requests count as one disk fetch. STRLEN does
+not fetch the payload. Changing the policy preserves existing marks. Promotion still
+requires enough RAM above `tiered_upload_threshold` and pauses during snapshots.
+Writes, explicit restores and background bin maintenance use their own upload rules.
+
 ## Threading model
 
 Dragonfly's shared-nothing design pins each shard to a single proactor
