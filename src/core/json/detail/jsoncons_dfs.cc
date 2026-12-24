@@ -77,22 +77,16 @@ Dfs Dfs::Traverse(absl::Span<const PathSegment> path, const JsonType& root, cons
   return dfs;
 }
 
-Dfs Dfs::Mutate(absl::Span<const PathSegment> path, const MutateCallback& callback,
-                JsonType* json) {
+void Dfs::VisitMatches(absl::Span<const PathSegment> path, JsonType* json, MatchCb cb) {
   DCHECK(!path.empty());
 
-  Dfs dfs;
-
   if (path.size() == 1) {
-    dfs.MutateStep(path[0], callback, json);
-    return dfs;
+    MatchStep(path[0], 1, json, cb);
+    return;
   }
 
-  // Use vector to maintain order
-  std::vector<JsonType*> nodes_to_mutate;
-
   using Item = detail::JsonconsDfsItem<false>;
-  vector<Item> stack;
+  absl::InlinedVector<Item, 8> stack;
   stack.emplace_back(json);
 
   do {
@@ -109,37 +103,19 @@ Dfs Dfs::Mutate(absl::Span<const PathSegment> path, const MutateCallback& callba
       if (IsRecursive(next->type())) {
         unsigned next_seg_id = res->second;
 
+        // DESCENT starts with the node itself, which stays on the same level.
+        unsigned level = stack.back().level() + (next == stack.back().obj_ptr() ? 0 : 1);
+
         if (next_seg_id + 1 < path.size()) {
-          stack.emplace_back(next, next_seg_id);
+          stack.emplace_back(next, next_seg_id, level);
         } else {
-          // Terminal step: collect node for mutation
-          nodes_to_mutate.push_back(next);
+          MatchStep(path[next_seg_id], level + 1, next, cb);
         }
       }
     } else {
-      // If Advance failed (e.g., MISMATCH or OUT_OF_BOUNDS), the current node itself
-      // might still be a terminal match because of the previous DESCENT segment.
-      // Instead of mutating immediately (which could break ordering guarantees),
-      // collect the node and defer mutation until after traversal.
-      if (!res && segment_index > 0 && path[segment_index - 1].type() == SegmentType::DESCENT &&
-          stack.back().get_segment_step() == 0) {
-        if (segment_index + 1 == path.size()) {
-          // Terminal node discovered via DESCENT – store for later processing.
-          nodes_to_mutate.push_back(stack.back().obj_ptr());
-        }
-      }
       stack.pop_back();
     }
   } while (!stack.empty());
-
-  // Apply mutations after DFS traversal is complete
-  const PathSegment& terminal_segment = path.back();
-
-  for (auto it = nodes_to_mutate.begin(); it != nodes_to_mutate.end(); ++it) {
-    dfs.MutateStep(terminal_segment, callback, *it);
-  }
-
-  return dfs;
 }
 
 Dfs Dfs::Delete(absl::Span<const PathSegment> path, JsonType* json) {
@@ -233,7 +209,7 @@ auto Dfs::PerformStep(const PathSegment& segment, const JsonType& node, const Cb
   return {};
 }
 
-auto Dfs::MutateStep(const PathSegment& segment, const MutateCallback& cb, JsonType* node)
+auto Dfs::MatchStep(const PathSegment& segment, unsigned level, JsonType* node, MatchCb cb)
     -> nonstd::expected<void, MatchStatus> {
   switch (segment.type()) {
     case SegmentType::IDENTIFIER: {
@@ -242,7 +218,7 @@ auto Dfs::MutateStep(const PathSegment& segment, const MutateCallback& cb, JsonT
 
       auto it = node->find(segment.identifier());
       if (it != node->object_range().end()) {
-        cb(it->key(), &it->value());
+        cb({&it->value(), 1}, level);
       }
     } break;
     case SegmentType::INDEX: {
@@ -252,28 +228,17 @@ auto Dfs::MutateStep(const PathSegment& segment, const MutateCallback& cb, JsonT
       if (index.Empty()) {
         return make_unexpected(OUT_OF_BOUNDS);
       }
-
-      while (index.first <= index.second) {
-        auto it = node->array_range().begin() + index.first;
-        cb(nullopt, &*it);
-        ++index.first;
-      }
+      cb({&node->at(index.first), size_t(index.second - index.first + 1)}, level);
     } break;
 
     case SegmentType::DESCENT:
     case SegmentType::WILDCARD: {
       if (node->is_object()) {
-        auto it = node->object_range().begin();
-        while (it != node->object_range().end()) {
-          cb(it->key(), &it->value());
-          ++it;
+        for (auto& k_v : node->object_range()) {
+          cb({&k_v.value(), 1}, level);
         }
-      } else if (node->is_array()) {
-        auto it = node->array_range().begin();
-        while (it != node->array_range().end()) {
-          cb(nullopt, &*it);
-          ++it;
-        }
+      } else if (node->is_array() && !node->empty()) {
+        cb({&node->at(0), node->size()}, level);
       }
     } break;
     case SegmentType::FUNCTION:

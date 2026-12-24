@@ -32,7 +32,8 @@ template <bool IsConst> class JsonconsDfsItem {
   using DepthState = std::pair<Ptr, unsigned>;  // object, segment_idx pair
   using AdvanceResult = nonstd::expected<DepthState, MatchStatus>;
 
-  JsonconsDfsItem(Ptr o, unsigned idx = 0) : depth_state_(o, idx) {
+  JsonconsDfsItem(Ptr o, unsigned idx = 0, unsigned level = 0)
+      : level_(level), depth_state_(o, idx) {
   }
 
   // Returns the next object to traverse
@@ -49,6 +50,11 @@ template <bool IsConst> class JsonconsDfsItem {
 
   unsigned get_segment_step() const {
     return segment_step_;
+  }
+
+  // Nesting depth of the object, the root is at 0.
+  unsigned level() const {
+    return level_;
   }
 
  private:
@@ -96,6 +102,7 @@ template <bool IsConst> class JsonconsDfsItem {
 
   // For most operations we advance the path segment by 1 when we descent into the children.
   unsigned segment_step_ = 1;
+  unsigned level_;
 
   DepthState depth_state_;
   std::variant<std::monostate, ObjIterator, std::pair<ArrayIterator, ArrayIterator>> state_;
@@ -112,8 +119,12 @@ class Dfs {
 
   // TODO: for some operations we need to know the type of mismatches.
   static Dfs Traverse(absl::Span<const PathSegment> path, const JsonType& json, const Cb& callback);
-  static Dfs Mutate(absl::Span<const PathSegment> path, const MutateCallback& callback,
-                    JsonType* json);
+
+  // Receives the matches that lie next to each other in one container and their nesting depth.
+  using MatchCb = absl::FunctionRef<void(absl::Span<JsonType>, uint32_t)>;
+
+  // Calls `cb` for all the matches in document order.
+  static void VisitMatches(absl::Span<const PathSegment> path, JsonType* json, MatchCb cb);
 
   // Simplified deletion without callback - more efficient for deletion operations
   static Dfs Delete(absl::Span<const PathSegment> path, JsonType* json);
@@ -128,8 +139,9 @@ class Dfs {
   nonstd::expected<void, MatchStatus> PerformStep(const PathSegment& segment, const JsonType& node,
                                                   const Cb& callback);
 
-  nonstd::expected<void, MatchStatus> MutateStep(const PathSegment& segment,
-                                                 const MutateCallback& cb, JsonType* node);
+  // Calls `cb` for the children of the node that match the segment.
+  static nonstd::expected<void, MatchStatus> MatchStep(const PathSegment& segment, unsigned level,
+                                                       JsonType* node, MatchCb cb);
 
   nonstd::expected<void, MatchStatus> DeleteStep(const PathSegment& segment, JsonType* node);
 
