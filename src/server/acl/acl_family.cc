@@ -357,6 +357,13 @@ void AclFamily::StreamUpdatesToConnections(
 
     auto* cntx = static_cast<ConnectionContext*>(connection->cntx());
     if (const User* user = find_user(cntx->authed_username)) {
+      // ACL LOAD has a sequence of evict->stream->evict, so deny the just evicted connections here
+      // which are closing, otherwise they would restore their credentials below.
+      if (cntx->conn_closing) {
+        cntx->SetAclCredentials({});
+        return;
+      }
+
       cntx->SetAclCredentials({.acl_commands = user->AclCommands(),
                                .keys = user->Keys(),
                                .pub_sub = user->PubSub(),
@@ -377,8 +384,11 @@ void AclFamily::EvictConnections(absl::FunctionRef<bool(const ConnectionContext&
     auto collect = [&](unsigned, util::Connection* conn) {
       auto* connection = static_cast<facade::Connection*>(conn);
       auto* cntx = static_cast<ConnectionContext*>(connection->cntx());
-      if (cntx && pred(*cntx))
+      if (cntx && pred(*cntx)) {
+        // Shutting down the socket can leave parsed commands waiting to run.
+        cntx->SetAclCredentials({});
         connections.push_back(connection->Borrow());
+      }
     };
     for (auto* listener : listeners_)
       listener->TraverseConnectionsOnThread(collect, UINT32_MAX, nullptr);
@@ -419,7 +429,7 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   auto& update = get<User::UpdateRequest>(req);
   const bool namespace_changed = exists && update.ns && *update.ns != it->second.Namespace();
-  const bool reset_channels = update.reset_channels;
+  const bool reset_channels = rng::any_of(update.pub_sub, &User::UpdatePubSub::reset_channels);
   const User& user = UpsertUser(username, std::move(update), &reg.registry);
 
   // Reply first because the connection might get evicted.
@@ -427,14 +437,15 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!exists)
     return;
 
-  // Namespace is set during auth step, it cannot be updated by StreamUpdatesToConnections, so evict
-  // connections for old namespaces if any.
-  if (namespace_changed || reset_channels)
+  // AUTH binds the namespace. Never grant the new namespace's permissions in the old one.
+  const bool need_eviction_for_channels = reset_channels && !user.PubSub().all_channels;
+  if (namespace_changed || need_eviction_for_channels) {
     EvictConnections(
         [username](const ConnectionContext& cntx) { return cntx.authed_username == username; });
-  else
-    StreamUpdatesToConnections(
-        [&](string_view name) { return name == username ? &user : nullptr; });
+    return;
+  }
+
+  StreamUpdatesToConnections([&](string_view name) { return name == username ? &user : nullptr; });
 }
 
 void AclFamily::DelUser(CmdArgParser parser, CommandContext* cmd_cntx) {
@@ -870,7 +881,6 @@ variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(facade::Pars
       }
 
       req.all_channels = channel->all_channels;
-      req.reset_channels = channel->reset_channels;
       req.pub_sub.push_back(std::move(*channel));
       continue;
     }

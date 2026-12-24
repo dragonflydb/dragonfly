@@ -72,7 +72,6 @@ class User final {
 
     // pub/sub
     std::vector<UpdatePubSub> pub_sub;
-    bool reset_channels{false};
     bool all_channels{false};
 
     // TODO allow reset all
