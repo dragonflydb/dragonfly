@@ -305,6 +305,10 @@ bool RedisTranslator::HasError() {
 
 constexpr const char kErrHandlerKey[] = "__dfly_err_handler";
 
+// The registry key of a function that returns a closure whose only upvalue, a new variable, holds
+// the argument.
+constexpr const char kNewUpvalueKey[] = "__dfly_new_upvalue";
+
 void RunSafe(lua_State* lua, string_view buf, const char* name) {
   CHECK_EQ(0, luaL_loadbuffer(lua, buf.data(), buf.size(), name));
   int err = lua_pcall(lua, 0, 0, 0);
@@ -450,6 +454,12 @@ void InitLua(lua_State* lua) {
     CHECK_EQ(0, luaL_loadbuffer(lua, errh_func, sizeof(errh_func) - 1, "@err_handler_def"));
     CHECK_EQ(0, lua_pcall(lua, 0, 1, 0));
     lua_setfield(lua, LUA_REGISTRYINDEX, kErrHandlerKey);
+  }
+
+  {
+    constexpr string_view kNewUpvalue = "local value = ...; return function() return value end";
+    CHECK_EQ(0, luaL_loadbuffer(lua, kNewUpvalue.data(), kNewUpvalue.size(), "@new_upvalue_def"));
+    lua_setfield(lua, LUA_REGISTRYINDEX, kNewUpvalueKey);
   }
 
   {
@@ -838,7 +848,7 @@ auto Interpreter::AddFunction(string_view sha, string_view body, string* result)
   memcpy(funcname + 2, sha.data(), sha.size());
   funcname[42] = '\0';
 
-  int type = lua_getglobal(lua_, funcname);
+  int type = lua_getfield(lua_, LUA_REGISTRYINDEX, funcname);
   lua_pop(lua_, 1);
 
   if (type == LUA_TNIL && !AddInternal(funcname, body, result))
@@ -859,7 +869,7 @@ bool Interpreter::Exists(string_view sha) const {
   fname[42] = '\0';
   memcpy(fname + 2, sha.data(), 40);
 
-  int type = lua_getglobal(lua_, fname);
+  int type = lua_getfield(lua_, LUA_REGISTRYINDEX, fname);
   lua_pop(lua_, 1);
 
   return type == LUA_TFUNCTION;
@@ -894,14 +904,23 @@ auto Interpreter::RunFunction(string_view sha, std::string* error) -> RunResult 
   memcpy(fname + 2, sha.data(), 40);
   fname[42] = '\0';
 
-  int type = lua_getglobal(lua_, fname);
+  int type = lua_getfield(lua_, LUA_REGISTRYINDEX, fname);
   if (type != LUA_TFUNCTION) {
     lua_pop(lua_, 2);
 
     return NOT_EXISTS;
   }
 
-  // At this point lua stack has 2 globals.
+  // Give each run its own _ENV, the only upvalue of the function, and set it to the globals. The
+  // function would keep an _ENV that an earlier run assigned, and closures of that run, such as
+  // finalizers, can still assign theirs.
+  lua_getfield(lua_, LUA_REGISTRYINDEX, kNewUpvalueKey);
+  lua_pushglobaltable(lua_);
+  lua_call(lua_, 1, 1);
+  lua_upvaluejoin(lua_, -2, 1, -1, 1);
+  lua_pop(lua_, 1);
+
+  // At this point the stack holds the error handler and the function.
 
   aborted_ = false;
   if (abort_check_)
@@ -1175,7 +1194,8 @@ bool Interpreter::AddInternal(const char* f_id, string_view body, string* error)
     return false;
   }
 
-  SetGlobalUnprotected(lua_, f_id);
+  // Keep the function in the registry, so that scripts can not call each other.
+  lua_setfield(lua_, LUA_REGISTRYINDEX, f_id);
   return true;
 }
 
