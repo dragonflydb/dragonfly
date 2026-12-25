@@ -144,6 +144,10 @@ TEST_F(CmsFamilyTest, Merge) {
   resp = Run("cms.merge noexist 1 A");
   EXPECT_THAT(resp, ErrArg("CMS: key does not exist"));
 
+  Run({"set", "wrong_type_dest", "foo"});
+  resp = Run("cms.merge wrong_type_dest 1 A");
+  EXPECT_THAT(resp, ErrArg("WRONGTYPE"));
+
   resp = Run("cms.merge C 0 A");
   EXPECT_THAT(resp, ErrArg("CMS: wrong number of keys"));
 
