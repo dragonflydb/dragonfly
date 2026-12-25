@@ -813,12 +813,22 @@ TEST_F(StreamFamilyTest, XReadGroupBlockWakeOnInvalidatedStream) {
 
     RespExpr resp;
     auto reader = pp_->at(1)->LaunchFiber(Launch::dispatch, [&] {
-      resp = Run({"XREADGROUP", "GROUP", "group", "alice", "BLOCK", "200", "STREAMS", key, ">"});
+      resp = Run({"XREADGROUP", "GROUP", "group", "alice", "BLOCK", "0", "STREAMS", key, ">"});
     });
     ASSERT_TRUE(WaitUntilCondition([&] { return IsConnBlocked("IO1"); }, 500ms));
 
     Run(absl::Span<const string>(tc.invalidate));
+
+    // Bound the wait here and not with a BLOCK timeout: a host stall longer than the timeout
+    // expires the reader before the command above runs, which looks like a lost wake.
+    bool woken = WaitUntilCondition([&] { return !IsConnBlocked("IO1"); }, 2000ms);
+    if (!woken) {
+      // Release the reader so that the test fails cleanly instead of hanging on Join().
+      Run({"DEL", key});
+      Run({"XADD", key, "1-0", "k", "v"});
+    }
     reader.Join();
+    ASSERT_TRUE(woken) << "XREADGROUP stayed blocked although its stream was invalidated";
     EXPECT_THAT(resp, ErrArg(tc.error));
   }
 }
