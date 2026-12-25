@@ -151,6 +151,21 @@ Consider issuing a `Read` request for a key (e.g., during `GET`). This triggers 
 
 These problems do not exist for `Stash` operations because they write to newly allocated pages that no other actor references yet.
 
+#### Monitoring backing file growth
+
+`INFO TIERED` and the Prometheus counter `dragonfly_tiered_overload` distinguish two reasons a backing file did not grow:
+
+| `INFO TIERED` | Prometheus `type` | What happened |
+|---|---|---|
+| `tiered_total_grow_limit_hits` | `grow limit hits` | The requested growth would reach or exceed the shard's share of `tiered_max_file_size`. No I/O was submitted. |
+| `tiered_total_failed_grows` | `failed grows` | The operating system rejected an asynchronous `fallocate` request. |
+
+Switch capacity alerts from `failed grows` to `grow limit hits`. A limit hit can occur before the file fills up: Dragonfly requests space in advance, and different size classes may need separate 256 MiB segments.
+
+Once the smallest growth request would hit the limit, Dragonfly stops speculative growth. After an allocation miss at that point, it suppresses repeated growth requests for 100 ms or until space is freed. Several allocation misses can therefore count as one limit hit.
+
+Background scans continue as long as at least one 4 KiB block could fit. A miss for one size class does not delay other values or databases on the shard. When the file is full, scans resume as soon as a block is freed.
+
 ## API->Ops translation table
 
 Those that require I/O are colored in **bold**.

@@ -976,7 +976,7 @@ class FullDiskTSTest : public TieredStorageTest {
 TEST_F(FullDiskTSTest, SmallBinStashFailure) {
   const string big_value = BuildString(4_MB);
   int num_big = 0;
-  while (GetMetrics().tiered_stats.total_failed_grows == 0) {
+  while (GetMetrics().tiered_stats.total_grow_limit_hits == 0) {
     ASSERT_LT(num_big, 100) << "disk never filled up";
     Run({"SET", absl::StrCat("big", num_big++), big_value});
   }
@@ -989,6 +989,7 @@ TEST_F(FullDiskTSTest, SmallBinStashFailure) {
 
   auto metrics = GetMetrics();
   EXPECT_GT(metrics.tiered_stats.total_cancels, cancels_before);
+  EXPECT_EQ(metrics.tiered_stats.total_failed_grows, 0u);
 
   // Free disk space and wait for background offloading to stash the small values.
   for (int i = 0; i < num_big; i++)
@@ -1004,18 +1005,82 @@ TEST_F(FullDiskTSTest, SmallBinStashFailure) {
 
 TEST_F(FullDiskTSTest, FileUtilization) {
   const string value = BuildString(64_KB);
-  for (int i = 0; GetMetrics().tiered_stats.total_failed_grows == 0; i++) {
+  for (int i = 0; GetMetrics().tiered_stats.total_grow_limit_hits == 0; i++) {
     ASSERT_LT(i, 10000) << "disk never filled up";
     Run({"SET", absl::StrCat("k", i), value});
   }
 
   // The 256MB file can't grow within the 300MB limit, so it's mostly full.
   EXPECT_GT(GetMetrics().tiered_stats.max_shard_file_utilization, 0.6);
+  EXPECT_EQ(GetMetrics().tiered_stats.total_failed_grows, 0u);
 
   string shards = Run({"DEBUG", "SHARDS"}).GetString();
   EXPECT_THAT(shards, HasSubstr("shard0_tiered_entries: "));
   EXPECT_THAT(shards, HasSubstr("max_tiered_used_bytes: "));
   EXPECT_THAT(shards, Not(HasSubstr("max_tiered_used_bytes: 0\n")));
+}
+
+TEST_F(FullDiskTSTest, FragmentedFileScansAllDbs) {
+  SetTestFlag("tiered_offload_scan_budget_us", "0");
+  UpdateFromFlags();
+
+  // The only segment now serves small blocks. A 128 KiB value needs another segment.
+  const string small(4_KB, '\xff');
+  Run({"SET", "seed", small});
+  ExpectConditionWithinTimeout([&] {
+    return pp_->at(0)->AwaitBrief([] {
+      auto* ts = EngineShard::tlocal()->tiered_storage();
+      return ts->ShouldOffload() && ts->GetStats().total_stashes == 1;
+    });
+  });
+
+  // APPEND leaves new values in RAM for the background scan.
+  constexpr unsigned kMisses = 8;
+  const string medium(128_KB, '\xff');
+  for (unsigned i = 0; i < kMisses; ++i)
+    Run({"APPEND", absl::StrCat("medium", i), medium});
+  Run({"APPEND", "small", small});
+  Run({"SELECT", "1"});
+  Run({"APPEND", "small", small});
+
+  // Give each DB time for a full pass and inspect the allocations in the same heartbeat.
+  SetTestFlag("tiered_offload_scan_budget_us", "100000");
+  auto stats = pp_->at(0)->AwaitBrief([] {
+    auto* ts = EngineShard::tlocal()->tiered_storage();
+    ts->UpdateFromFlags();
+    ts->Heartbeat();
+    return ts->GetStats();
+  });
+  EXPECT_EQ(stats.total_cancels, kMisses);
+  EXPECT_EQ(stats.total_grow_limit_hits, 1u);
+  EXPECT_EQ(stats.allocated_bytes, 3 * 4_KB);
+  ExpectConditionWithinTimeout([&] { return GetMetrics().db_stats[1].tiered_entries == 1; });
+  EXPECT_EQ(Run({"GET", "small"}), small);
+}
+
+TEST_F(FullDiskTSTest, ReuseSmallBlockAtLimit) {
+  constexpr size_t kBlockSize = 512_KB;
+  constexpr size_t kNum = 256_MB / kBlockSize;
+  const string value(kBlockSize, '\xff');  // Avoid ASCII packing so the file fills exactly.
+  for (size_t i = 0; i < kNum; ++i)
+    Run({"SET", absl::StrCat("k", i), value});
+
+  ExpectConditionWithinTimeout([&] { return GetMetrics().tiered_stats.total_stashes == kNum; });
+  auto full = GetMetrics().tiered_stats;
+  ASSERT_EQ(full.allocated_bytes, full.capacity_bytes);
+
+  // The write can't be stashed until a background scan reuses the one freed block.
+  Run({"SET", "next", value});
+  auto blocked = GetMetrics().tiered_stats;
+  ASSERT_GT(blocked.total_grow_limit_hits, full.total_grow_limit_hits);
+  Run({"DEL", "k0"});
+
+  ExpectConditionWithinTimeout([&] { return GetMetrics().tiered_stats.total_stashes == kNum + 1; });
+  auto stats = GetMetrics().tiered_stats;
+  EXPECT_EQ(stats.total_offloading_stashes, blocked.total_offloading_stashes + 1);
+  EXPECT_EQ(stats.total_grow_limit_hits, blocked.total_grow_limit_hits);
+  EXPECT_EQ(stats.allocated_bytes, full.capacity_bytes);
+  EXPECT_EQ(Run({"GET", "next"}), value);
 }
 
 TEST_F(TieredStorageTest, Expiry) {

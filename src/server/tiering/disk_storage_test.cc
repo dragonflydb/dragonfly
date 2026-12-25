@@ -6,12 +6,16 @@
 
 #include <memory>
 
+#include "absl/flags/reflection.h"
+#include "base/flags.h"
 #include "base/gtest.h"
 #include "base/logging.h"
 #include "server/tiering/common.h"
 #include "server/tiering/test_common.h"
 #include "util/fibers/fibers.h"
 #include "util/fibers/pool.h"
+
+ABSL_DECLARE_FLAG(bool, backing_file_direct);
 
 namespace dfly::tiering {
 
@@ -123,13 +127,58 @@ TEST_F(DiskStorageTest, ReUse) {
     Wait();
     EXPECT_EQ(segments_[0]->offset, 0u);
 
+    // A different size class needs a new segment, which would exceed the file limit.
+    auto expect_miss = [this] {
+      auto result = storage_->PrepareStash(128_KB);
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error(), errc::file_too_large);
+    };
+    expect_miss();
+    EXPECT_EQ(GetStats().grow_limit_hits, 1u);
+    EXPECT_EQ(GetStats().grow_failures, 0u);
+    EXPECT_TRUE(storage_->CanOffload());
+
+    // Only the repeated grow is suppressed. The original size class still fits.
+    expect_miss();
+    Stash(2, "another value");
+    Wait();
+    EXPECT_EQ(GetStats().grow_limit_hits, 1u);
+
+    // Foreground misses must retry after 100 ms even if no scan or free intervenes.
+    util::ThisFiber::SleepFor(110ms);
+    expect_miss();
+    expect_miss();
+    EXPECT_EQ(GetStats().grow_limit_hits, 2u);
+
     Delete(0);
+    EXPECT_TRUE(storage_->CanOffload());
 
     Stash(1, "value2");
     Wait();
     EXPECT_EQ(segments_[1]->offset, 0u);
 
     Close();
+  });
+}
+
+TEST_F(DiskStorageTest, GrowIoError) {
+  absl::FlagSaver saver;
+  absl::SetFlag(&FLAGS_backing_file_direct, false);
+  pp_->at(0)->Await([] {
+    // /dev/full rejects fallocate. Use a symlink since Close unlinks the backing path.
+    const char* path = "disk_storage_test_full";
+    filesystem::create_symlink("/dev/full", path);
+    DiskStorage storage(1024_MB);
+    ASSERT_FALSE(storage.Open(path));
+
+    auto result = storage.PrepareStash(512_MB);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), errc::operation_would_block);
+
+    // Close waits for the asynchronous grow to finish.
+    storage.Close();
+    EXPECT_EQ(storage.GetStats().grow_failures, 1u);
+    EXPECT_EQ(storage.GetStats().grow_limit_hits, 0u);
   });
 }
 
