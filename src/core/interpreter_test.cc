@@ -1293,6 +1293,58 @@ TEST_F(InterpreterTest, ErrorHandlerNotReplaceable) {
   EXPECT_THAT(error_, testing::HasSubstr("boom"));
 }
 
+// A script that assigns _ENV must not pass its keys to later runs.
+TEST_F(InterpreterTest, EnvironmentIsNotKept) {
+  const string_view kKeepKey = "if _ENV.rawget then _ENV = {key = KEYS[1]} end; return _ENV.key";
+  for (string_view key : {"first", "second"}) {
+    SetGlobalArray("KEYS", {key});
+    ASSERT_TRUE(Execute(kKeepKey)) << error_;
+    EXPECT_EQ(absl::StrCat("str(", key, ")"), ser_.res);
+    intptr_.ResetStack();
+  }
+
+  // Also after a run that failed.
+  const string_view kFail = "local fail = error; _ENV = {}; fail('boom')";
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_FALSE(Execute(kFail));
+    EXPECT_THAT(error_, testing::HasSubstr("boom"));
+    intptr_.ResetStack();
+  }
+}
+
+// Closures that outlive a run, such as finalizers, don't share the environment of later runs.
+TEST_F(InterpreterTest, EnvironmentIsNotShared) {
+  const string_view kScript = R"(
+    if KEYS[1] == 'first' then
+      collectgarbage('stop')
+      local key = KEYS[1]
+      setmetatable({}, {__gc = function() _ENV = {KEYS = {key}} end})
+    else
+      collectgarbage('collect')
+    end
+    return KEYS[1])";
+  for (string_view key : {"first", "second"}) {
+    SetGlobalArray("KEYS", {key});
+    ASSERT_TRUE(Execute(kScript)) << error_;
+    EXPECT_EQ(absl::StrCat("str(", key, ")"), ser_.res);
+    intptr_.ResetStack();
+  }
+}
+
+// Scripts can't call each other, which would run the callee in the environment of its last run.
+TEST_F(InterpreterTest, ScriptsAreNotGlobals) {
+  const string_view kKeepKey = "if _ENV.rawget then _ENV = {key = KEYS[1]} end; return _ENV.key";
+  SetGlobalArray("KEYS", {"first"});
+  ASSERT_TRUE(Execute(kKeepKey)) << error_;
+  intptr_.ResetStack();
+
+  SetGlobalArray("KEYS", {"second"});
+  auto sha_buf = Interpreter::FuncSha1(kKeepKey);
+  string_view sha{sha_buf.data(), sha_buf.size()};
+  EXPECT_FALSE(Execute(absl::StrCat("return f_", sha, "()"))) << ser_.res;
+  EXPECT_THAT(error_, testing::HasSubstr("nonexistent global variable"));
+}
+
 TEST_F(InterpreterTest, ClearedRedisFunc) {
   intptr_.SetRedisFunc([](auto ca) { ca.translator->OnStatus("OK"); });
   intptr_.ResetStack();
