@@ -78,6 +78,20 @@ RedisReplyBuilder* GetRedisReplyBuilder(CommandContext* cmd_cntx) {
   return static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
 }
 
+// Spaces and record delimiters cannot be represented inside a literal ACL-file operand.
+// Keep tabs, quotes and backslashes literal for compatibility with existing files.
+bool HasInvalidOperandBytes(string_view operand) {
+  return operand.find_first_of(string_view{" \n\r\0", 4}) != string_view::npos;
+}
+
+optional<ErrorReply> ValidateUsername(string_view username) {
+  if (username.empty())
+    return ErrorReply("Usernames can't be empty");
+  if (HasInvalidOperandBytes(username))
+    return ErrorReply("Usernames can't contain spaces, line breaks or null characters");
+  return nullopt;
+}
+
 string_view SignPrefix(Sign sign) {
   return sign == Sign::PLUS ? "+" : "-";
 }
@@ -410,6 +424,9 @@ User& AclFamily::UpsertUser(string_view username, User::UpdateRequest req,
 
 void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   string_view username = parser.Next();
+  if (auto error = ValidateUsername(username); error)
+    return cmd_cntx->SendError(*error);
+
   auto reg = registry_->GetRegistryWithWriteLock();
   auto it = reg.registry.find(username);
   const bool exists = it != reg.registry.end();
@@ -528,6 +545,12 @@ GenericError AclFamily::ParseAclFile(string_view path, UserRequests* requests) c
     if (tokens.size() < 3 || !absl::EqualsIgnoreCase(tokens[0], "USER")) {
       string error = absl::StrCat("line ", i + 1, ": expected USER <name> <rule>...");
       LOG(WARNING) << error;
+      return GenericError{std::move(error)};
+    }
+
+    if (auto reply = ValidateUsername(tokens[1]); reply) {
+      string error = absl::StrCat("line ", i + 1, ": ", reply->ToSv());
+      LOG(WARNING) << "Error while parsing aclfile: " << error;
       return GenericError{std::move(error)};
     }
 
@@ -851,6 +874,11 @@ variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(facade::Pars
             "with an empty list of patterns");
       }
 
+      if (HasInvalidOperandBytes(key->key))
+        return ErrorReply(
+            "Error in ACL SETUSER modifier: key patterns can't contain spaces, line breaks or null "
+            "characters");
+
       req.allow_all_keys = key->all_keys;
       req.reset_all_keys = key->reset_keys;
       if (key->reset_keys)
@@ -868,6 +896,11 @@ variant<User::UpdateRequest, ErrorReply> AclFamily::ParseAclSetUser(facade::Pars
             "'allchannels' flag) is not valid and does not have any effect. Try 'resetchannels' to "
             "start with an empty list of channels");
       }
+
+      if (HasInvalidOperandBytes(channel->pattern))
+        return ErrorReply(
+            "Error in ACL SETUSER modifier: channel patterns can't contain spaces, line breaks or "
+            "null characters");
 
       req.all_channels = channel->all_channels;
       req.reset_channels = channel->reset_channels;
