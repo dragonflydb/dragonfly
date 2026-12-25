@@ -195,6 +195,11 @@ class CompactObj {
     StrEncoding(uint8_t enc, bool is_key) : enc_(static_cast<EncodingEnum>(enc)), is_key_(is_key) {
     }
 
+    // Allocate a page-aligned read destination. The pin exposes only the encoded payload,
+    // excluding trailing page padding. Fill the destination before sharing the pin.
+    cmn::BorrowedString AllocateReadBuffer(size_t length, size_t alignment,
+                                           absl::Span<uint8_t>* dest) const;
+
     size_t DecodedSize(std::string_view blob) const;         // Size of decoded blob
     size_t Decode(std::string_view blob, char* dest) const;  // Decode into dest, return size
     StringOrView Decode(std::string_view blob) const;

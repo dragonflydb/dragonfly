@@ -37,6 +37,7 @@
 #include "server/search/doc_index.h"
 #include "server/table.h"
 #include "server/tiered_storage.h"
+#include "server/tiering/decoders.h"
 #include "server/transaction.h"
 #include "util/fibers/future.h"
 
@@ -45,9 +46,7 @@ ABSL_RETIRED_FLAG(bool, mget_dedup_keys, false,
                   "deduplicating keys; the flag is ignored.");
 
 ABSL_FLAG(bool, get_zero_copy, true,
-          "If true, GET and MGET return a borrowed view into the CompactObj raw payload "
-          "(zero-copy) for large raw strings; if false, falls back to the "
-          "materializing path. Toggle to A/B benchmark the zero-copy read path.");
+          "Borrow large strings from memory or SSD read buffers for GET and MGET replies.");
 
 namespace dfly {
 
@@ -73,8 +72,34 @@ template <typename T> using TResultOrT = variant<T, TieredStorage::TResult<T>>;
 // cmn::BorrowedString carries its own pin + release fn; ownership flows
 // from CompactObj::TryBorrow through the variant into SendBulkStringBorrowed,
 // which parks the borrow until reply is complete and view is not needed anymore.
+using DiskReply = variant<string, cmn::BorrowedString>;
+using DiskReplyFuture = TieredStorage::TResult<DiskReply>;
 using StringResult =
-    std::variant<std::string, cmn::BorrowedString, TieredStorage::TResult<std::string>>;
+    variant<string, cmn::BorrowedString, TieredStorage::TResult<string>, DiskReplyFuture>;
+
+bool CanBorrow(const PrimeValue& pv) {
+  static const bool enabled = absl::GetFlag(FLAGS_get_zero_copy);
+  return enabled && pv.Size() >= 8_KB;
+}
+
+// Coalescing with a pooled read or a pending mutation can require an owned copy.
+void ReadDiskReply(DbIndex dbid, string_view key, const PrimeValue& pv, TieredStorage* ts,
+                   function<void(io::Result<DiskReply>)> done) {
+#ifdef WITH_TIERING
+  DCHECK(pv.GetExternalRep() == CompactObj::ExternalRep::STRING);
+  auto cb = [done = std::move(done)](io::Result<tiering::StringDecoder*> res) {
+    if (!res)
+      return done(nonstd::make_unexpected(res.error()));
+    if (auto pin = (*res)->TryBorrow())
+      return done(DiskReply{std::move(*pin)});
+    done(DiskReply{string((*res)->GetView())});
+  };
+  ts->Read(tiering::KeyRef{dbid, key}, pv.GetExternalSlice(), tiering::StringDecoder{pv},
+           std::move(cb), tiering::ReadOptions{.borrow = true});
+#else
+  LOG(FATAL) << "Disk read without tiering";
+#endif
+}
 
 StringResult ReadString(DbIndex dbid, string_view key, const PrimeValue& pv, EngineShard* es) {
   return pv.IsExternal() ? StringResult{ReadTieredString(dbid, key, pv, es->tiered_storage())}
@@ -84,16 +109,19 @@ StringResult ReadString(DbIndex dbid, string_view key, const PrimeValue& pv, Eng
 // Returns a zero-copy borrow of pv's payload if zero-copy reads are enabled and pv is eligible,
 // std::nullopt otherwise.
 optional<cmn::BorrowedString> TryBorrowString(const PrimeValue& pv) {
-  static bool zero_copy_enabled = absl::GetFlag(FLAGS_get_zero_copy);
-  constexpr size_t kBorrowThreshold = 8_KB;  // only borrow if value is at least this big
-
-  if (zero_copy_enabled && !pv.IsExternal() && pv.Size() >= kBorrowThreshold)
+  if (!pv.IsExternal() && CanBorrow(pv))
     return pv.TryBorrow();
   return std::nullopt;
 }
 
 StringResult BorrowStringOrRead(DbIndex dbid, string_view key, const PrimeValue& pv,
                                 EngineShard* es) {
+  if (pv.IsExternal() && CanBorrow(pv)) {
+    DiskReplyFuture future;
+    ReadDiskReply(dbid, key, pv, es->tiered_storage(),
+                  [future](io::Result<DiskReply> res) mutable { future.Resolve(std::move(res)); });
+    return future;
+  }
   if (auto raw = TryBorrowString(pv))
     return StringResult{std::move(*raw)};
   return ReadString(dbid, key, pv, es);
@@ -596,11 +624,9 @@ OpResult<array<int64_t, 5>> OpThrottle(const OpArgs& op_args, const string_view 
 }
 
 struct GetResp {
-  string_view value;  // points into MGetResponse::storage or into the borrowed payload.
-
-  // Set if the value is borrowed from the shard (zero-copy). For encoded borrows `value` is empty
-  // and the reply must be sent via SendBulkStringBorrowed.
+  string_view value;  // Points into MGetResponse::storage or fallback.
   optional<cmn::BorrowedString> borrowed;
+  unique_ptr<string> fallback;
   uint64_t mc_ver = 0;
   uint32_t mc_flag = 0;
   uint32_t ttl_sec = 0;
@@ -660,6 +686,7 @@ void CollectKeys(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Tran
   struct Item {
     Iter it;
     optional<cmn::BorrowedString> borrowed;
+    bool disk_reply = false;
   };
 
   absl::InlinedVector<Item, 32> items(keys.Size());
@@ -678,7 +705,8 @@ void CollectKeys(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Tran
     const PrimeValue& pv = dest.it->second;
     dest.borrowed = TryBorrowString(pv);
 
-    if (!dest.borrowed)
+    dest.disk_reply = pv.IsExternal() && CanBorrow(pv);
+    if (!dest.borrowed && !dest.disk_reply)
       total_size += pv.Size();
   }
 
@@ -701,8 +729,24 @@ void CollectKeys(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Tran
     size_t size = value.Size();
     if (items[i].borrowed) {
       resp.borrowed = std::move(items[i].borrowed);
-      if (!resp.borrowed->IsEncoded())
-        resp.value = resp.borrowed->view();
+    } else if (items[i].disk_reply) {
+      wait_bc->Add(1);
+      auto cb = [response, seq = response->seq_id, i, wait_bc](io::Result<DiskReply> v) mutable {
+        // A retry can replace the entire response array while the read is pending.
+        if (response->seq_id == seq) {
+          auto& dest = *response->resp_arr[i];
+          if (!v) {
+            response->err = v.error();
+          } else if (auto* pin = get_if<cmn::BorrowedString>(&*v)) {
+            dest.borrowed = std::move(*pin);
+          } else {
+            dest.fallback = make_unique<string>(std::move(get<string>(*v)));
+            dest.value = *dest.fallback;
+          }
+        }
+        wait_bc->Dec();
+      };
+      ReadDiskReply(t->GetDbIndex(), it.key(), value, shard->tiered_storage(), std::move(cb));
     } else if (value.IsExternal()) {
       wait_bc->Add(1);
       // A read orphaned by a newer attempt writes nothing, `next` may point into a freed or reused
@@ -723,7 +767,7 @@ void CollectKeys(BlockingCounter wait_bc, MemcacheCmdFlags cmd_flags, const Tran
       value.GetString(absl::MakeSpan(next, size));
     }
 
-    if (!resp.borrowed) {
+    if (!resp.borrowed && !items[i].disk_reply) {
       resp.value = string_view(next, size);
       next += size;
     }
@@ -820,6 +864,14 @@ struct GetReplies {
       // of the borrow (and associated pin) and parks the pin until all the writes complete.
       rb()->SendBulkStringBorrowed(std::move(get<cmn::BorrowedString>(res)));
       return;
+    }
+    if (auto* future = get_if<DiskReplyFuture>(&res)) {
+      auto reply = future->Get();
+      if (!reply)
+        return rb()->SendError(kTieredIoError);
+      if (auto* pin = get_if<cmn::BorrowedString>(&*reply))
+        return rb()->SendBulkStringBorrowed(std::move(*pin));
+      return Send(get<string>(*reply));
     }
     auto fut = get<TieredStorage::TResult<std::string>>(std::move(res));
     io::Result<std::string> iores = fut.Get();
@@ -1596,7 +1648,8 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
   unique_ptr<MGetResponse[]> mget_resp(new MGetResponse[shard_set->size()]);
 
   size_t arg_len = tail_args.size();
-  unique_ptr<optional<GetResp>[]> mget_results(new optional<GetResp>[arg_len]);
+  // Keep responses in place for async completions. Every retry refreshes the pointers.
+  auto mget_results = make_unique<GetResp*[]>(arg_len);
 
   BlockingCounter tiering_bc{0};  // Count of pending tiered reads of all attempts
 
@@ -1613,7 +1666,8 @@ cmd::CmdR MGetGeneric(CommandContext* cmd_cntx, std::optional<DbSlice::ExpirePar
     // its storage.
     for (auto it = shard_args.begin(); it != shard_args.end(); ++it, ++src_indx) {
       DCHECK_LT(it.index(), arg_len);
-      mget_results[it.index()] = std::move(resp.resp_arr[src_indx]);
+      auto& item = resp.resp_arr[src_indx];
+      mget_results[it.index()] = item ? &*item : nullptr;
     }
     return OpStatus::OK;
   };

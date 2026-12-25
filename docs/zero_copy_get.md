@@ -11,15 +11,32 @@ allocation on the `CompactObj` and leaves the old buffer owned by a
 refcount-bearing pin, which is freed on the buffer's owning shard once
 the last reader is done with it.
 
-## What's covered
+## Configuration
 
-- `LARGE_STR_TAG` (or `detail::LargeString`) values (heap-allocated, >> 1024 bytes).
-- Raw and ASCII-packed encodings.
-- `EXTERNAL_TAG` (tiered) values require an asynchronous disk fetch and are out of scope.
+- `--get_zero_copy=true` enables borrowing for GET and MGET, including Memcached reads,
+  for strings of at least 8 KiB. Small values still use the copy path.
+- `--string_ascii_encoding=false` skips ASCII packing for newly written values. This can
+  increase memory use. Keys and existing values keep their encoding. The default is true.
+  Set it at startup, `CONFIG SET` does not support it.
+- `--zero_copy_send=true` enables io_uring zero-copy sends for batches with
+  at least 64 KiB of pinned raw strings on Linux 6.2 or later. It defaults to false.
+  TLS and epoll continue to use ordinary writes. So do replies that would bring a thread over
+  256 MiB of pending zero-copy bytes, and sends the kernel rejects over `RLIMIT_MEMLOCK`.
+- `--tcp_rto_min_us=20000` requests a 20 ms retransmission floor on Linux TCP listeners.
+  The default of zero keeps the OS setting. Test on the intended network before lowering
+  the floor. A short floor can cause spurious retransmissions on higher-latency links.
 
-Currently, `GET` is the only command that uses this path. Mutating reads
-(`GETDEL`, `GETEX`, `GETSET`) and multi-key reads (`MGET`) keep the
-materializing `pv.ToString()` path. Can be fixed later.
+## SSD reads
+
+A large, page-aligned string read can go directly into a buffer owned by the string decoder.
+The allocation contains a reference count immediately before the aligned data. The borrowed
+view excludes page padding. Duplicate keys can share the read and hold independent pins.
+The last reference frees this allocation on any thread, independently of the shard pin map.
+
+A coalesced write makes a mutable copy. Readers already holding a pin see the original bytes.
+Later readers get the modified value. Reads that join a pooled operation also take a copy.
+MGET keeps results in their shard slots until all callbacks finish and discards completions
+from superseded transaction attempts.
 
 ## Threading model
 
@@ -30,7 +47,7 @@ proactor; `GET` for a foreign key hops to the owning shard via
 construction. The socket write itself is fiber-synchronous but may
 yield the fiber while waiting on the kernel — other commands on the
 same shard can run during that window. While mimalloc supports cross-thread
-frees, the design routes all deallocations back to the buffer's owning
+frees, the design routes in-memory string deallocations back to the owning
 shard so we can track memory usage consistently.
 
 ## Building blocks
@@ -72,8 +89,8 @@ opaque pin. The user-visible decoded size is computed on demand by
 it, so no need to store it in the handle). The destructor releases the pin via
 the registered `BorrowedStringOps`.
 
-`CompactObj::TryBorrow()` is the sole producer; from that point the object is
-moved (never copied) through the reply path until destruction triggers the unpin.
+`CompactObj::TryBorrow()` pins an in-memory string. A tiered string decoder can also
+supply a pin. Calling `Clone()` retains a second handle to the same bytes.
 
 ### `cmn::BorrowedStringOps`
 
@@ -101,8 +118,7 @@ std::optional<cmn::BorrowedString> CompactObj::TryBorrow() const;
 On success: stamps `read_pending` on the `LargeString` (via a controlled
 `const_cast` — the bit is bookkeeping, not part of the logical value) and
 registers a `PendingRead` in the thread-local pin map. The returned
-`BorrowedString` owns the pin; no further action is required from the caller
-beyond letting it go out of scope (or calling `Unpin()` explicitly).
+`BorrowedString` owns a reference and releases it at destruction.
 
 ### Pin registry
 
@@ -122,8 +138,7 @@ struct PendingRead {
 ```
 
 The map is single-threaded — only the owning thread mutates it. Other
-threads touch only individual `PendingRead::refcnt` via `UnpinRead`
-(which is called indirectly through `BorrowedStringOps::Release`).
+threads retain pins via `Clone()` and release them via the handle destructor.
 There is no queue: `UnpinRead` is a single release-store `fetch_sub`,
 and the owning thread reaps refcnt==0 entries by iterating the map.
 
@@ -142,43 +157,29 @@ Public surface:
   the map, reaps zero-refcnt entries: frees orphaned buffers, erases the
   slot, deletes the entry. Called periodically from `EngineShard::Heartbeat`.
 
-The orphan transition is a private detail of `LargeString::SetString`
-and `LargeString::Free`: they look the ptr up in `tl.pin_map`, set
-`entry->orphaned = true`, and erase from the map.
+When a writer replaces pinned storage, it marks the entry orphaned. The next drain after
+the last unpin removes the entry and frees the old bytes.
 
 ### Reply builder integration
 
-`SinkReplyBuilder` accumulates iovecs via `WritePieces` (copy into scratch) or
-`WriteRef` (pointer-only), then `Send()` does a synchronous `writev`. The
-borrowed bytes must outlive that write.
+Redis and Memcached builders decode packed strings into scratch space in chunks. For raw
+values they add an iovec and retain a pin. This allows pipelined replies to share a write
+even after the original command or captured payload is gone. The builder flushes mixed
+batches before caller-owned views expire and limits batched borrows to 64 MiB. A larger
+single value flushes on its own.
 
-`RedisReplyBuilderBase::SendBulkStringBorrowed(cmn::BorrowedString)` is the
-additional method that serializes borrowed strings. It's either writes raw string by reference,
-or iteratively decodes chunks into temporary buffer and writes them into a sink.
-Finally it calls `Flush()` so all references reach the kernel before the function
-returns — at which point `~BorrowedString` (on the parameter) releases the
-pin via `BorrowedStringOps::Release`. No deferred-release machinery is
-needed; pin lifetime is plain C++ scope-based.
+### Kernel send lifetime
 
-### Capture / replay
+When all external iovecs are pinned, eligible sends can use `WriteSomeZeroCopy`. The fiber
+resumes when the kernel accepts bytes. Each outstanding send holds a shared lease on the
+pins and framing buffer until the kernel reports that the pages are safe to reuse. Partial
+writes share the lease. Shutdown waits up to 100 ms for pending leases. After that, their replies
+and values are kept until the process exits.
 
-`payload::Payload` gains a `cmn::BorrowedString` alternative directly
-(`sizeof(Payload)` is preserved — `BorrowedString` fits in the variant's
-existing space). The `CapturingReplyBuilder` override of
-`SendBulkStringBorrowed` moves the borrow into the payload — the captured
-payload owns the pin for the capture's lifetime. On replay,
-`CaptureVisitor` moves it back into the real sink's
-`SendBulkStringBorrowed`, where the same Flush-then-release flow takes over.
-
-## End-to-end path
-
-GET callback on the owning shard calls `pv.TryBorrow()`; on success the
-returned `BorrowedString` is moved through `SingleHopT` back to the
-connection's proactor, which calls `rb->SendBulkStringBorrowed(std::move(bs))`
-to emit the iovecs. The trailing `Flush()` drains everything via `writev`;
-`~BorrowedString` then releases the pin. `EngineShard::Heartbeat` periodically
-calls `CompactObj::DrainPendingReads()` to reap entries with `refcnt == 0`
-(freeing the buffer if orphaned).
+In `INFO STATS`, compare `borrowed_strings_sent_total` with `zero_copy_send_bytes`.
+The byte count includes sends the kernel copied internally. Check `zero_copy_copied_sends`
+and `zero_copy_fallbacks` alongside it. `zero_copy_pending_bytes` counts logical payload
+bytes and framing capacity held by outstanding leases, including repeated references.
 
 ## Concurrency picture
 
@@ -195,14 +196,14 @@ sequenceDiagram
     A->>A: bs = pv.TryBorrow()<br/>(stamps read_pending, registers pin in tl.pin_map)
     A-->>X: BorrowedString{view, pin} (via SingleHopT return value)
 
-    X->>X: rb->SendBulkStringBorrowed(std::move(bs))<br/>(raw → WriteRef; packed → WriteDecodedAscii)<br/>Flush() drains iovecs via writev
+    X->>X: Queue raw iovec and retain a pin
 
     Note over A: concurrent SET k newval (other connection hops to A)
     A->>A: LargeString::SetString sees read_pending=1
-    A->>A: lookup old_ptr in tl.pin_map,<br/>mark orphaned, erase
+    A->>A: lookup old_ptr in tl.pin_map,<br/>mark orphaned
     A->>A: allocate fresh buffer, clear read_pending
 
-    X->>X: ~BorrowedString at function exit<br/>→ BorrowedStringOps::Release → UnpinRead<br/>(release fetch_sub, no further access)
+    X->>X: Last send releases the pin after the kernel releases the pages
 
     Note over A: Heartbeat
     A->>A: DrainPendingReads()<br/>refcnt==0 + orphaned → deallocate old buffer
@@ -248,28 +249,15 @@ next defrag pass picks up the same value.
 ### Cross-thread free
 
 A pin allocated on shard A but unpinned by a different IO thread is
-reaped from A's `tl.pin_map` on A's next drain. The IO thread's only
-access to the pin is the `fetch_sub` inside `UnpinRead`; once that
-returns, the pin pointer is no longer referenced from the IO thread, so A is free to delete
-the entry whenever the drain observes `refcnt == 0`.
+reaped from A's `tl.pin_map` on A's next drain. After the final decrement in
+`UnpinRead`, the IO thread no longer accesses the pin. A can delete the entry
+when the drain observes `refcnt == 0`.
 The buffer is freed on A's thread via its mimalloc heap, matching where the buffer was allocated.
 
-### Capture / replay window
+### Capture and replay
 
-Captured payloads hold a `cmn::BorrowedString` that owns the pin. The pin
-is released only when the real sink's `SendBulkStringBorrowed` runs at
-replay time (its trailing `Flush()` drains the iovecs, then
-`~BorrowedString` releases). The borrowed source is therefore valid for
-the entire squashing / `MULTI`-`EXEC` pipeline.
-
-## What's out of scope
-
-- **MGET.** `CollectKeys` today allocates a per-shard storage buffer
-  and packs values into it. Zero-copy MGET would carry borrowed views
-  per result instead.
-- **`EXTERNAL_TAG` (tiered) values.** Asynchronous disk fetch and
-  materialization; outside the in-memory zero-copy story.
-- **`SMALL_TAG` and inline values.** Already cheap to copy.
+Captured payloads keep a pin until destruction. During replay the builder retains its own
+pin for each raw string so a delayed flush can outlive the capture.
 
 ## Tag / flag / counter reference
 

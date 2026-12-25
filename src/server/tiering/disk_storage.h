@@ -49,6 +49,9 @@ class DiskStorage {
   // Request read for segment, cb will be called on completion with read value
   void Read(DiskSegment segment, ReadCb cb);
 
+  // The caller keeps the aligned destination alive through completion.
+  void ReadInto(DiskSegment segment, io::MutableBytes dest, ReadCb cb);
+
   // Mark segment as free, performed immediately
   void MarkAsFree(DiskSegment segment);
 
@@ -64,6 +67,8 @@ class DiskStorage {
   Stats GetStats() const;
 
  private:
+  void SubmitRead(DiskSegment segment, util::fb2::RegisteredSlice buf, ReadCb cb);
+
   // Try asynchronously growing backing file by at least min requested size
   std::error_code RequestGrow(off_t min_size);
 

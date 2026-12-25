@@ -67,9 +67,10 @@ struct StringDecoder : public BareDecoder {
   void Upload(void* obj) override;
   void UploadCopy(void* obj) const override;
 
-  std::string_view GetView() const {
-    return value_.view();
-  }
+  // Hold the aligned disk read until the decoder and all borrowed replies release it.
+  absl::Span<uint8_t> PrepareRead(size_t length);
+  std::optional<cmn::BorrowedString> TryBorrow() const;
+  std::string_view GetView() const;
 
   std::string* Write();
 
@@ -78,7 +79,8 @@ struct StringDecoder : public BareDecoder {
 
   bool modified_ = false;
   CompactObj::StrEncoding encoding_;
-  dfly::StringOrView value_;
+  std::optional<cmn::BorrowedString> read_buffer_;
+  mutable std::optional<dfly::StringOrView> value_;
 };
 
 // Decodes listpack maps stored directly as raw listpack bytes on disk.

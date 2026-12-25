@@ -61,6 +61,7 @@ using PendingId = std::variant<uintptr_t, KeyRef, ListNodeId>;
 using ReadId = std::variant<KeyRef, ListNodeId>;
 
 struct ReadOptions {
+  bool borrow = false;        // Request a shareable buffer when starting a string read.
   bool read_only = true;      // the value won't be modified through the decoder
   bool force_upload = false;  // restore the value to memory and drop its disk copy once read
 
