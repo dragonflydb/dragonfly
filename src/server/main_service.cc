@@ -26,6 +26,7 @@ extern "C" {
 #include <absl/strings/ascii.h>
 #include <absl/strings/match.h>
 #include <absl/strings/str_format.h>
+#include <absl/strings/str_replace.h>
 #include <xxhash.h>
 
 #include <csignal>
@@ -679,7 +680,10 @@ string FailedCommandToString(const CommandId& cid, const facade::ParsedArgs& arg
     if (sep != string_view::npos)
       safe_reason = reason.substr(0, sep + 1);
   }
-  absl::StrAppend(&result, " failed with reason: ", safe_reason);
+
+  // The reason may quote client input, whose line breaks could forge a log record.
+  absl::StrAppend(&result, " failed with reason: ",
+                  absl::StrReplaceAll(safe_reason, {{"\r", " "}, {"\n", " "}}));
 
   return result;
 }

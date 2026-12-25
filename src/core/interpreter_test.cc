@@ -10,6 +10,8 @@ extern "C" {
 }
 
 #include <absl/flags/reflection.h>
+#include <absl/log/log_sink.h>
+#include <absl/log/log_sink_registry.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_replace.h>
 #include <gmock/gmock.h>
@@ -26,6 +28,7 @@ extern "C" {
 }
 
 ABSL_DECLARE_FLAG(uint64_t, lua_mem_gc_threshold);
+ABSL_DECLARE_FLAG(bool, lua_enable_redis_log);
 
 namespace dfly {
 using namespace std;
@@ -1286,6 +1289,29 @@ TEST_F(InterpreterTest, ResetRetiresOnlyBorrowed) {
   }
   EXPECT_EQ(InterpreterManager::tl_stats().interpreter_cnt, before);
 }
+
+#ifdef USE_ABSL_LOG
+// A script must not be able to forge a log record with a line break.
+TEST_F(InterpreterTest, LogReplacesLineBreaks) {
+  class LogCapture : public absl::LogSink {
+   public:
+    void Send(const absl::LogEntry& entry) override {
+      text.append(entry.text_message());
+    }
+    string text;
+  };
+
+  absl::FlagSaver fs;
+  absl::SetFlag(&FLAGS_lua_enable_redis_log, true);
+
+  LogCapture capture;
+  absl::AddLogSink(&capture);
+  const bool ok = Execute("redis.log(redis.LOG_WARNING, 'first\\r\\nforged', 'last\\n')");
+  absl::RemoveLogSink(&capture);
+  ASSERT_TRUE(ok) << error_;
+  EXPECT_EQ(capture.text, "first  forged last ");
+}
+#endif
 
 TEST_F(InterpreterTest, ErrorHandlerNotReplaceable) {
   EXPECT_FALSE(Execute("__redis__err__handler = function() return {} end return 1"));
