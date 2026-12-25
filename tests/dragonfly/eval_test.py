@@ -372,10 +372,11 @@ async def test_StackOverflowByHincrbyfloat(df_server: DflyInstance):
 
 @dfly_args({"proactor_threads": 1})
 async def test_eval_no_resp_injection(async_client: aioredis.Redis):
-    """Verify redis.error_reply() and redis.status_reply() strip embedded CRLF (RESP injection)."""
+    """Verify that error and status replies of scripts drop embedded CRLF (RESP injection)."""
     for script in [
         'return redis.error_reply("ERR msg\\r\\n+INJECTED\\r\\n")',
         'return redis.status_reply("OK\\r\\n+INJECTED\\r\\n")',
+        'error("msg\\r\\n+INJECTED\\r\\n")',
     ]:
         pipe = async_client.pipeline(transaction=False)
         pipe.eval(script, 0)

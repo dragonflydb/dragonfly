@@ -979,6 +979,15 @@ TEST_F(DflyEngineTest, HelloAuthHidden) {
   EXPECT_THAT(slowlog, testing::Each(testing::Not(Contains(HasSubstr("secret")))));
 }
 
+// The reason may quote client input, which must not be able to forge a log record.
+TEST_F(DflyEngineTest, FailedCommandLogIsSingleLine) {
+  FailedCmdSink sink;
+  Run({"config", "foo\r\nforged"});
+
+  EXPECT_THAT(sink.Lines(), Contains(HasSubstr("'FOO  FORGED'")));
+  EXPECT_THAT(sink.Lines(), testing::Each(testing::Not(testing::ContainsRegex("[\r\n]"))));
+}
+
 TEST_F(DflyEngineTest, ConfigSetValueHidden) {
   absl::FlagSaver fs;
   Run({"config", "set", "slowlog_log_slower_than", "0"});

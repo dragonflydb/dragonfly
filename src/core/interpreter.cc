@@ -702,6 +702,9 @@ int RedisLogCommand(lua_State* lua) {
       }
     }
 
+    // A line break would let the script forge a log record.
+    sdsmapchars(log, "\r\n", "  ", 2);
+
     switch (level) {
       case LL_DEBUG:
       case LL_VERBOSE:

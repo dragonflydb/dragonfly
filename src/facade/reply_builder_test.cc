@@ -290,6 +290,27 @@ TEST_F(RedisReplyBuilderTest, VeryLongError) {
   ASSERT_TRUE(absl::EndsWith(str(), kCRLF));
 }
 
+// Error text may quote client input, which must not be able to inject reply frames.
+TEST_F(RedisReplyBuilderTest, ErrorIsSingleLine) {
+  builder_->SendError("bad\r\n+FAKE\nend");
+  EXPECT_EQ(str(), "-ERR bad  +FAKE end\r\n");
+  EXPECT_EQ(builder_->ConsumeLastError(), "bad  +FAKE end");
+
+  sink_.Clear();
+  builder_->SendError("-CODE bad\r\n+FAKE");
+  EXPECT_EQ(str(), "-CODE bad  +FAKE\r\n");
+
+  // Long text is sent by reference.
+  const std::string body(10 * 1024, 'X');
+  sink_.Clear();
+  builder_->SendError(absl::StrCat(body, "\r\n", body));
+  EXPECT_EQ(str(), absl::StrCat("-ERR ", body, "  ", body, "\r\n"));
+
+  sink_.Clear();
+  builder_->SendError("");
+  EXPECT_EQ(str(), "-ERR \r\n");
+}
+
 TEST_F(RedisReplyBuilderTest, ErrorBuiltInMessage) {
   OpStatus error_codes[] = {
       OpStatus::KEY_NOTFOUND,  OpStatus::OUT_OF_RANGE,  OpStatus::WRONG_TYPE,

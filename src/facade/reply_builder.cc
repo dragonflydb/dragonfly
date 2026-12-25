@@ -6,8 +6,10 @@
 #include <absl/cleanup/cleanup.h>
 #include <absl/container/fixed_array.h>
 #include <absl/debugging/leak_check.h>
+#include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_replace.h>
 
 #include <limits>
 #include <memory>
@@ -607,6 +609,15 @@ void RedisReplyBuilderBase::StartCollection(unsigned len, CollectionType ct) {
 }
 
 void RedisReplyBuilderBase::SendError(std::string_view str, std::string_view type) {
+  // An error is a single line, but its text may quote client input. Replace line breaks with
+  // spaces, so that the input cannot inject reply frames. `one_line` must outlive `scope`, which
+  // may reference it.
+  string one_line;
+  if (str.find_first_of("\r\n") != string_view::npos) {
+    one_line = absl::StrReplaceAll(str, {{"\r", " "}, {"\n", " "}});
+    str = one_line;
+  }
+
   ReplyScope scope(this);
 
   if (type.empty()) {
@@ -617,7 +628,7 @@ void RedisReplyBuilderBase::SendError(std::string_view str, std::string_view typ
   tl_facade_stats->reply_stats.err_count[type]++;
   last_error_ = str;
 
-  if (str[0] != '-') {
+  if (!absl::StartsWith(str, "-")) {
     WritePieces("-ERR ");
   }
   if (str.size() <= kMaxInlineSize) {
