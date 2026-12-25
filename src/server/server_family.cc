@@ -3656,6 +3656,7 @@ string ServerFamily::FormatInfoMetrics(
     append("tiered_total_repacks", m.tiered_stats.total_repacks);
 
     append("tiered_total_stash_overflows", m.tiered_stats.total_stash_overflows);
+    append("tiered_total_grow_limit_hits", m.tiered_stats.total_grow_limit_hits);
     append("tiered_total_failed_grows", m.tiered_stats.total_failed_grows);
     append("tiered_heap_buf_allocations", m.tiered_stats.total_heap_buf_allocs);
     append("tiered_registered_buf_allocations", m.tiered_stats.total_registered_buf_allocs);

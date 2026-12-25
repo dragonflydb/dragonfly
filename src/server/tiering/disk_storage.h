@@ -34,7 +34,8 @@ class DiskStorage {
     size_t segment_bytes = 0;
     size_t large_allocated_bytes = 0;
     size_t free_extent_bytes = 0;
-    uint64_t grow_failures = 0;  // Grow requests rejected by max size or failed fallocate
+    uint64_t grow_limit_hits = 0;  // Rejected before submitting I/O
+    uint64_t grow_failures = 0;    // Failed fallocate completions
   };
 
   using ReadCb = std::function<void(io::Result<std::string_view>)>;
@@ -52,8 +53,10 @@ class DiskStorage {
   // Mark segment as free, performed immediately
   void MarkAsFree(DiskSegment segment);
 
-  // Allocate segment of at least given length and prepare buffer. Might block to grow backing file.
-  // Return error if not enough space is available or growing failed.
+  // Whether there is room for at least one block, possibly after growing the file.
+  bool CanOffload() const;
+
+  // Allocate a segment and prepare its buffer, requesting growth asynchronously if needed.
   // Every successful preparation must end in a Stash(), otherwise resources are leaked.
   io::Result<std::pair<size_t /* offset */, util::fb2::RegisteredSlice>> PrepareStash(
       size_t length);
@@ -78,10 +81,13 @@ class DiskStorage {
   // how many times we allocate registered/heap buffers.
   uint64_t heap_buf_alloc_cnt_ = 0, reg_buf_alloc_cnt_ = 0;
 
+  uint64_t grow_limit_hits_ = 0;
   uint64_t grow_failures_ = 0;
 
   struct {
-    bool pending = false;  // currently in progress
+    bool pending = false;             // currently in progress
+    bool at_limit = false;            // Even the minimum growth would hit max_size_.
+    uint64_t limit_retry_cycles = 0;  // Earliest retry of a grow rejected at the file limit.
     std::error_code last_err;
     uint64_t timestamp_cycles;  // last grow finished, base::CycleClock::Now() cycles
   } grow_;                      // status of last RequestGrow() operation
