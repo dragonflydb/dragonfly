@@ -37,6 +37,8 @@ using namespace testing;
 using namespace util;
 
 ABSL_DECLARE_FLAG(bool, force_epoll);
+ABSL_DECLARE_FLAG(bool, enable_heartbeat_eviction);
+ABSL_DECLARE_FLAG(double, eviction_memory_budget_threshold);
 ABSL_DECLARE_FLAG(bool, enable_scope_based_mem_track);
 ABSL_DECLARE_FLAG(string, tiered_prefix);
 ABSL_DECLARE_FLAG(float, tiered_offload_threshold);
@@ -44,6 +46,7 @@ ABSL_DECLARE_FLAG(float, tiered_upload_threshold);
 ABSL_DECLARE_FLAG(strings::MemoryBytesFlag, tiered_max_pending_bytes);
 ABSL_DECLARE_FLAG(strings::MemoryBytesFlag, tiered_max_file_size);
 ABSL_DECLARE_FLAG(bool, tiered_experimental_cooling);
+ABSL_DECLARE_FLAG(uint32_t, tiered_offload_scan_budget_us);
 ABSL_DECLARE_FLAG(uint64_t, registered_buffer_size);
 ABSL_DECLARE_FLAG(bool, tiered_experimental_hash_support);
 ABSL_DECLARE_FLAG(bool, tiered_experimental_list_support);
@@ -104,6 +107,30 @@ class TieredStorageTest : public BaseFamilyTest {
         budgets[shard->shard_id()] = shard->tiered_storage()->UploadBudget();
       });
       return *std::ranges::max_element(budgets) < 0;
+    });
+  }
+
+  // Runs a single full offloading pass on the first shard and returns the total number of values
+  // stashed by all passes so far. Leaves the periodic passes disabled.
+  uint64_t RunOffloadingPass() {
+    // Offloading does nothing until the first heartbeat computes the memory budget
+    ExpectConditionWithinTimeout([this] {
+      return pp_->at(0)->AwaitBrief(
+          [] { return EngineShard::tlocal()->tiered_storage()->ShouldOffload(); });
+    });
+
+    return pp_->at(0)->AwaitBrief([] {
+      auto* ts = EngineShard::tlocal()->tiered_storage();
+      const uint64_t visited_before = ts->GetStats().total_offloading_visited;
+      SetFlag(&FLAGS_tiered_offload_scan_budget_us, 1'000'000);
+      ts->UpdateFromFlags();
+      ts->Heartbeat();
+      SetFlag(&FLAGS_tiered_offload_scan_budget_us, 0);
+      ts->UpdateFromFlags();
+
+      auto stats = ts->GetStats();
+      EXPECT_GT(stats.total_offloading_visited, visited_before);
+      return stats.total_offloading_stashes;
     });
   }
 
@@ -706,6 +733,47 @@ TEST_F(PureDiskTSTest, OffloadingStrategy) {
     EXPECT_EQ(metrics.tiered_stats.total_stashes, i + 1);
     EXPECT_EQ(metrics.type_attributed_memory_bytes[OBJ_STRING], baseline);
   }
+}
+
+// A value that was read from memory since the previous offloading pass must not be offloaded.
+TEST_F(PureDiskTSTest, MemoryHitsDelayOffloading) {
+  absl::FlagSaver saver;
+  SetFlag(&FLAGS_tiered_offload_scan_budget_us, 0);  // passes are run explicitly below
+  UpdateFromFlags();
+
+  // Offload the value and bring it back to memory with two reads
+  string value = BuildString(3000);
+  Run({"SET", "key", value});
+  ExpectConditionWithinTimeout([&] { return GetMetrics().db_stats[0].tiered_entries == 1; });
+  Run({"GET", "key"});
+  Run({"GET", "key"});
+  ExpectConditionWithinTimeout([&] { return GetMetrics().tiered_stats.total_uploads == 1; });
+
+  // The first pass clears the marks left by the disk reads
+  EXPECT_EQ(RunOffloadingPass(), 0u);
+
+  // Memory hits keep the value in memory
+  for (int i = 0; i < 3; i++) {
+    EXPECT_EQ(Run({"GET", "key"}), value);
+    EXPECT_EQ(RunOffloadingPass(), 0u);
+  }
+
+  // Offloaded once it is no longer accessed
+  EXPECT_EQ(RunOffloadingPass(), 1u);
+  ExpectConditionWithinTimeout([&] { return GetMetrics().db_stats[0].tiered_entries == 1; });
+
+  // Offloading passes don't affect the "accessed since creation" filter of SCAN
+  auto scan = Run({"SCAN", "0", "ATTR", "a"});
+  EXPECT_THAT(StrArray(scan.GetVec()[1]), ElementsAre("key"));
+
+  // Bring it back to memory. Memory hits don't delay offloading when memory is low.
+  Run({"GET", "key"});
+  EXPECT_EQ(GetMetrics().tiered_stats.total_uploads, 1u);
+  Run({"GET", "key"});
+  ExpectConditionWithinTimeout([&] { return GetMetrics().tiered_stats.total_uploads == 2; });
+  DisableUploads();
+  Run({"GET", "key"});
+  EXPECT_EQ(RunOffloadingPass(), 2u);
 }
 
 // Same defect reached through DbSlice::AddOrUpdate instead of RENAME.
@@ -2093,11 +2161,25 @@ TEST_F(TieredStorageTest, CoolQueueDoesNotBlockUpload) {
       << "cool pile should dwarf the deficit and be reclaimable";
   const size_t uploads_before = GetMetrics().tiered_stats.total_uploads;
 
-  // Access the fully-external values twice each (two touches trigger an upload).
-  for (int rep = 0; rep < 2; rep++) {
-    for (int i = 0; i < kExt; i++)
-      EXPECT_EQ(Run({"GET", absl::StrCat("ext:", i)}), value);
-  }
+  // The first read only marks the values, so it must not evict any cool entries.
+  for (int i = 0; i < kExt; i++)
+    EXPECT_EQ(Run({"GET", absl::StrCat("ext:", i)}), value);
+  EXPECT_EQ(view().cool_bytes, before.cool_bytes);
+  EXPECT_EQ(GetMetrics().tiered_stats.total_uploads, uploads_before);
+
+  // If dropping all cool entries can't make enough room, they are kept and nothing is uploaded.
+  SetFlag(&FLAGS_tiered_upload_threshold, 1.0f);
+  UpdateFromFlags();
+  for (int i = 0; i < kExt; i++)
+    EXPECT_EQ(Run({"GET", absl::StrCat("ext:", i)}), value);
+  EXPECT_EQ(view().cool_bytes, before.cool_bytes);
+  EXPECT_EQ(GetMetrics().tiered_stats.total_uploads, uploads_before);
+  SetFlag(&FLAGS_tiered_upload_threshold, 0.5f);
+  UpdateFromFlags();
+
+  // Now the next read triggers an upload.
+  for (int i = 0; i < kExt; i++)
+    EXPECT_EQ(Run({"GET", absl::StrCat("ext:", i)}), value);
 
   // With the fix, reads reclaim the stale cool pile and bring accessed values back to RAM.
   ExpectConditionWithinTimeout(
@@ -2107,6 +2189,53 @@ TEST_F(TieredStorageTest, CoolQueueDoesNotBlockUpload) {
       << "negative UploadBudget with a large cool queue blocked uploads";
   EXPECT_LT(metrics.tiered_stats.cold_storage_bytes, before.cool_bytes)
       << "cool pile was never reclaimed to make room for uploads";
+}
+
+// Writes are rejected above maxmemory even if most of it is taken by cool entries. The heartbeat
+// must reclaim them on its own, without offloading values that are in use.
+// Runs with and without heartbeat eviction, which reclaims cool entries as well.
+class CoolReclaimTSTest : public TieredStorageTest, public testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(HeartbeatEviction, CoolReclaimTSTest, testing::Bool());
+
+TEST_P(CoolReclaimTSTest, CoolEntriesReclaimedAboveMemoryLimit) {
+  absl::FlagSaver saver;
+  SetFlag(&FLAGS_enable_heartbeat_eviction, GetParam());
+  SetFlag(&FLAGS_eviction_memory_budget_threshold, 0.0);  // evict only what exceeds the limit
+  SetFlag(&FLAGS_tiered_experimental_cooling, true);
+  SetFlag(&FLAGS_tiered_offload_threshold, 0.0f);  // no offloading while cool memory remains
+  SetFlag(&FLAGS_tiered_upload_threshold, 0.0f);
+  UpdateFromFlags();
+
+  const size_t kNum = 300;
+  const string value = BuildString(tiering::kPageSize);
+  for (size_t i = 0; i < kNum; i++)
+    Run({"SET", absl::StrCat("k", i), value});
+  ExpectConditionWithinTimeout([&] { return GetMetrics().db_stats[0].tiered_entries == kNum; });
+
+  // Warm up a single value, all others stay cool
+  EXPECT_EQ(Run({"GET", "k0"}), value);
+
+  // Exceed the limit by less than what the cool entries occupy
+  const size_t kExcess = 128 * 1024;
+  const size_t cool_before = GetMetrics().tiered_stats.cold_storage_bytes;
+  ASSERT_GT(cool_before, 4 * kExcess);
+  pp_->at(0)->AwaitBrief([&] { max_memory_limit = EngineShard::tlocal()->UsedMemory() - kExcess; });
+
+  ExpectConditionWithinTimeout([this] {
+    return pp_->at(0)->AwaitBrief(
+        [] { return EngineShard::tlocal()->UsedMemory() <= max_memory_limit.load(); });
+  });
+
+  // Only the excess is reclaimed and the value in use stays in memory. Eviction and tiering can
+  // both reclaim the same excess within a single heartbeat, as they share the budget computed
+  // before them.
+  const size_t max_reclaimed = GetParam() ? kExcess * 3 : kExcess * 3 / 2;
+  auto metrics = GetMetrics();
+  EXPECT_LT(metrics.tiered_stats.cold_storage_bytes, cool_before);
+  EXPECT_GT(metrics.tiered_stats.cold_storage_bytes, cool_before - max_reclaimed);
+  EXPECT_EQ(metrics.tiered_stats.total_offloading_stashes, 0u);
+  EXPECT_EQ(metrics.db_stats[0].tiered_entries, kNum - 1);
 }
 
 // bitops commands must work on values that tiering has offloaded to disk.
