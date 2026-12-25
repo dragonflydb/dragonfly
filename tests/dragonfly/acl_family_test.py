@@ -11,7 +11,7 @@ import redis
 from redis import asyncio as aioredis
 
 from . import dfly_args
-from .utility import assert_eventually
+from .utility import assert_eventually, info_tick_timer
 
 
 async def test_acl_setuser(async_client):
@@ -962,6 +962,70 @@ async def test_acl_revoke_pub_sub_while_subscribed(df_factory):
     await publish_worker(publisher)
     with pytest.raises((redis.exceptions.ConnectionError, redis.exceptions.NoPermissionError)):
         await subscribe_task
+
+
+async def open_as_kostas(df_server, admin, *commands):
+    """Send the commands as kostas and return the connection, subscribed, blocked or in MULTI."""
+    await admin.execute_command("ACL SETUSER kostas ON >pass ~* &* +@all")
+    client = df_server.client(
+        username="kostas", password="pass", single_connection_client=True, protocol=2
+    )
+    await client.ping()
+    conn = client.connection
+    for command in commands:
+        await conn.send_command(command)
+        if command.startswith("BLPOP"):
+            async for info, breaker in info_tick_timer(admin, "clients"):
+                with breaker:
+                    assert info["blocked_clients"] == 1
+        else:
+            await conn.read_response()
+    return conn
+
+
+PUBSUB = ["PSUBSCRIBE news*", "SSUBSCRIBE news"]
+RESETS = ["resetchannels", "resetchannels &other"]
+
+
+@pytest.mark.parametrize(
+    "command,change",
+    [(c, f"ACL SETUSER kostas {r}") for c in PUBSUB for r in RESETS]
+    + [(c, "ACL DELUSER kostas") for c in PUBSUB + ["BLPOP queue 0"]],
+)
+async def test_acl_change_evicts_open_connection(df_server, command, change):
+    admin = df_server.client()
+    conn = await open_as_kostas(df_server, admin, command)
+    await admin.execute_command(change)
+
+    # A surviving connection times out and returns None, which fails the test.
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await conn.read_response(timeout=5)
+
+
+@pytest.mark.parametrize("rules", ["resetkeys", "off"])
+async def test_acl_change_keeps_blocked_command(df_server, rules):
+    admin = df_server.client()
+    conn = await open_as_kostas(df_server, admin, "BLPOP queue 0")
+    await admin.execute_command(f"ACL SETUSER kostas {rules}")
+
+    # The command was checked before it blocked, so it still gets the value.
+    await admin.rpush("queue", "job")
+    assert await conn.read_response(timeout=5) == ["queue", "job"]
+
+
+@pytest.mark.parametrize("rules", ["-get", "resetkeys"])
+async def test_acl_change_keeps_queued_commands(df_server, rules):
+    admin = df_server.client()
+    await admin.set("foo", "bar")
+    conn = await open_as_kostas(df_server, admin, "MULTI", "GET foo")
+    await admin.execute_command(f"ACL SETUSER kostas {rules}")
+
+    # The queued GET was checked when it was queued; a new one is refused.
+    await conn.send_command("EXEC")
+    assert await conn.read_response(timeout=5) == ["bar"]
+    with pytest.raises(redis.exceptions.NoPermissionError):
+        await conn.send_command("GET foo")
+        await conn.read_response(timeout=5)
 
 
 async def test_acl_select(async_client):
