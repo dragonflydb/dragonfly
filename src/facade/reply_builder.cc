@@ -610,8 +610,7 @@ void RedisReplyBuilderBase::StartCollection(unsigned len, CollectionType ct) {
 
 void RedisReplyBuilderBase::SendError(std::string_view str, std::string_view type) {
   // An error is a single line, but its text may quote client input. Replace line breaks with
-  // spaces, so that the input cannot inject reply frames. `one_line` must outlive `scope`, which
-  // may reference it.
+  // spaces, so that the input cannot inject reply frames.
   string one_line;
   if (str.find_first_of("\r\n") != string_view::npos) {
     one_line = absl::StrReplaceAll(str, {{"\r", " "}, {"\n", " "}});
@@ -631,12 +630,15 @@ void RedisReplyBuilderBase::SendError(std::string_view str, std::string_view typ
   if (!absl::StartsWith(str, "-")) {
     WritePieces("-ERR ");
   }
-  if (str.size() <= kMaxInlineSize) {
-    WritePieces(str, kCRLF);
-  } else {
-    WriteRef(str);
-    WritePieces(kCRLF);
+
+  // An enclosing scope may send the reply after `one_line` or a temporary of the caller is gone,
+  // so copy the text instead of referencing it. Split it to fit the buffer.
+  constexpr size_t kChunkSize = kMaxBufferSize / 2;
+  while (str.size() > kChunkSize) {
+    WritePieces(str.substr(0, kChunkSize));
+    str.remove_prefix(kChunkSize);
   }
+  WritePieces(str, kCRLF);
 }
 
 void RedisReplyBuilderBase::SendProtocolError(std::string_view str) {
