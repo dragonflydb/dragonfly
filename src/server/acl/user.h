@@ -80,7 +80,9 @@ class User final {
 
     // DFLY specific
     std::optional<size_t> select_db;
-    std::string ns;
+    // if nullopt, the existing namespace is preserved
+    // if "", namespace is set to default ns
+    std::optional<std::string> ns;
   };
 
   using CategoryChange = uint32_t;
@@ -175,8 +177,6 @@ class User final {
 
   // For ACL pub/sub
   void SetPubSub(std::vector<UpdatePubSub> pub_sub);
-
-  void SetNamespace(const std::string& ns);
 
   void SetSelectDb(std::optional<size_t> db);
 
