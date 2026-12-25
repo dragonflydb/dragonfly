@@ -1432,7 +1432,7 @@ OpResult<RecordVec> OpRangeFromConsumerPEL(const OpArgs& op_args, string_view ke
   raxSeek(&ri, ">=", start_key, sizeof(start_key));
   size_t ecount = 0;
   while (raxNext(&ri) && (!opts.count || ecount < opts.count)) {
-    if (memcmp(ri.key, &send, ri.key_len) > 0)
+    if (memcmp(ri.key, end_key, ri.key_len) > 0)
       break;
     streamID id;
 
