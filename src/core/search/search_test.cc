@@ -234,13 +234,22 @@ class VectorDataset : public SearchDataset {
   }
 };
 
+// NumKong's dispatch table is empty until initialized, and many tests compute vector distances.
+class NumKongEnvironment : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    InitNumKong();
+  }
+};
+
+[[maybe_unused]] auto* const kNumKongEnv =
+    ::testing::AddGlobalTestEnvironment(new NumKongEnvironment);
+
 class SearchTest : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
     auto* tlh = mi_heap_get_backing();
     init_zmalloc_threadlocal(tlh);
-    // Initialize SimSIMD runtime for tests that may exercise vector kernels
-    InitSimSIMD();
   }
 
   SearchTest() {
@@ -999,7 +1008,6 @@ class VectorRangeTest : public ::testing::Test {
   static void SetUpTestSuite() {
     auto* tlh = mi_heap_get_backing();
     init_zmalloc_threadlocal(tlh);
-    InitSimSIMD();
   }
 };
 
@@ -2400,8 +2408,8 @@ TEST_F(SearchTest, VectorDistanceConsistency) {
 }
 
 static void BM_VectorSearch(benchmark::State& state) {
-  // Ensure SimSIMD dynamic dispatch is initialized for the benchmark
-  InitSimSIMD();
+  // Ensure NumKong dynamic dispatch is initialized for the benchmark
+  InitNumKong();
   unsigned ndims = state.range(0);
   unsigned nvecs = state.range(1);
 
@@ -3194,18 +3202,145 @@ BENCHMARK(BM_SearchRangeTreeSplits)
     ->Arg(3000000)
     ->ArgNames({"batch_size"});
 
-// Semantics test for cosine on zero vectors (independent of SimSIMD)
+// Semantics test for cosine on zero vectors (independent of NumKong)
 TEST(CosineDistanceTest, ZeroVectors) {
   const size_t dims = 128;
   std::vector<float> zero(dims, 0.0f);
   float d = VectorDistance(zero.data(), zero.data(), dims, VectorSimilarity::COSINE);
   EXPECT_EQ(d, 0.0f);
+
+  // A zero vector against a nonzero one is maximally far, not a perfect match.
+  std::vector<float> ones(dims, 1.0f);
+  std::vector<double> zero64(dims, 0.0), ones64(dims, 1.0);
+  EXPECT_EQ(VectorDistance(zero.data(), ones.data(), dims, VectorSimilarity::COSINE), 1.0f);
+  EXPECT_EQ(VectorDistance(zero.data(), ones.data(), dims, VectorSimilarity::COSINE,
+                           VectorDataType::FLOAT32),
+            1.0f);
+  EXPECT_EQ(VectorDistance(zero64.data(), ones64.data(), dims, VectorSimilarity::COSINE,
+                           VectorDataType::FLOAT64),
+            1.0f);
+  EXPECT_EQ(VectorDistance(zero64.data(), zero64.data(), dims, VectorSimilarity::COSINE,
+                           VectorDataType::FLOAT64),
+            0.0f);
+}
+
+TEST(CosineDistanceTest, LargeNormsAndRounding) {
+  // ||u||^2 * ||v||^2 overflows float (and double for the f64 case), but the cosine is defined.
+  const float big = 1e10f;
+  const double big64 = 1e100;
+  EXPECT_NEAR(VectorDistance(&big, &big, 1, VectorSimilarity::COSINE), 0.0f, 1e-6);
+  EXPECT_NEAR(VectorDistance(&big, &big, 1, VectorSimilarity::COSINE, VectorDataType::FLOAT32),
+              0.0f, 1e-6);
+  EXPECT_NEAR(VectorDistance(&big64, &big64, 1, VectorSimilarity::COSINE, VectorDataType::FLOAT64),
+              0.0f, 1e-6);
+
+  // Rounding must not produce a negative distance for (nearly) parallel vectors.
+  const float a = 1.000244140625f, b = 0.999755859375f;
+  EXPECT_GE(VectorDistance(&a, &b, 1, VectorSimilarity::COSINE), 0.0f);
+  EXPECT_GE(VectorDistance(&a, &b, 1, VectorSimilarity::COSINE, VectorDataType::FLOAT32), 0.0f);
+}
+
+// Near-equal vectors must keep a nonzero L2 distance (no a^2 + b^2 - 2ab cancellation).
+TEST(VectorDistanceTest, NearEqualHalfVectorsL2) {
+  InitNumKong();
+  const float tiny = 1.0f / 4096;  // 2^-12, exact in bf16 and fp16
+  for (auto dt : {VectorDataType::BFLOAT16, VectorDataType::FLOAT16}) {
+    for (size_t dims : {2, 64}) {
+      std::vector<uint16_t> a(dims), b(dims);
+      for (size_t i = 0; i < dims; ++i) {
+        float x = i % 2 ? 0.0f : 1.0f;
+        a[i] = dt == VectorDataType::BFLOAT16 ? FloatToBf16(x) : FloatToHalf(x);
+      }
+      b = a;
+      a[1] = dt == VectorDataType::BFLOAT16 ? FloatToBf16(tiny) : FloatToHalf(tiny);
+      EXPECT_NEAR(VectorDistance(a.data(), b.data(), dims, VectorSimilarity::L2, dt), tiny,
+                  tiny * 1e-3)
+          << VectorDataTypeToString(dt) << " dims=" << dims;
+    }
+  }
+}
+
+// Identical vectors are an exact cosine match, so VECTOR_RANGE 0 must include them.
+TEST(CosineDistanceTest, IdenticalVectors) {
+  InitNumKong();
+  for (const std::vector<float>& v :
+       {std::vector<float>{1, 1}, std::vector<float>{0.1f, -0.7f, 3, 0.25f, 5, 1.5f, -2}}) {
+    const size_t dims = v.size();
+    std::vector<double> d(v.begin(), v.end());
+    std::vector<uint16_t> h(dims), bf(dims);
+    std::vector<int8_t> i8(dims);
+    std::vector<uint8_t> u8(dims);
+    for (size_t i = 0; i < dims; ++i) {
+      h[i] = FloatToHalf(v[i]);
+      bf[i] = FloatToBf16(v[i]);
+      i8[i] = static_cast<int8_t>(v[i] * 10);
+      u8[i] = static_cast<uint8_t>(std::abs(v[i]) * 10);
+    }
+    auto cos = [&](const auto& x, VectorDataType dt) {
+      return VectorDistance(x.data(), x.data(), dims, VectorSimilarity::COSINE, dt);
+    };
+    EXPECT_EQ(VectorDistance(v.data(), v.data(), dims, VectorSimilarity::COSINE), 0.0f);
+    EXPECT_EQ(cos(v, VectorDataType::FLOAT32), 0.0f);
+    EXPECT_EQ(cos(d, VectorDataType::FLOAT64), 0.0f);
+
+    // NumKong's rsqrt-based normalization (as in SimSIMD before) leaves a ~1e-7 error floor.
+    EXPECT_NEAR(cos(h, VectorDataType::FLOAT16), 0.0f, 1e-6);
+    EXPECT_NEAR(cos(bf, VectorDataType::BFLOAT16), 0.0f, 1e-6);
+    EXPECT_NEAR(cos(i8, VectorDataType::INT8), 0.0f, 1e-6);
+    EXPECT_NEAR(cos(u8, VectorDataType::UINT8), 0.0f, 1e-6);
+  }
+}
+
+// NaN inputs must not produce a NaN cosine distance, which would break KNN ordering.
+TEST(CosineDistanceTest, NanInputs) {
+  InitNumKong();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  std::vector<float> a{nan, 1, 2, 3}, b{1, 1, 2, 3};
+  std::vector<uint16_t> ha(4), hb(4), ba(4), bb(4);
+  for (size_t i = 0; i < 4; ++i) {
+    ha[i] = FloatToHalf(a[i]);
+    hb[i] = FloatToHalf(b[i]);
+    ba[i] = FloatToBf16(a[i]);
+    bb[i] = FloatToBf16(b[i]);
+  }
+  EXPECT_FALSE(std::isnan(VectorDistance(a.data(), b.data(), 4, VectorSimilarity::COSINE)));
+  EXPECT_FALSE(std::isnan(
+      VectorDistance(a.data(), b.data(), 4, VectorSimilarity::COSINE, VectorDataType::FLOAT32)));
+  EXPECT_FALSE(std::isnan(
+      VectorDistance(ha.data(), hb.data(), 4, VectorSimilarity::COSINE, VectorDataType::FLOAT16)));
+  EXPECT_FALSE(std::isnan(
+      VectorDistance(ba.data(), bb.data(), 4, VectorSimilarity::COSINE, VectorDataType::BFLOAT16)));
+}
+
+// i8/u8 sums exceed 32 bits for large vectors of extreme values.
+TEST(VectorDistanceTest, LargeIntegerVectors) {
+  InitNumKong();
+  const size_t dims = 70000;
+  const double n = dims;
+  auto expect_rel = [](float got, double want) { EXPECT_NEAR(got, want, std::abs(want) * 1e-5); };
+
+  std::vector<uint8_t> u_max(dims, 255), u_zero(dims, 0);
+  auto u8 = [&](const auto& a, const auto& b, VectorSimilarity sim) {
+    return VectorDistance(a.data(), b.data(), dims, sim, VectorDataType::UINT8);
+  };
+  expect_rel(u8(u_max, u_zero, VectorSimilarity::L2), std::sqrt(n * 255 * 255));
+  expect_rel(u8(u_max, u_max, VectorSimilarity::IP), 1 - n * 255 * 255);
+  EXPECT_NEAR(u8(u_max, u_max, VectorSimilarity::COSINE), 0.0f, 1e-6);
+
+  std::vector<int8_t> i_min(dims, -128), i_max(dims, 127);
+  auto i8 = [&](const auto& a, const auto& b, VectorSimilarity sim) {
+    return VectorDistance(a.data(), b.data(), dims, sim, VectorDataType::INT8);
+  };
+  expect_rel(i8(i_min, i_max, VectorSimilarity::L2), std::sqrt(n * 255 * 255));
+  expect_rel(i8(i_min, i_min, VectorSimilarity::IP), 1 - n * 128 * 128);
+  EXPECT_NEAR(i8(i_min, i_min, VectorSimilarity::COSINE), 0.0f, 1e-6);
+  EXPECT_NEAR(i8(i_min, i_max, VectorSimilarity::COSINE), 2.0f, 1e-6);
 }
 
 // Unified vector distance benchmarks using VectorDistance function
 static void BM_VectorDistance(benchmark::State& state) {
-  // Ensure SimSIMD dynamic dispatch is initialized for the benchmark
-  InitSimSIMD();
+  // Ensure NumKong dynamic dispatch is initialized for the benchmark
+  InitNumKong();
   size_t dims = state.range(0);
   size_t num_pairs = state.range(1);
   VectorSimilarity sim = static_cast<VectorSimilarity>(state.range(2));
@@ -3238,8 +3373,8 @@ static void BM_VectorDistance(benchmark::State& state) {
 
 // Intensive benchmark with batch processing
 static void BM_VectorDistance_Intensive(benchmark::State& state) {
-  // Ensure SimSIMD dynamic dispatch is initialized for the benchmark
-  InitSimSIMD();
+  // Ensure NumKong dynamic dispatch is initialized for the benchmark
+  InitNumKong();
   size_t dims = 512;  // Fixed medium size
   size_t batch_size = 1000;
   VectorSimilarity sim = static_cast<VectorSimilarity>(state.range(0));

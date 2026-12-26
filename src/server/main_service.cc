@@ -1037,8 +1037,8 @@ void Service::Init(util::AcceptServer* acceptor, std::vector<facade::Listener*> 
   facade::Connection::Init(pp_.size());
 
 #if defined(WITH_SEARCH)
-  // Initialize SimSIMD runtime if needed (explicit, avoids implicit static initializers)
-  dfly::search::InitSimSIMD();
+  // Initialize NumKong runtime dispatch (explicit, avoids implicit static initializers)
+  dfly::search::InitNumKong();
 #endif
 
   config_registry.RegisterMutable("dbfilename");
