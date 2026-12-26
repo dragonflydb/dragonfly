@@ -429,6 +429,62 @@ TEST_F(BitOpsFamilyTest, BitOpsAnd) {
                                              KEY_VALUES_BIT_OP[3].first}));
   res = Bytes::From(Run({"get", "foo-out"}));
   EXPECT_EQ(EXPECTED_RES3, res);
+
+  // Missing key on the same shard as an existing key must still act as all-zeros (issue #9021).
+  // Search via Shard() so same-shard placement is guaranteed even when lock_on_hashtags is false.
+  const ShardId mon_shard = Shard("mon{same}", shard_set->size());
+  string missing_same_shard;
+  for (int i = 0; i < 200; ++i) {
+    string cand = absl::StrCat("tue_missing_same_", i, "{same}");
+    if (Shard(cand, shard_set->size()) == mon_shard) {
+      missing_same_shard = cand;
+      break;
+    }
+  }
+  ASSERT_FALSE(missing_same_shard.empty());
+  ASSERT_EQ(Shard(missing_same_shard, shard_set->size()), mon_shard);
+
+  EXPECT_THAT(Run({"setbit", "mon{same}", "1", "1"}), IntArg(0));
+  EXPECT_THAT(Run({"setbit", "mon{same}", "5", "1"}), IntArg(0));
+  EXPECT_EQ(1, CheckedInt({"bitop", "and", "both{same}", "mon{same}", missing_same_shard}));
+  EXPECT_EQ(0, CheckedInt({"bitcount", "both{same}"}));
+  EXPECT_EQ(Run({"get", "both{same}"}), std::string_view("\0", 1));
+
+  // Missing key on a different shard must also produce an all-zero string of max source length.
+  if (shard_set->size() > 1) {
+    string missing_other_shard;
+    for (int i = 0; i < 200; ++i) {
+      string cand = absl::StrCat("missing_other_", i);
+      if (Shard(cand, shard_set->size()) != mon_shard) {
+        missing_other_shard = cand;
+        break;
+      }
+    }
+    ASSERT_FALSE(missing_other_shard.empty());
+    EXPECT_EQ(1, CheckedInt({"bitop", "and", "both_cross", "mon{same}", missing_other_shard}));
+    EXPECT_EQ(0, CheckedInt({"bitcount", "both_cross"}));
+    EXPECT_EQ(Run({"get", "both_cross"}), std::string_view("\0", 1));
+  }
+
+  // All missing keys on the same shard must still yield length 0 and delete an existing
+  // destination.
+  string all_missing_1;
+  string all_missing_2;
+  for (int i = 0; i < 200 && (all_missing_1.empty() || all_missing_2.empty()); ++i) {
+    string cand = absl::StrCat("all_missing_same_", i, "{same}");
+    if (Shard(cand, shard_set->size()) == mon_shard) {
+      if (all_missing_1.empty()) {
+        all_missing_1 = cand;
+      } else {
+        all_missing_2 = cand;
+      }
+    }
+  }
+  ASSERT_FALSE(all_missing_1.empty());
+  ASSERT_FALSE(all_missing_2.empty());
+  EXPECT_EQ(Run({"set", "dest{same}", "val"}), "OK");
+  EXPECT_EQ(0, CheckedInt({"bitop", "and", "dest{same}", all_missing_1, all_missing_2}));
+  ASSERT_THAT(Run({"get", "dest{same}"}), ArgType(RespExpr::Type::NIL));
 }
 
 TEST_F(BitOpsFamilyTest, BitOpsOr) {
