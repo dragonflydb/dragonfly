@@ -8,6 +8,7 @@
 #include <absl/strings/ascii.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_replace.h>
 #include <absl/strings/str_split.h>
 
 #include <algorithm>
@@ -383,8 +384,10 @@ optional<ScriptMgr::ScriptData> ScriptMgr::Find(std::string_view sha) const {
 void ScriptMgr::OnScriptError(std::string_view sha, std::string_view error) {
   ++tl_facade_stats->reply_stats.script_error_count;
 
-  // Log script errors at most 5 times a second.
-  LOG_EVERY_T(WARNING, 0.2) << "Error running script (call to " << sha << "): " << error;
+  // Log script errors at most 5 times a second. The script chooses the error text, whose line
+  // breaks could forge a log record.
+  LOG_EVERY_T(WARNING, 0.2) << "Error running script (call to " << sha
+                            << "): " << absl::StrReplaceAll(error, {{"\r", " "}, {"\n", " "}});
 
   // If script has undeclared_keys and was not flaged to run in this mode we will change the
   // script flag - this will make script next run to not fail but run as global.

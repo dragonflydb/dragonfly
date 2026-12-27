@@ -371,18 +371,39 @@ async def test_StackOverflowByHincrbyfloat(df_server: DflyInstance):
 
 
 @dfly_args({"proactor_threads": 1})
-async def test_eval_no_resp_injection(async_client: aioredis.Redis):
-    """Verify redis.error_reply() and redis.status_reply() strip embedded CRLF (RESP injection)."""
-    for script in [
-        'return redis.error_reply("ERR msg\\r\\n+INJECTED\\r\\n")',
-        'return redis.status_reply("OK\\r\\n+INJECTED\\r\\n")',
+async def test_no_resp_injection(async_client: aioredis.Redis):
+    """Verify that error and status replies drop embedded CRLF (RESP injection)."""
+    for command in [
+        ("EVAL", 'return redis.error_reply("ERR msg\\r\\n+INJECTED\\r\\n")', 0),
+        ("EVAL", 'return redis.status_reply("OK\\r\\n+INJECTED\\r\\n")', 0),
+        ("EVAL", 'error("msg\\r\\n+INJECTED\\r\\n")', 0),
+        # The compile error quotes the unescaped string.
+        ("EVAL", "local a = 1 'x\\r\\n+INJECTED\\r\\n'", 0),
+        ("NOSUCH\r\n+INJECTED\r\n",),
+        ("CLIENT", "NOSUCH\r\n+INJECTED\r\n"),
     ]:
         pipe = async_client.pipeline(transaction=False)
-        pipe.eval(script, 0)
+        pipe.execute_command(*command)
         pipe.ping()
         results = await pipe.execute(raise_on_error=False)
         # If CRLF is not stripped, "+INJECTED\r\n" is consumed as PING's response instead of "+PONG"
-        assert results[1] is True, f"RESP injection detected for: {script}"
+        assert results[1] is True, f"RESP injection detected for: {command}"
+
+
+@dfly_args({"proactor_threads": 1, "requirepass": "testpass"})
+async def test_no_resp_injection_before_auth(df_server: DflyInstance):
+    reader, writer = await asyncio.open_connection("127.0.0.1", df_server.port)
+    try:
+        name = b"NOSUCH\r\n+INJECTED\r\n"
+        writer.write(b"*1\r\n$%d\r\n%s\r\n*1\r\n$4\r\nPING\r\n" % (len(name), name))
+        await writer.drain()
+        replies = [await asyncio.wait_for(reader.readline(), timeout=5) for _ in range(2)]
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+    assert replies[0].startswith(b"-ERR unknown command"), replies
+    assert replies[1].startswith(b"-NOAUTH"), replies
 
 
 @dfly_args({"proactor_threads": 4})
