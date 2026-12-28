@@ -868,6 +868,11 @@ auto DbSlice::FindInternal(const Context& cntx, string_view key, optional<unsign
   // attribute of the entry in case of value overrides.
   it->first.SetTouched(true);
 
+  // Tiering tracks recency on the value and ages it during offloading, whereas the key mark is
+  // permanent. Values on disk are marked by the read itself once it completes.
+  if (!pv.IsExternal())
+    pv.SetTouched(true);
+
   return it;
 }
 

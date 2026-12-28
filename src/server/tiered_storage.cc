@@ -284,6 +284,9 @@ class TieredStorage::ShardOpManager : public tiering::OpManager {
       DbTable* table = db_slice_.GetDBTable(key.first);
 
       pv->SetStashPending(false);
+
+      // Hits from before the offload must not count as the first disk read
+      pv->SetTouched(false);
       table->stats.tiered_entries++;
       table->stats.tiered_used_bytes += segment.length;
       AccountSlotTieredBytes(key.second, segment.length, table);
@@ -404,50 +407,65 @@ bool TieredStorage::ShardOpManager::NotifyFetched(const OwnedEntryId& id,
   tiering::Decoder::UploadMetrics metrics = decoder->GetMetrics();
 
   // We must upload the value if it was modified or the caller forces it
-  bool should_upload = metrics.modified || options.force_upload;
+  const bool must_upload = metrics.modified || options.force_upload;
+  const auto* node_id = std::get_if<tiering::ListNodeId>(&id);
 
-  // Snapshotting casuses reads that are not from clients, so ignore request to upload
+  // Snapshotting causes reads that are not from clients, so ignore request to upload
   // List tiering uploads on it own rules from the ends
-  const bool upload_disabled =
-      SliceSnapshot::IsSnaphotInProgress() && !std::holds_alternative<tiering::ListNodeId>(id);
-
-  // Give way for upload by reducing cooled queue if needed
-  constexpr size_t kUploadReclaimMargin = 1_MB;
-  int64_t needed = int64_t(metrics.estimated_mem_usage);
-  if (ts_->UploadBudget() <= needed)
-    RetireColdEntries(needed + kUploadReclaimMargin);
-
-  should_upload |= !upload_disabled && ts_->UploadBudget() > needed;
-
-  if (!should_upload)
+  if (!must_upload && !node_id && SliceSnapshot::IsSnaphotInProgress())
     return false;
 
-  if (const auto* key = std::get_if<tiering::ListNodeId>(&id); key) {
-    DbIndex db_id = std::get<0>(*key);
-    QList* ql = reinterpret_cast<QList*>(std::get<1>(*key));
-    QList::Node* node = reinterpret_cast<QList::Node*>(std::get<2>(*key));
-    ++stats_.total_uploads;
-    ListScope([&] { decoder->Upload(node); });
-    AccountTieredUpload(node, segment.length, ql->GetKey(), db_slice_.GetDBTable(db_id));
-    return true;
-  }
+  // The read was issued either for a list node or for a whole value identified by its key.
+  // List nodes are referenced directly by the id and are uploaded on any read, if memory allows.
+  // Whole values have to be looked up and are uploaded only on the second read.
+  PrimeValue* pv = nullptr;
+  if (!node_id) {
+    const auto* key = std::get_if<tiering::DbKeyId>(&id);
+    pv = key ? Find(key->first, key->second) : nullptr;
 
-  if (const auto* key = std::get_if<tiering::DbKeyId>(&id); key) {
-    auto* pv = Find(key->first, key->second);
-    if (pv && pv->IsExternal() && segment == pv->GetExternalSlice()) {
-      if (metrics.modified || pv->WasTouched() || options.force_upload) {
-        ++stats_.total_uploads;
-        WithAtomicScope(pv->ObjType(), [&] { decoder->Upload(pv); });
-        AccountTieredUpload(*pv, segment.length, key->second, db_slice_.GetDBTable(key->first));
-        return true;
-      }
-      pv->SetTouched(true);
+    // Sanity check: the value must still be stored in the segment that was read. If it was deleted
+    // or overwritten meanwhile, the read is marked as deleting and doesn't reach this function.
+    if (!pv || !pv->IsExternal() || segment != pv->GetExternalSlice()) {
+      LOG(DFATAL) << "Internal error, should not reach this";
       return false;
+    }
+
+    // The first read only marks the value. Decide this before reclaiming any cool memory, so that
+    // one-off reads do not drain the cool queue without uploading anything.
+    if (!must_upload && !pv->WasTouched()) {
+      pv->SetTouched(true);
+      return false;  // do not promote to RAM
     }
   }
 
-  LOG(DFATAL) << "Internal error, should not reach this";
-  return false;
+  int64_t needed = int64_t(metrics.estimated_mem_usage);
+
+  // If the value could not fit in RAM even if we evicted every cool entry, do not promote it and
+  // keep the cooled queue intact.
+  if (!must_upload && ts_->UploadBudget() + int64_t(ts_->CoolMemoryUsage()) <= needed)
+    return false;
+
+  // Give way for upload by reducing cooled queue if needed
+  constexpr size_t kUploadReclaimMargin = 1_MB;
+  if (ts_->UploadBudget() <= needed)
+    RetireColdEntries(needed + kUploadReclaimMargin);
+
+  if (!must_upload && ts_->UploadBudget() <= needed)
+    return false;
+
+  ++stats_.total_uploads;
+  if (node_id) {
+    DbIndex db_id = std::get<0>(*node_id);
+    QList* ql = reinterpret_cast<QList*>(std::get<1>(*node_id));
+    QList::Node* node = reinterpret_cast<QList::Node*>(std::get<2>(*node_id));
+    ListScope([&] { decoder->Upload(node); });
+    AccountTieredUpload(node, segment.length, ql->GetKey(), db_slice_.GetDBTable(db_id));
+  } else {
+    const auto& [dbid, key] = std::get<tiering::DbKeyId>(id);
+    WithAtomicScope(pv->ObjType(), [&] { decoder->Upload(pv); });
+    AccountTieredUpload(*pv, segment.length, key, db_slice_.GetDBTable(dbid));
+  }
+  return true;
 }
 
 bool TieredStorage::ShardOpManager::NotifyDelete(tiering::DiskSegment segment, bool in_memory) {
@@ -783,6 +801,12 @@ void TieredStorage::Heartbeat() {
     }
   }
 
+  // Writes are rejected above the memory limit even if it can be met by dropping cool values
+  if (int64_t budget = db_slice.memory_budget(); budget < 0) {
+    size_t gained = ReclaimMemory(-budget);
+    db_slice.UpdateMemoryParams(budget + int64_t(gained), db_slice.bytes_per_object());
+  }
+
   if (!ShouldOffload())
     return;
 
@@ -811,13 +835,17 @@ void TieredStorage::RunOffloading(DbIndex dbid) {
   if (config_.offload_scan_budget_us == 0)
     return;
 
+  const bool low_memory = UploadBudget() + int64_t(CoolMemoryUsage()) <= 0;
+
   string tmp;
-  auto cb = [this, dbid, &tmp](PrimeIterator it) mutable {
+  auto cb = [this, dbid, low_memory, &tmp](PrimeIterator it) mutable {
     stats_.offloading_visited++;
     auto blobs = ShouldStash(
         it->second, StashContext{.dbid = dbid, .key_expire_ms = it->first.GetExpireTime()});
     if (blobs) {
-      if (it->second.WasTouched()) {
+      // Give values that were accessed since the previous pass a second chance, unless memory is so
+      // low that uploads are blocked as well. Otherwise a fully hot dataset would never shrink.
+      if (it->second.WasTouched() && !low_memory) {
         it->second.SetTouched(false);
       } else {
         stats_.offloading_stashes++;
