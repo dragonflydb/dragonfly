@@ -174,9 +174,10 @@ void streamIteratorStart(streamIterator *si, stream *s, streamID *start, streamI
             raxSeek(&si->ri, "^", NULL, 0);
         }
     } else {
-        if (end && (end->ms || end->seq)) {
+        if (end) {
+            /* If no node starts at or before 'end', the range is empty: leave the iterator at EOF
+             * instead of scanning the whole stream backwards from the tail. */
             raxSeek(&si->ri, "<=", (unsigned char *)si->end_key, sizeof(si->end_key));
-            if (raxEOF(&si->ri)) raxSeek(&si->ri, "$", NULL, 0);
         } else {
             raxSeek(&si->ri, "$", NULL, 0);
         }

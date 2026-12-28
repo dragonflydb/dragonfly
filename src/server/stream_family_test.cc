@@ -4,6 +4,10 @@
 
 #include "server/stream_family.h"
 
+extern "C" {
+#include "redis/stream.h"
+}
+
 #include "base/flags.h"
 #include "base/gtest.h"
 #include "base/logging.h"
@@ -135,6 +139,37 @@ TEST_F(StreamFamilyTest, Range) {
   sub1 = sub_arr[1].GetVec();
   EXPECT_THAT(sub0, ElementsAre("1-1", ArrLen(2)));
   EXPECT_THAT(sub1, ElementsAre("1-0", ArrLen(2)));
+
+  // The end precedes the first entry.
+  EXPECT_THAT(Run({"xrevrange", "key", "0-5", "-"}), ArrLen(0));
+  EXPECT_THAT(Run({"xrevrange", "key", "0-0", "-"}), ArrLen(0));
+
+  // The end equals the first entry.
+  resp = Run({"xrevrange", "key", "1-0", "-"});
+  EXPECT_THAT(resp, RespElementsAre(RespElementsAre("1-0", RespElementsAre("f1", "v1"))));
+
+  // The replies above do not show how much of the stream was scanned. Check that a reverse iterator
+  // whose end precedes the first entry starts at EOF rather than at the tail.
+  const ShardId sid = Shard("key", shard_set->size());
+  shard_set->Await(sid, [sid] {
+    auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(sid);
+    auto it = db_slice.GetDBTable(0)->prime.Find("key"sv);
+    ASSERT_TRUE(IsValid(it));
+    stream* s = static_cast<stream*>(it->second.RObjPtr());
+
+    auto starts_at_eof = [s](streamID end) {
+      streamID start{.ms = 0, .seq = 0};
+      streamIterator si;
+      streamIteratorStart(&si, s, &start, &end, /*rev=*/1);
+      bool eof = raxEOF(&si.ri);
+      streamIteratorStop(&si);
+      return eof;
+    };
+
+    EXPECT_TRUE(starts_at_eof({.ms = 0, .seq = 5}));
+    EXPECT_TRUE(starts_at_eof({.ms = 0, .seq = 0}));
+    EXPECT_FALSE(starts_at_eof({.ms = 1, .seq = 0}));
+  });
 }
 
 TEST_F(StreamFamilyTest, GroupCreate) {
