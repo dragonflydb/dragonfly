@@ -509,7 +509,10 @@ OpResult<string> RunBitOpOnShard(string_view op, const OpArgs& op_args, ShardArg
       values.emplace_back(std::move(*value));
     } else {
       if (find_res.status() == OpStatus::KEY_NOTFOUND) {
-        continue;  // this is allowed, just return empty string per Redis
+        if (op == AND_OP_NAME) {
+          values.emplace_back();
+        }
+        continue;
       } else {
         return find_res.status();
       }
