@@ -47,6 +47,7 @@
 #include "server/search/aggregator.h"
 #include "server/search/doc_index.h"
 #include "server/search/global_hnsw_index.h"
+#include "server/search/search_plan.h"
 #include "server/server_state.h"
 #include "server/transaction.h"
 #include "server/tx_base.h"
@@ -1657,24 +1658,11 @@ HnswSearchResult LoadHnswSearchDocs(const HnswSearchOptions& options,
   return results;
 }
 
-// Validates that a KNN query blob matches the index's dim * element width. Returns an error
-// message on mismatch (mirrors the FLAT and FT.AGGREGATE paths), else nullopt.
-std::optional<std::string> ValidateHnswKnnBlob(const search::AstKnnNode* knn,
-                                               const search::HnswVectorIndex& index) {
-  size_t width = search::ElementSize(index.GetDataType());
-  if (knn->blob.empty() || knn->blob.size() % width != 0)
-    return "Parse error of vector parameters";
-  if (knn->blob.size() != index.GetDim() * width)
-    return absl::StrCat("Wrong vector index dimensions, got: ", knn->blob.size() / width,
-                        ", expected: ", index.GetDim());
-  return std::nullopt;
-}
-
 std::vector<std::pair<float, search::GlobalDocId>> SearchHnswWithPrefilter(
     const search::AstKnnNode* knn, const shared_ptr<search::HnswVectorIndex>& index,
     std::optional<std::vector<search::GlobalDocId>> prefilter_global_docs_ids) {
-  // Callers validate the blob width and surface an error (ValidateHnswKnnBlob). This guard is a
-  // release-safety net against OOB reads if a future call site forgets; DCHECK flags that misuse.
+  // QueryPlan::Classify validates the blob width and surfaces an error. This guard is a
+  // release-safety net against OOB reads if a future call site skips it; DCHECK flags that misuse.
   DCHECK_EQ(knn->blob.size(), index->GetDim() * search::ElementSize(index->GetDataType()));
   if (knn->blob.size() != index->GetDim() * search::ElementSize(index->GetDataType()))
     return {};
@@ -1882,40 +1870,6 @@ bool CreateHnswIndices(std::string_view idx_name, const DocIndex& index, uint32_
   return true;
 }
 
-// Validate HNSW VECTOR_RANGE parameters and return the index on success.
-// On failure, sends an error reply via builder and returns nullptr.
-std::shared_ptr<search::HnswVectorIndex> GetValidatedHnswRangeIndex(
-    std::string_view resolved_name, std::string_view index_name,
-    const search::AstVectorRangeNode* hnsw_range, SinkReplyBuilder* builder) {
-  auto hnsw_index = GlobalHnswIndexRegistry::Instance().Get(resolved_name, hnsw_range->field);
-  if (!hnsw_index) {
-    builder->SendError(string{index_name} + ": no such global hnsw index");
-    return nullptr;
-  }
-  const size_t width = search::ElementSize(hnsw_index->GetDataType());
-  if (hnsw_range->blob.empty() || hnsw_range->blob.size() % width != 0) {
-    builder->SendError("Parse error of vector parameters");
-    return nullptr;
-  }
-  if (!(hnsw_range->radius >= 0) || !std::isfinite(hnsw_range->radius)) {
-    builder->SendError(
-        absl::StrCat("VECTOR_RANGE radius must be non-negative, got: ", hnsw_range->radius));
-    return nullptr;
-  }
-  if (hnsw_range->epsilon &&
-      !search::SchemaField::VectorParams::IsValidRuntimeHnswEpsilon(*hnsw_range->epsilon)) {
-    builder->SendError("VECTOR_RANGE EPSILON must be greater than zero");
-    return nullptr;
-  }
-  if (hnsw_index->GetDim() * width != hnsw_range->blob.size()) {
-    builder->SendError(
-        absl::StrCat("Wrong vector index dimensions, got: ", hnsw_range->blob.size() / width,
-                     ", expected: ", hnsw_index->GetDim()));
-    return nullptr;
-  }
-  return hnsw_index;
-}
-
 // Group global (score, GlobalDocId) pairs into per-shard vectors of (local DocId, score).
 std::vector<std::vector<std::pair<search::DocId, float>>> GroupByShardId(
     const std::vector<std::pair<float, search::GlobalDocId>>& global_results, ShardId shard_count) {
@@ -1937,20 +1891,6 @@ std::vector<search::GlobalDocId> CollectPrefilterGlobalIds(
     }
   }
   return ids;
-}
-
-// Try to pop KNN node from search algorithm if HNSW index exists for the field.
-// Returns {knn_node, knn_ptr} pair; both null if not a HNSW KNN query.
-std::pair<search::AstExpr, search::AstKnnNode*> TryPopHnswKnnNode(
-    search::SearchAlgorithm& search_algo, std::string_view index_name) {
-  if (search_algo.IsKnnQuery()) {
-    if (GlobalHnswIndexRegistry::Instance().Exist(index_name, search_algo.GetKnnNode()->field)) {
-      auto knn_node = search_algo.PopKnnNode();
-      auto* knn = knn_node->As<search::AstKnnNode>();
-      return {std::move(knn_node), knn};
-    }
-  }
-  return {nullptr, nullptr};
 }
 
 struct HybridSearchParams {
@@ -2816,12 +2756,21 @@ void RenderProfileEvent(RedisReplyBuilder* rb,
   }
 }
 
-void RenderShardProfileTree(RedisReplyBuilder* rb, const SearchResult& shard_result, bool limited) {
-  if (shard_result.error || !shard_result.profile || shard_result.profile->events.empty()) {
+void RenderShardProfileTree(RedisReplyBuilder* rb,
+                            const optional<search::AlgorithmProfile>& profile, bool limited) {
+  if (!profile || profile->events.empty()) {
     rb->SendEmptyArray();
     return;
   }
-  RenderProfileEvent(rb, shard_result.profile->events, 0, limited);
+  RenderProfileEvent(rb, profile->events, 0, limited);
+}
+
+void RenderShardProfileTree(RedisReplyBuilder* rb, const SearchResult& shard_result, bool limited) {
+  if (shard_result.error) {
+    rb->SendEmptyArray();
+    return;
+  }
+  RenderShardProfileTree(rb, shard_result.profile, limited);
 }
 
 constexpr string_view kUnknownIndexMsg = "Unknown index name or name is alias";
@@ -3356,6 +3305,173 @@ void CmdFtList(CmdArgParser /*parser*/, CommandContext* cmd_cntx) {
   rb->SendBulkStrArr(names, CollectionType::SET);
 }
 
+// The scorer a command runs with: SCORER if given, else the default one if scores are requested.
+optional<search::ScorerSpec> ActiveScorer(const optional<search::ScorerSpec>& scorer,
+                                          bool wants_scores) {
+  if (scorer)
+    return scorer;
+  if (wants_scores)
+    return search::ScorerSpec{};
+  return nullopt;
+}
+
+// A planned FT.SEARCH or FT.PROFILE query.
+struct SearchRequest {
+  QueryPlan& plan;
+  const SearchParams& params;
+  string_view index_name;    // Resolved, as the shards know it.
+  string_view display_name;  // As the user gave it, for error messages.
+  QueryPlan::ScoreSort score_sort;
+  bool profile = false;
+};
+
+// What a SearchRequest produced. With profiling, there is one row per shard that ran `plan.algo`.
+struct SearchExecution {
+  vector<SearchResult> results;
+  vector<optional<search::AlgorithmProfile>> shard_profiles;
+  vector<absl::Duration> shard_took;
+};
+
+// Runs `search(index, op_args)` on every shard into `results`, timing it only when profiling.
+template <typename R, typename F>
+optional<ErrorReply> RunShardPhase(const SearchRequest& req, Transaction* tx, bool conclude,
+                                   F&& search, vector<R>* results, vector<absl::Duration>* took) {
+  results->resize(shard_set->size());
+  if (req.profile)
+    took->resize(shard_set->size());
+
+  atomic_bool index_not_found{false};
+  auto cb = [&](Transaction* t, EngineShard* es) {
+    const ShardDocIndex* index = es->search_indices()->GetIndex(req.index_name);
+    if (!index) {
+      index_not_found.store(true, memory_order_relaxed);
+      return OpStatus::OK;
+    }
+    const ShardId sid = es->shard_id();
+    const absl::Time start = req.profile ? absl::Now() : absl::InfinitePast();
+    (*results)[sid] = search(*index, t->GetOpArgs(es));
+    if (req.profile)
+      (*took)[sid] = absl::Now() - start;
+    return OpStatus::OK;
+  };
+  tx->Execute(cb, conclude);
+  if (index_not_found.load(memory_order_relaxed))
+    return ErrorReply{IndexNotFoundMsg(req.display_name)};
+
+  for (const R& res : *results) {
+    if (res.error)
+      return *res.error;
+  }
+  return nullopt;
+}
+
+template <typename R> vector<optional<search::AlgorithmProfile>> TakeProfiles(vector<R>* results) {
+  vector<optional<search::AlgorithmProfile>> profiles(results->size());
+  for (size_t i = 0; i < results->size(); i++)
+    profiles[i] = std::move((*results)[i].profile);
+  return profiles;
+}
+
+// Runs a planned query in as few hops as its kind allows:
+//   kShardLocal          [stats] + search
+//   kHnswKnn             load
+//   kHnswKnnFiltered     [stats] + filter ids + load (skipped if nothing matches the filter)
+//   kHnswRange           load
+//   kHnswRangeFiltered   [stats] + filter docs, intersected with the range on the coordinator
+// [stats] runs only when scoring on several shards.
+io::Result<SearchExecution, ErrorReply> ExecuteSearchPlan(const SearchRequest& req,
+                                                          const CommandContext& cmd_cntx) {
+  QueryPlan& plan = req.plan;
+  Transaction* tx = cmd_cntx.tx();
+  const size_t shard_count = shard_set->size();
+
+  search::GlobalScoringStats global_stats;
+  const search::GlobalScoringStats* stats = nullptr;
+  if (plan.NeedsGlobalStats(shard_count)) {
+    if (!CollectGlobalScoringStats(req.index_name, plan.algo, tx, shard_count, global_stats))
+      return make_unexpected(ErrorReply{IndexNotFoundMsg(req.display_name)});
+    stats = &global_stats;
+  }
+
+  SearchExecution exec;
+  const HnswSearchOptions hnsw_options{
+      .index_name = req.index_name, .score_sort = req.score_sort.sort, .params = req.params};
+  HnswSearchResult loaded;
+  switch (plan.kind) {
+    case QueryPlanKind::kShardLocal:
+    case QueryPlanKind::kHnswRangeFiltered: {
+      const bool range_filter = plan.kind == QueryPlanKind::kHnswRangeFiltered;
+      auto search = [&](const ShardDocIndex& index, const OpArgs& op_args) {
+        return index.Search(op_args, req.params, &plan.algo, range_filter, stats);
+      };
+      if (auto err = RunShardPhase(req, tx, true, search, &exec.results, &exec.shard_took))
+        return make_unexpected(std::move(*err));
+      if (req.profile)
+        exec.shard_profiles = TakeProfiles(&exec.results);
+
+      // The shards loaded the filter matches already: keep those within the radius.
+      const bool any_match =
+          rng::any_of(exec.results, [](const SearchResult& r) { return !r.docs.empty(); });
+      if (range_filter && any_match)
+        exec.results =
+            SearchGlobalHnswIndexRangePrefiltered(plan.range, plan.hnsw_index, exec.results);
+      return exec;
+    }
+    case QueryPlanKind::kHnswKnnFiltered: {
+      vector<SearchIdResult> filter_ids;
+      auto search_ids = [&](const ShardDocIndex& index, const OpArgs& op_args) {
+        return index.SearchIds(op_args, req.params, &plan.algo, stats);
+      };
+      if (auto err = RunShardPhase(req, tx, false, search_ids, &filter_ids, &exec.shard_took))
+        return make_unexpected(std::move(*err));
+      if (req.profile)
+        exec.shard_profiles = TakeProfiles(&filter_ids);
+      if (rng::all_of(filter_ids, [](const SearchIdResult& r) { return r.ids.empty(); })) {
+        tx->Conclude();  // No load hop follows.
+        return exec;
+      }
+      loaded = SearchGlobalHnswIndex(plan.knn, plan.hnsw_index, hnsw_options, filter_ids, cmd_cntx);
+      break;
+    }
+    case QueryPlanKind::kHnswKnn:
+      loaded =
+          SearchGlobalHnswIndex(plan.knn, plan.hnsw_index, hnsw_options, cmd_cntx, shard_count);
+      break;
+    case QueryPlanKind::kHnswRange:
+      loaded = SearchGlobalHnswIndexRange(plan.range, plan.hnsw_index, hnsw_options, cmd_cntx);
+      break;
+  }
+  if (!loaded)
+    return make_unexpected(HnswLoadErrorReply(loaded.error(), req.display_name));
+  exec.results = std::move(*loaded);
+  return exec;
+}
+
+// Parses and classifies an FT.SEARCH or FT.PROFILE query. Returns false if it replied with an
+// error instead.
+bool PlanSearchQuery(string_view index_name, string_view query, const SearchParams& params,
+                     bool profile, CommandContext* cmd_cntx, QueryPlan* plan,
+                     string* resolved_name) {
+  const QueryPlan::ParseOptions options{.params = &params.query_params,
+                                        .filters = &params.optional_filters,
+                                        .scorer = ActiveScorer(params.scorer, params.with_scores),
+                                        .profile = profile};
+  if (auto err = plan->Parse(query, options)) {
+    cmd_cntx->SendError(*err);
+    return false;
+  }
+
+  *resolved_name = ResolveIndexName(index_name);
+  if (!CheckIndexAccess({*resolved_name}, acl::KeyOp::READ, cmd_cntx))
+    return false;
+
+  if (auto err = plan->Classify(*resolved_name, index_name)) {
+    cmd_cntx->SendError(*err);
+    return false;
+  }
+  return true;
+}
+
 static vector<SearchResult> FtSearchCSS(std::string_view idx, std::string_view query,
                                         std::string_view args_str, const SearchParams& params) {
   vector<SearchResult> results;
@@ -3435,195 +3551,23 @@ void CmdFtSearch(CmdArgParser parser, CommandContext* cmd_cntx) {
     return builder->SendError("WITHSCORES/SCORER is not yet supported in cluster search mode");
   }
 
-  search::SearchAlgorithm search_algo;
-  if (!search_algo.Init(query_str, &params->query_params, &params->optional_filters))
-    return builder->SendError("Query syntax error");
-
-  // Enable scorer: explicit SCORER param, or default BM25STD when WITHSCORES is set
-  if (params->scorer)
-    search_algo.SetScorer(*params->scorer);
-  else if (params->with_scores)
-    search_algo.SetScorer(search::ScorerSpec{});
-
-  const std::string resolved_name = ResolveIndexName(index_name);
-  if (!CheckIndexAccess({resolved_name}, acl::KeyOp::READ, cmd_cntx))
+  QueryPlan plan;
+  string resolved_name;
+  if (!PlanSearchQuery(index_name, query_str, *params, /*profile=*/false, cmd_cntx, &plan,
+                       &resolved_name))
     return;
 
-  auto [knn_node, knn] = TryPopHnswKnnNode(search_algo, resolved_name);
+  const QueryPlan::ScoreSort score_sort = plan.GetScoreSort(params->sort_option);
+  auto exec = ExecuteSearchPlan({.plan = plan,
+                                 .params = *params,
+                                 .index_name = resolved_name,
+                                 .display_name = index_name,
+                                 .score_sort = score_sort},
+                                *cmd_cntx);
+  if (!exec)
+    return cmd_cntx->SendError(exec.error());
 
-  // HNSW range (mutually exclusive with KNN): bare -> RangeQuery directly; AND-ed with a filter
-  // -> pre-filter then intersect; OR/NOT -> no execution path.
-  const search::AstVectorRangeNode* hnsw_range = nullptr;
-  search::AstExpr hnsw_range_holder;
-  const search::AstVectorRangeNode* hnsw_range_prefilter = nullptr;
-  if (!knn) {
-    auto ranges = search_algo.CollectVectorRangeNodes();
-    const bool has_hnsw_range = rng::any_of(ranges, [&](const search::AstVectorRangeNode* r) {
-      return GlobalHnswIndexRegistry::Instance().Exist(resolved_name, r->field);
-    });
-    if (ranges.size() > 1 && has_hnsw_range) {
-      return builder->SendError(
-          "Combining multiple VECTOR_RANGE clauses with an HNSW index is not supported");
-    }
-    if (has_hnsw_range) {
-      const auto* vr = ranges.front();
-      if (search_algo.IsBareVectorRange()) {
-        hnsw_range = vr;
-      } else if (search_algo.IsAndedVectorRange()) {
-        hnsw_range_holder = search_algo.ExtractVectorRangeAsPrefilter();
-        hnsw_range_prefilter = hnsw_range_holder->As<search::AstVectorRangeNode>();
-      } else {
-        return builder->SendError(
-            "Combining VECTOR_RANGE with OR/NOT is not supported on HNSW indexes");
-      }
-    }
-  }
-  const bool hnsw_range_has_prefilter = hnsw_range_prefilter != nullptr;
-
-  // Because our coordinator thread may not have a shard, we can't check ahead if the index exists.
-  atomic index_not_found{false};
-  vector<SearchResult> docs(shard_set->size());
-  vector<SearchIdResult> knn_prefilter_docs(shard_set->size());
-
-  const bool knn_has_prefilter = knn && knn->HasPreFilter();
-  bool empty_prefilter_result = true;
-
-  // Phase 1 collects per-shard counts; phase 2 scores with the global aggregate.
-  // Skipped for bare KNN/HNSW range and single-shard; the prefilter search still scores its filter.
-  const bool scoring_active =
-      (params->scorer || params->with_scores) && (!knn || knn_has_prefilter) && !hnsw_range;
-  const bool needs_global_stats = scoring_active && shard_set->size() > 1;
-  search::GlobalScoringStats global_scoring_stats;
-  const search::GlobalScoringStats* global_stats_ptr = nullptr;
-
-  if (needs_global_stats) {
-    std::vector<search::ShardScoringStats> shard_stats(shard_set->size());
-    cmd_cntx->tx()->Execute(
-        [&](Transaction* t, EngineShard* es) {
-          if (auto* index = es->search_indices()->GetIndex(resolved_name); index)
-            shard_stats[es->shard_id()] = index->CollectScoringStats(&search_algo);
-          else
-            index_not_found.store(true, memory_order_relaxed);
-          return OpStatus::OK;
-        },
-        false);
-
-    if (index_not_found.load(memory_order_relaxed)) {
-      return cmd_cntx->SendError(IndexNotFoundMsg(index_name));
-    }
-
-    for (auto& s : shard_stats)
-      global_scoring_stats.Merge(s);
-    global_stats_ptr = &global_scoring_stats;
-  }
-
-  // If the query does not contain knn component, or it is a hybrid query.
-  // HNSW vector range has no prefilter, so skip per-shard search entirely.
-  if ((!knn || knn_has_prefilter) && !hnsw_range) {
-    auto search_cb = [&](Transaction* t, EngineShard* es) {
-      if (auto* index = es->search_indices()->GetIndex(resolved_name); index) {
-        if (knn_has_prefilter) {
-          knn_prefilter_docs[es->shard_id()] =
-              index->SearchIds(t->GetOpArgs(es), *params, &search_algo, global_stats_ptr);
-        } else {
-          docs[es->shard_id()] = index->Search(t->GetOpArgs(es), *params, &search_algo,
-                                               hnsw_range_has_prefilter, global_stats_ptr);
-        }
-      } else {
-        index_not_found.store(true, memory_order_relaxed);
-      }
-      return OpStatus::OK;
-    };
-    cmd_cntx->tx()->Execute(std::move(search_cb), /*conclude=*/!knn_has_prefilter);
-
-    if (index_not_found.load(memory_order_relaxed)) {
-      return cmd_cntx->SendError(IndexNotFoundMsg(index_name));
-    }
-
-    if (knn_has_prefilter) {
-      for (const auto& res : knn_prefilter_docs) {
-        empty_prefilter_result &= res.ids.empty();
-        if (res.error) {
-          return cmd_cntx->SendError(*res.error);
-        }
-      }
-      if (empty_prefilter_result)
-        cmd_cntx->tx()->Conclude();  // no load hop follows
-    } else {
-      for (const auto& res : docs) {
-        empty_prefilter_result &= res.docs.empty();
-        if (res.error)
-          return cmd_cntx->SendError(*res.error);
-      }
-    }
-  }
-
-  if (knn_node && (!knn_has_prefilter || !empty_prefilter_result)) {
-    auto hnsw_index = GlobalHnswIndexRegistry::Instance().Get(resolved_name, knn->field);
-    if (!hnsw_index) {
-      return builder->SendError(string{index_name} + ": no such global hnsw index");
-    }
-    if (auto err = ValidateHnswKnnBlob(knn, *hnsw_index)) {
-      return builder->SendError(*err);
-    }
-    const HnswSearchOptions hnsw_options{.index_name = resolved_name,
-                                         .score_sort = search_algo.GetKnnScoreSortOption(),
-                                         .params = *params};
-    auto result =
-        knn_has_prefilter
-            ? SearchGlobalHnswIndex(knn, hnsw_index, hnsw_options, knn_prefilter_docs, *cmd_cntx)
-            : SearchGlobalHnswIndex(knn, hnsw_index, hnsw_options, *cmd_cntx, shard_set->size());
-    if (!result)
-      return cmd_cntx->SendError(HnswLoadErrorReply(result.error(), index_name));
-    docs = std::move(*result);
-  }
-
-  auto knn_sort_option = search_algo.GetKnnScoreSortOption();
-
-  if (hnsw_range) {
-    auto hnsw_index = GetValidatedHnswRangeIndex(resolved_name, index_name, hnsw_range, builder);
-    if (!hnsw_index)
-      return;
-    if (!hnsw_range->score_alias.empty())
-      knn_sort_option =
-          search::KnnScoreSortOption{hnsw_range->score_alias, std::numeric_limits<size_t>::max()};
-    const HnswSearchOptions hnsw_options{
-        .index_name = resolved_name, .score_sort = knn_sort_option, .params = *params};
-    auto result = SearchGlobalHnswIndexRange(hnsw_range, hnsw_index, hnsw_options, *cmd_cntx);
-    if (!result)
-      return cmd_cntx->SendError(HnswLoadErrorReply(result.error(), index_name));
-    docs = std::move(*result);
-  }
-
-  // `docs` holds the pre-filter matches from the per-shard search above; intersect RangeQuery
-  // with them. Empty pre-filter -> empty result, so `docs` is left as-is.
-  if (hnsw_range_prefilter && !empty_prefilter_result) {
-    auto hnsw_index =
-        GetValidatedHnswRangeIndex(resolved_name, index_name, hnsw_range_prefilter, builder);
-    if (!hnsw_index)
-      return;
-    if (!hnsw_range_prefilter->score_alias.empty())
-      knn_sort_option = search::KnnScoreSortOption{hnsw_range_prefilter->score_alias,
-                                                   std::numeric_limits<size_t>::max()};
-    docs = SearchGlobalHnswIndexRangePrefiltered(hnsw_range_prefilter, hnsw_index, docs);
-  }
-
-  // FLAT VECTOR_RANGE alias: HNSW is handled above. For FLAT, the per-shard Search()
-  // populates SerializedSearchDoc::knn_score but doesn't expose the alias name.
-  // If the user is sorting by the alias, route through knn_sort_option to get distance
-  // ordering; otherwise expose the alias without forcing a global reorder.
-  std::string_view inject_score_alias;
-  if (!knn && !hnsw_range && !knn_sort_option) {
-    if (auto* vr = search_algo.GetVectorRangeNode(); vr && !vr->score_alias.empty()) {
-      search::KnnScoreSortOption opt{vr->score_alias, std::numeric_limits<size_t>::max()};
-      if (params->sort_option && params->sort_option->IsSame(opt)) {
-        knn_sort_option = opt;
-      } else {
-        inject_score_alias = vr->score_alias;
-      }
-    }
-  }
-
+  vector<SearchResult>& docs = exec->results;
   if (should_fan_out) {
     std::string args_str = absl::StrJoin(search_args, " ");
     auto css_docs = FtSearchCSS(resolved_name, query_str, args_str, *params);
@@ -3632,7 +3576,7 @@ void CmdFtSearch(CmdArgParser parser, CommandContext* cmd_cntx) {
                 std::make_move_iterator(css_docs.end()));
   }
 
-  SearchReply(*params, knn_sort_option, inject_score_alias, absl::MakeSpan(docs), builder,
+  SearchReply(*params, score_sort.sort, score_sort.inject_alias, absl::MakeSpan(docs), builder,
               is_cross_shard);
 }
 
@@ -3681,43 +3625,35 @@ void CmdFtProfileHybrid(string_view index_name, CmdArgParser* parser, CommandCon
   }
 }
 
-void SendFtProfileSearchResponse(const SearchParams& params,
-                                 std::optional<search::KnnScoreSortOption> knn_sort_option,
-                                 std::string_view inject_score_alias,
-                                 absl::Span<SearchResult> search_results,
-                                 absl::Span<SearchResult> profile_results,
-                                 absl::Span<const absl::Duration> shard_durations,
-                                 absl::Duration took, RedisReplyBuilder* rb, bool limited) {
-  // A shard error is reported the same way FT.SEARCH reports it, not as an empty result.
-  for (const auto& result : search_results) {
-    if (result.error) {
-      return rb->SendError(*result.error);
-    }
-  }
-
+void SendFtProfileSearchResponse(const SearchParams& params, const QueryPlan::ScoreSort& score_sort,
+                                 absl::Duration took, SearchExecution* exec, RedisReplyBuilder* rb,
+                                 bool limited) {
   size_t total_docs = 0;
   size_t total_serialized = 0;
-  for (const auto& result : search_results) {
+  for (const auto& result : exec->results) {
     total_docs += result.total_hits;
     total_serialized += result.docs.size();
   }
 
   // First element -> Result of the search command
   // Second element -> Profile information
+  const auto results = absl::MakeSpan(exec->results);
   SinkReplyBuilder::ReplyAggregator agg{rb};
   if (rb->IsResp3()) {
     // RESP3 names both parts.
     rb->StartCollection(2, CollectionType::MAP);
     rb->SendSimpleString("Results");
-    SearchReply(params, knn_sort_option, inject_score_alias, search_results, rb, false);
+    SearchReply(params, score_sort.sort, score_sort.inject_alias, results, rb, false);
     rb->SendSimpleString("Profile");
   } else {
     rb->StartArray(2);
-    SearchReply(params, knn_sort_option, inject_score_alias, search_results, rb, false);
+    SearchReply(params, score_sort.sort, score_sort.inject_alias, results, rb, false);
   }
 
   // Profile information
-  rb->StartArray(profile_results.size() + 1);
+  DCHECK_EQ(exec->shard_took.size(), exec->shard_profiles.size());
+  const size_t shard_rows = exec->shard_took.size();
+  rb->StartArray(shard_rows + 1);
 
   // General stats
   rb->StartCollection(3, CollectionType::MAP);
@@ -3728,13 +3664,13 @@ void SendFtProfileSearchResponse(const SearchParams& params,
   rb->SendBulkString("serialized");
   rb->SendLong(static_cast<long>(total_serialized));
 
-  // Per-shard stats
-  for (size_t shard_id = 0; shard_id < profile_results.size(); shard_id++) {
+  // Per-shard stats, for the shards that ran the query or the filter of its HNSW clause.
+  for (size_t shard_id = 0; shard_id < shard_rows; shard_id++) {
     rb->StartCollection(2, CollectionType::MAP);
     rb->SendBulkString("took");
-    rb->SendLong(absl::ToInt64Microseconds(shard_durations[shard_id]));
+    rb->SendLong(absl::ToInt64Microseconds(exec->shard_took[shard_id]));
     rb->SendBulkString("tree");
-    RenderShardProfileTree(rb, profile_results[shard_id], limited);
+    RenderShardProfileTree(rb, exec->shard_profiles[shard_id], limited);
   }
 }
 
@@ -3768,284 +3704,25 @@ void CmdFtProfile(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!CheckQueryLength(query_str, "Query", cmd_cntx->rb()))
     return;
 
-  search::SearchAlgorithm search_algo;
-  if (!search_algo.Init(query_str, &params->query_params, &params->optional_filters))
-    return cmd_cntx->SendError("query syntax error");
-
-  // Enable scorer: explicit SCORER param, or default BM25STD when WITHSCORES is set
-  if (params->scorer)
-    search_algo.SetScorer(*params->scorer);
-  else if (params->with_scores)
-    search_algo.SetScorer(search::ScorerSpec{});
-
-  search_algo.EnableProfiling();
-
-  absl::Time start = absl::Now();
-  const size_t shards_count = shard_set->size();
-
-  const std::string resolved_name = ResolveIndexName(index_name);
-  if (!CheckIndexAccess({resolved_name}, acl::KeyOp::READ, cmd_cntx))
+  const absl::Time start = absl::Now();
+  QueryPlan plan;
+  string resolved_name;
+  if (!PlanSearchQuery(index_name, query_str, *params, /*profile=*/true, cmd_cntx, &plan,
+                       &resolved_name))
     return;
 
-  auto [profile_knn_node, profile_knn] = TryPopHnswKnnNode(search_algo, resolved_name);
-  if (profile_knn) {
-    auto hnsw_index = GlobalHnswIndexRegistry::Instance().Get(resolved_name, profile_knn->field);
-    if (!hnsw_index)
-      return rb->SendError(string{index_name} + ": no such global hnsw index");
-    if (auto err = ValidateHnswKnnBlob(profile_knn, *hnsw_index))
-      return rb->SendError(*err);
+  const QueryPlan::ScoreSort score_sort = plan.GetScoreSort(params->sort_option);
+  auto exec = ExecuteSearchPlan({.plan = plan,
+                                 .params = *params,
+                                 .index_name = resolved_name,
+                                 .display_name = index_name,
+                                 .score_sort = score_sort,
+                                 .profile = true},
+                                *cmd_cntx);
+  if (!exec)
+    return cmd_cntx->SendError(exec.error());
 
-    std::vector<SearchResult> search_results(shards_count);
-    std::vector<SearchResult> profile_search_results(shards_count);
-    std::vector<absl::Duration> profile_results(shards_count);
-    const HnswSearchOptions hnsw_options{.index_name = resolved_name,
-                                         .score_sort = search_algo.GetKnnScoreSortOption(),
-                                         .params = *params};
-
-    const bool knn_has_prefilter = profile_knn->HasPreFilter();
-    const bool needs_global_stats =
-        knn_has_prefilter && (params->scorer || params->with_scores) && shards_count > 1;
-    search::GlobalScoringStats global_scoring_stats;
-    const search::GlobalScoringStats* global_stats_ptr = nullptr;
-
-    if (needs_global_stats) {
-      if (!CollectGlobalScoringStats(resolved_name, search_algo, cmd_cntx->tx(), shards_count,
-                                     global_scoring_stats)) {
-        return rb->SendError(IndexNotFoundMsg(index_name));
-      }
-      global_stats_ptr = &global_scoring_stats;
-    }
-
-    if (knn_has_prefilter) {
-      std::atomic index_not_found{false};
-      std::vector<SearchIdResult> knn_prefilter_docs(shards_count);
-
-      cmd_cntx->tx()->Execute(
-          [&](Transaction* t, EngineShard* es) {
-            auto* index = es->search_indices()->GetIndex(resolved_name);
-            if (!index) {
-              index_not_found.store(true, memory_order_relaxed);
-              return OpStatus::OK;
-            }
-
-            const ShardId shard_id = es->shard_id();
-            auto shard_start = absl::Now();
-            knn_prefilter_docs[shard_id] =
-                index->SearchIds(t->GetOpArgs(es), *params, &search_algo, global_stats_ptr);
-            profile_results[shard_id] = absl::Now() - shard_start;
-            return OpStatus::OK;
-          },
-          false);
-
-      if (index_not_found.load(memory_order_relaxed)) {
-        return rb->SendError(IndexNotFoundMsg(index_name));
-      }
-
-      bool empty_prefilter_result = true;
-      for (size_t shard_id = 0; shard_id < knn_prefilter_docs.size(); shard_id++) {
-        auto& res = knn_prefilter_docs[shard_id];
-        empty_prefilter_result &= res.ids.empty();
-        if (res.error) {
-          return cmd_cntx->SendError(*res.error);
-        }
-        profile_search_results[shard_id].total_hits = res.total_hits;
-        profile_search_results[shard_id].profile = std::move(res.profile);
-      }
-
-      if (empty_prefilter_result) {
-        cmd_cntx->tx()->Conclude();  // no load hop follows
-      } else {
-        auto result = SearchGlobalHnswIndex(profile_knn, hnsw_index, hnsw_options,
-                                            knn_prefilter_docs, *cmd_cntx);
-        if (!result)
-          return cmd_cntx->SendError(HnswLoadErrorReply(result.error(), index_name));
-        search_results = std::move(*result);
-      }
-    } else {
-      auto result =
-          SearchGlobalHnswIndex(profile_knn, hnsw_index, hnsw_options, *cmd_cntx, shards_count);
-      if (!result)
-        return cmd_cntx->SendError(HnswLoadErrorReply(result.error(), index_name));
-      search_results = std::move(*result);
-      profile_search_results.clear();
-      profile_results.clear();
-    }
-
-    auto took = absl::Now() - start;
-    SendFtProfileSearchResponse(
-        *params, search_algo.GetKnnScoreSortOption(), {}, absl::MakeSpan(search_results),
-        absl::MakeSpan(profile_search_results), absl::MakeSpan(profile_results), took, rb, limited);
-    return;
-  }
-
-  const search::AstVectorRangeNode* hnsw_range = nullptr;
-  search::AstExpr hnsw_range_holder;
-  const search::AstVectorRangeNode* hnsw_range_prefilter = nullptr;
-  auto ranges = search_algo.CollectVectorRangeNodes();
-  if (ranges.size() > 1 && rng::any_of(ranges, [&](const search::AstVectorRangeNode* r) {
-        return GlobalHnswIndexRegistry::Instance().Exist(resolved_name, r->field);
-      })) {
-    return rb->SendError(
-        "Combining multiple VECTOR_RANGE clauses with an HNSW index is not "
-        "supported");
-  }
-  if (auto* vr = search_algo.GetVectorRangeNode(); vr != nullptr) {
-    if (GlobalHnswIndexRegistry::Instance().Exist(resolved_name, vr->field)) {
-      if (search_algo.IsBareVectorRange()) {
-        hnsw_range = vr;
-      } else if (search_algo.IsAndedVectorRange()) {
-        hnsw_range_holder = search_algo.ExtractVectorRangeAsPrefilter();
-        hnsw_range_prefilter = hnsw_range_holder->As<search::AstVectorRangeNode>();
-      } else {
-        return rb->SendError("Combining VECTOR_RANGE with OR/NOT is not supported on HNSW indexes");
-      }
-    }
-  }
-
-  std::optional<search::KnnScoreSortOption> hnsw_range_sort_option;
-  if (hnsw_range || hnsw_range_prefilter) {
-    const auto* range_node = hnsw_range ? hnsw_range : hnsw_range_prefilter;
-    if (!range_node->score_alias.empty())
-      hnsw_range_sort_option =
-          search::KnnScoreSortOption{range_node->score_alias, std::numeric_limits<size_t>::max()};
-  }
-
-  if (hnsw_range) {
-    auto hnsw_index = GetValidatedHnswRangeIndex(resolved_name, index_name, hnsw_range, rb);
-    if (!hnsw_index)
-      return;
-
-    const HnswSearchOptions hnsw_options{
-        .index_name = resolved_name, .score_sort = hnsw_range_sort_option, .params = *params};
-    auto result = SearchGlobalHnswIndexRange(hnsw_range, hnsw_index, hnsw_options, *cmd_cntx);
-    if (!result)
-      return cmd_cntx->SendError(HnswLoadErrorReply(result.error(), index_name));
-    auto search_results = std::move(*result);
-    std::vector<SearchResult> profile_search_results;
-    std::vector<absl::Duration> profile_results;
-    auto took = absl::Now() - start;
-    SendFtProfileSearchResponse(*params, hnsw_range_sort_option, {}, absl::MakeSpan(search_results),
-                                absl::MakeSpan(profile_search_results),
-                                absl::MakeSpan(profile_results), took, rb, limited);
-    return;
-  }
-
-  if (hnsw_range_prefilter) {
-    std::atomic index_not_found{false};
-    std::vector<SearchResult> prefilter_results(shards_count);
-    std::vector<absl::Duration> profile_results(shards_count);
-
-    const bool needs_global_stats = (params->scorer || params->with_scores) && shards_count > 1;
-    search::GlobalScoringStats global_scoring_stats;
-    const search::GlobalScoringStats* global_stats_ptr = nullptr;
-    if (needs_global_stats) {
-      if (!CollectGlobalScoringStats(resolved_name, search_algo, cmd_cntx->tx(), shards_count,
-                                     global_scoring_stats)) {
-        return rb->SendError(IndexNotFoundMsg(index_name));
-      }
-      global_stats_ptr = &global_scoring_stats;
-    }
-
-    cmd_cntx->tx()->Execute(
-        [&](Transaction* t, EngineShard* es) {
-          auto* index = es->search_indices()->GetIndex(resolved_name);
-          if (!index) {
-            index_not_found.store(true, memory_order_relaxed);
-            return OpStatus::OK;
-          }
-          const ShardId shard_id = es->shard_id();
-          auto shard_start = absl::Now();
-          prefilter_results[shard_id] = index->Search(t->GetOpArgs(es), *params, &search_algo,
-                                                      /*is_knn_prefilter=*/true, global_stats_ptr);
-          profile_results[shard_id] = absl::Now() - shard_start;
-          return OpStatus::OK;
-        },
-        true);
-
-    if (index_not_found.load(memory_order_relaxed))
-      return rb->SendError(IndexNotFoundMsg(index_name));
-
-    bool result_is_empty = true;
-    for (const auto& res : prefilter_results) {
-      result_is_empty &= res.docs.empty();
-      if (res.error)
-        return cmd_cntx->SendError(*res.error);
-    }
-
-    std::vector<SearchResult> search_results;
-    if (result_is_empty) {
-      search_results = prefilter_results;
-    } else {
-      auto hnsw_index =
-          GetValidatedHnswRangeIndex(resolved_name, index_name, hnsw_range_prefilter, rb);
-      if (!hnsw_index)
-        return;
-      search_results = SearchGlobalHnswIndexRangePrefiltered(hnsw_range_prefilter, hnsw_index,
-                                                             prefilter_results);
-    }
-
-    auto took = absl::Now() - start;
-    SendFtProfileSearchResponse(*params, hnsw_range_sort_option, {}, absl::MakeSpan(search_results),
-                                absl::MakeSpan(prefilter_results), absl::MakeSpan(profile_results),
-                                took, rb, limited);
-    return;
-  }
-
-  // Because our coordinator thread may not have a shard, we can't check ahead if the index exists.
-  std::atomic index_not_found{false};
-  std::vector<SearchResult> search_results(shards_count);
-  std::vector<absl::Duration> profile_results(shards_count);
-
-  const bool needs_global_stats = (params->scorer || params->with_scores) && shards_count > 1;
-  search::GlobalScoringStats global_scoring_stats;
-  const search::GlobalScoringStats* global_stats_ptr = nullptr;
-  if (needs_global_stats) {
-    if (!CollectGlobalScoringStats(resolved_name, search_algo, cmd_cntx->tx(), shards_count,
-                                   global_scoring_stats)) {
-      return rb->SendError(IndexNotFoundMsg(index_name));
-    }
-    global_stats_ptr = &global_scoring_stats;
-  }
-
-  auto search_cb = [&](Transaction* t, EngineShard* es) {
-    auto* index = es->search_indices()->GetIndex(resolved_name);
-    if (!index) {
-      index_not_found.store(true, memory_order_relaxed);
-      return OpStatus::OK;
-    }
-
-    const ShardId shard_id = es->shard_id();
-
-    auto shard_start = absl::Now();
-    search_results[shard_id] = index->Search(t->GetOpArgs(es), *params, &search_algo,
-                                             /*is_knn_prefilter=*/false, global_stats_ptr);
-    profile_results[shard_id] = {absl::Now() - shard_start};
-
-    return OpStatus::OK;
-  };
-  cmd_cntx->tx()->Execute(std::move(search_cb), true);
-
-  if (index_not_found.load())
-    return rb->SendError(IndexNotFoundMsg(index_name));
-
-  auto took = absl::Now() - start;
-
-  auto knn_sort_option = search_algo.GetKnnScoreSortOption();
-  std::string_view inject_score_alias;
-  if (!knn_sort_option) {
-    if (auto* vr = search_algo.GetVectorRangeNode(); vr && !vr->score_alias.empty()) {
-      search::KnnScoreSortOption opt{vr->score_alias, std::numeric_limits<size_t>::max()};
-      if (params->sort_option && params->sort_option->IsSame(opt)) {
-        knn_sort_option = opt;
-      } else {
-        inject_score_alias = vr->score_alias;
-      }
-    }
-  }
-
-  SendFtProfileSearchResponse(*params, knn_sort_option, inject_score_alias,
-                              absl::MakeSpan(search_results), absl::MakeSpan(search_results),
-                              absl::MakeSpan(profile_results), took, rb, limited);
+  SendFtProfileSearchResponse(*params, score_sort, absl::Now() - start, &*exec, rb, limited);
 }
 
 // Appends the union of the sorted ranges [a, a_end) and [b, b_end) to `out`; a value present in
@@ -4242,32 +3919,15 @@ static std::optional<HnswLoadError> RunHnswAggregateLoad(
 
 // FT.AGGREGATE over a global HNSW KNN query. Returns false if an error was already sent.
 static bool AggregateHnswKnn(CommandContext* cmd_cntx, AggregateParams& params,
-                             string_view index_name, search::SearchAlgorithm& search_algo,
-                             const search::AstKnnNode* knn,
+                             string_view index_name, QueryPlan& plan,
                              std::vector<std::vector<SearchDocData>>& query_results) {
-  auto hnsw_index = GlobalHnswIndexRegistry::Instance().Get(params.index, knn->field);
-  if (!hnsw_index) {
-    cmd_cntx->rb()->SendError(string{index_name} + ": no such global hnsw index");
-    return false;
-  }
-
-  const size_t hnsw_width = search::ElementSize(hnsw_index->GetDataType());
-  if (knn->blob.empty() || knn->blob.size() % hnsw_width != 0) {
-    cmd_cntx->rb()->SendError("Parse error of vector parameters");
-    return false;
-  }
-  if (knn->blob.size() != hnsw_index->GetDim() * hnsw_width) {
-    cmd_cntx->rb()->SendError(
-        absl::StrCat("Wrong vector index dimensions, got: ", knn->blob.size() / hnsw_width,
-                     ", expected: ", hnsw_index->GetDim()));
-    return false;
-  }
-
+  const search::AstKnnNode* knn = plan.knn;
+  const auto& hnsw_index = plan.hnsw_index;
   const bool has_prefilter = knn->HasPreFilter();
   std::vector<absl::flat_hash_map<search::DocId, float>> text_scores(shard_set->size());
   std::optional<std::vector<search::GlobalDocId>> prefilter_ids;
   if (has_prefilter &&
-      !RunAggregatePrefilter(cmd_cntx, params, search_algo, text_scores, &prefilter_ids.emplace()))
+      !RunAggregatePrefilter(cmd_cntx, params, plan.algo, text_scores, &prefilter_ids.emplace()))
     return false;
 
   auto knn_results =
@@ -4283,34 +3943,18 @@ static bool AggregateHnswKnn(CommandContext* cmd_cntx, AggregateParams& params,
 }
 
 // FT.AGGREGATE over a global HNSW VECTOR_RANGE query. Bare range -> RangeQuery directly; AND-ed
-// with a filter -> pre-filter then intersect; OR/NOT -> unsupported. Returns false on error.
+// with a filter -> pre-filter then intersect. Returns false on error.
 static bool AggregateHnswRange(CommandContext* cmd_cntx, AggregateParams& params,
-                               string_view index_name, search::SearchAlgorithm& search_algo,
-                               const search::AstVectorRangeNode* vr,
+                               string_view index_name, QueryPlan& plan,
                                std::vector<std::vector<SearchDocData>>& query_results) {
-  auto* builder = cmd_cntx->rb();
-  search::AstExpr range_holder;
-  const search::AstVectorRangeNode* hnsw_range = vr;
-  bool has_prefilter = false;
-  if (!search_algo.IsBareVectorRange()) {
-    if (!search_algo.IsAndedVectorRange()) {
-      builder->SendError("Combining VECTOR_RANGE with OR/NOT is not supported on HNSW indexes");
-      return false;
-    }
-    range_holder = search_algo.ExtractVectorRangeAsPrefilter();
-    hnsw_range = range_holder->As<search::AstVectorRangeNode>();
-    has_prefilter = true;
-  }
-
-  auto hnsw_index = GetValidatedHnswRangeIndex(params.index, index_name, hnsw_range, builder);
-  if (!hnsw_index)
-    return false;
+  const search::AstVectorRangeNode* hnsw_range = plan.range;
+  const auto& hnsw_index = plan.hnsw_index;
+  const bool has_prefilter = plan.kind == QueryPlanKind::kHnswRangeFiltered;
 
   std::vector<absl::flat_hash_map<search::DocId, float>> text_scores(shard_set->size());
   std::optional<std::vector<search::GlobalDocId>> prefilter_ids;
   if (has_prefilter) {
-    if (!RunAggregatePrefilter(cmd_cntx, params, search_algo, text_scores,
-                               &prefilter_ids.emplace()))
+    if (!RunAggregatePrefilter(cmd_cntx, params, plan.algo, text_scores, &prefilter_ids.emplace()))
       return false;
     rng::sort(*prefilter_ids);  // sorted for the binary_search intersection below
   }
@@ -4438,15 +4082,11 @@ void CmdFtAggregate(CmdArgParser parser, CommandContext* cmd_cntx) {
   std::vector<aggregate::DocValues> values;
 
   if (params->joins.empty()) {
-    search::SearchAlgorithm search_algo;
-    if (!search_algo.Init(params->query, &params->params))
-      return builder->SendError("Query syntax error");
-
-    // Enable scorer: explicit SCORER param, or default BM25STD when ADDSCORES is set
-    if (params->scorer)
-      search_algo.SetScorer(*params->scorer);
-    else if (params->add_scores)
-      search_algo.SetScorer(search::ScorerSpec{});
+    QueryPlan plan;
+    if (auto err =
+            plan.Parse(params->query, {.params = &params->params,
+                                       .scorer = ActiveScorer(params->scorer, params->add_scores)}))
+      return cmd_cntx->SendError(*err);
 
     std::vector<std::vector<SearchDocData>> query_results(shard_set->size());
 
@@ -4457,36 +4097,27 @@ void CmdFtAggregate(CmdArgParser parser, CommandContext* cmd_cntx) {
       return;
     params->index = resolved_name;
 
-    auto [knn_node, knn] = TryPopHnswKnnNode(search_algo, params->index);
+    if (auto err = plan.Classify(resolved_name, index_name))
+      return cmd_cntx->SendError(*err);
 
-    if (!knn) {
-      auto ranges = search_algo.CollectVectorRangeNodes();
-      if (ranges.size() > 1 && rng::any_of(ranges, [&](const search::AstVectorRangeNode* r) {
-            return GlobalHnswIndexRegistry::Instance().Exist(params->index, r->field);
-          })) {
-        return builder->SendError(
-            "Combining multiple VECTOR_RANGE clauses with an HNSW index is not supported");
-      }
+    bool ok = false;
+    switch (plan.kind) {
+      case QueryPlanKind::kHnswKnn:
+      case QueryPlanKind::kHnswKnnFiltered:
+        ok = AggregateHnswKnn(cmd_cntx, *params, index_name, plan, query_results);
+        break;
+      case QueryPlanKind::kHnswRange:
+      case QueryPlanKind::kHnswRangeFiltered:
+        ok = AggregateHnswRange(cmd_cntx, *params, index_name, plan, query_results);
+        break;
+      case QueryPlanKind::kShardLocal:
+        if (const auto* vr = plan.algo.GetVectorRangeNode(); vr && vr->epsilon)
+          return cmd_cntx->SendError("EPSILON is supported only for HNSW VECTOR_RANGE");
+        ok = AggregateGeneric(cmd_cntx, *params, index_name, plan.algo, query_results);
+        break;
     }
-
-    if (knn) {
-      if (!AggregateHnswKnn(cmd_cntx, params.value(), index_name, search_algo, knn, query_results))
-        return;
-    } else if (auto* vr = search_algo.GetVectorRangeNode(); vr) {
-      if (GlobalHnswIndexRegistry::Instance().Exist(params->index, vr->field)) {
-        if (!AggregateHnswRange(cmd_cntx, params.value(), index_name, search_algo, vr,
-                                query_results))
-          return;
-      } else {
-        if (vr->epsilon)
-          return builder->SendError("EPSILON is supported only for HNSW VECTOR_RANGE");
-        if (!AggregateGeneric(cmd_cntx, params.value(), index_name, search_algo, query_results))
-          return;
-      }
-    } else {
-      if (!AggregateGeneric(cmd_cntx, params.value(), index_name, search_algo, query_results))
-        return;
-    }
+    if (!ok)
+      return;
 
     // ResultContainer is absl::flat_hash_map<std::string, search::SortableValue>
     // DocValues is absl::flat_hash_map<std::string_view, SortableValue>
