@@ -4,6 +4,8 @@
 
 #include "core/compact_object.h"
 
+#include <mimalloc.h>
+
 #include <atomic>
 
 // #define XXH_INLINE_ALL
@@ -391,10 +393,18 @@ struct PendingRead {
   const void* ptr = nullptr;
   std::atomic<uint32_t> refcnt{0};
   bool orphaned = false;
+  bool standalone = false;  // Aligned disk buffer, independent of the shard pin map.
 
   // Any-thread: decrement refcnt. After this returns, the caller must not
   // touch the pin again — the owning thread may reap it on the next drain.
   void UnpinRead() {
+    if (standalone) {
+      if (refcnt.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        this->~PendingRead();
+        mi_free(this);
+      }
+      return;
+    }
     refcnt.fetch_sub(1, std::memory_order_release);
   }
 };
@@ -1084,6 +1094,23 @@ void CompactObj::ReserveString(size_t size) {
 void CompactObj::AppendString(std::string_view str) {
   DCHECK_EQ(taglen_, LARGE_STR_TAG);
   u_.large_str.AppendString(str, tl.local_mr);
+}
+
+cmn::BorrowedString CompactObj::StrEncoding::AllocateReadBuffer(size_t length, size_t alignment,
+                                                                absl::Span<uint8_t>* dest) const {
+  CHECK_GT(length, 0u);
+  CHECK_GT(alignment, 0u);
+  CHECK_LE(length, SIZE_MAX - alignment - sizeof(PendingRead));
+  const size_t capacity = (length + alignment - 1) / alignment * alignment;
+
+  // Put the refcount immediately before the aligned O_DIRECT destination.
+  void* mem = mi_malloc_aligned_at(sizeof(PendingRead) + capacity, alignment, sizeof(PendingRead));
+  CHECK(mem);
+  auto* pin = new (mem) PendingRead{};
+  pin->standalone = true;
+  pin->refcnt.store(1, memory_order_relaxed);
+  *dest = {reinterpret_cast<uint8_t*>(pin + 1), capacity};
+  return {{reinterpret_cast<const char*>(dest->data()), length}, 0, enc_, pin};
 }
 
 std::optional<cmn::BorrowedString> CompactObj::TryBorrow() const {
