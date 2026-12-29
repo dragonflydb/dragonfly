@@ -1659,4 +1659,24 @@ TEST_F(ZSetFamilyTest, EmptyStoreDeletesForeignTypeDest) {
   EXPECT_THAT(Run({"EXISTS", "dest"}), IntArg(0));
 }
 
+TEST_F(ZSetFamilyTest, BlockingInvalidTimeouts) {
+  for (std::string_view cmd : {"BZPOPMIN"sv, "BZPOPMAX"sv}) {
+    EXPECT_THAT(Run({cmd, "z", "nan"}), ErrArg("timeout is not a float or out of range")) << cmd;
+    EXPECT_THAT(Run({cmd, "z", "-nan"}), ErrArg("timeout is not a float or out of range")) << cmd;
+    EXPECT_THAT(Run({cmd, "z", "-1"}), ErrArg("timeout is negative")) << cmd;
+    EXPECT_THAT(Run({cmd, "z", "-inf"}), ErrArg("timeout is negative")) << cmd;
+    EXPECT_THAT(Run({cmd, "z", "inf"}), ErrArg("timeout is out of range")) << cmd;
+    EXPECT_THAT(Run({cmd, "z", "5000000"}), ErrArg("timeout is out of range")) << cmd;
+  }
+
+  EXPECT_THAT(Run({"BZMPOP", "nan", "1", "z", "MIN"}),
+              ErrArg("timeout is not a float or out of range"));
+  EXPECT_THAT(Run({"BZMPOP", "-nan", "1", "z", "MIN"}),
+              ErrArg("timeout is not a float or out of range"));
+  EXPECT_THAT(Run({"BZMPOP", "-1", "1", "z", "MIN"}), ErrArg("timeout is negative"));
+  EXPECT_THAT(Run({"BZMPOP", "-inf", "1", "z", "MIN"}), ErrArg("timeout is negative"));
+  EXPECT_THAT(Run({"BZMPOP", "inf", "1", "z", "MIN"}), ErrArg("timeout is out of range"));
+  EXPECT_THAT(Run({"BZMPOP", "5000000", "1", "z", "MIN"}), ErrArg("timeout is out of range"));
+}
+
 }  // namespace dfly
