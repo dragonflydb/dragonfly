@@ -820,6 +820,8 @@ void Metrics::Print(uint64_t uptime, const CommandRegistry* registry, DflyCmd* d
                       {"client throttling"}, &resp->body());
     AppendMetricValue("tiered_overload", m.tiered_stats.total_stash_overflows, {"type"},
                       {"stash overflows"}, &resp->body());
+    AppendMetricValue("tiered_overload", m.tiered_stats.total_grow_limit_hits, {"type"},
+                      {"grow limit hits"}, &resp->body());
     AppendMetricValue("tiered_overload", m.tiered_stats.total_failed_grows, {"type"},
                       {"failed grows"}, &resp->body());
 
