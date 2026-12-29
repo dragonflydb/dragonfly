@@ -49,6 +49,11 @@ _SMOVE = (
     "(#8875), as Redis does"
 )
 
+_GROUP_LAG = (
+    "dragonfly now excludes trimmed entries from the consumer group lag and forgets entries-read on "
+    "XGROUP SETID without ENTRIESREAD (#9036), as Redis does"
+)
+
 _JSON_RESP3 = (
     "dragonfly now answers a JSON legacy path with the bare value and wraps the whole JSON.TYPE "
     "reply in one array under RESP3 (#8845), as Redis does"
@@ -144,6 +149,15 @@ DIVERGENCES: dict[str, tuple[tuple[str, ...] | None, str]] = {
     "test/test_dragonfly/test_scripting_dragonfly.py::test_hincrbyfloat_replies_with_a_double": (
         _RESP3,
         _FLOAT_INCR,
+    ),
+    "test/test_mixins/test_stream_groups.py::test_xgroup_setid_entries_read": (_BOTH, _GROUP_LAG),
+    "test/test_mixins/test_stream_groups.py::test_xinfo_groups_lag_with_deleted_entries": (
+        _BOTH,
+        _GROUP_LAG,
+    ),
+    "test/test_mixins/test_stream_groups.py::test_xinfo_groups_lag_after_trimming_past_the_group": (
+        _BOTH,
+        _GROUP_LAG,
     ),
     "test/test_stack/test_json.py::test_jsonstrlen": (_RESP3, _JSON_RESP3),
     "test/test_stack/test_json.py::test_toggle": (_RESP3, _JSON_RESP3),

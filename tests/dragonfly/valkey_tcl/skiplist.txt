@@ -31,6 +31,11 @@ XSETID errors on negative offset
 XSETID cannot set the maximal tombstone with larger ID
 XSETID cannot set the offset to less than the length
 
+# --- Fixed in Dragonfly, but the pinned revision still expects lag to count trimmed unread
+# entries. Valkey changed both tests in valkey-io/valkey#4983; remove when bumping the pin ---
+Consumer group lag with XTRIM
+Consumer group lag with XADD trimming
+
 # --- Blocking XREAD not registered as a blocked client (wait_for_blocked_clients timeout) ---
 XREAD with same stream name multiple times should work
 XREAD + multiple XADD inside transaction
