@@ -357,8 +357,8 @@ void AclFamily::StreamUpdatesToConnections(
 
     auto* cntx = static_cast<ConnectionContext*>(connection->cntx());
     if (const User* user = find_user(cntx->authed_username)) {
-      // ACL LOAD has a sequence of evict->stream->evict, so deny the just evicted connections here
-      // which are closing, otherwise they would restore their credentials below.
+      // ACL LOAD runs evict -> stream -> evict. Keep closing connections empty so we don't
+      // restore credentials on a connection that was just evicted.
       if (cntx->conn_closing) {
         cntx->SetAclCredentials({});
         return;
@@ -385,7 +385,8 @@ void AclFamily::EvictConnections(absl::FunctionRef<bool(const ConnectionContext&
       auto* connection = static_cast<facade::Connection*>(conn);
       auto* cntx = static_cast<ConnectionContext*>(connection->cntx());
       if (cntx && pred(*cntx)) {
-        // Shutting down the socket can leave parsed commands waiting to run.
+        // Already-parsed pipelined commands can still execute while the socket closes,
+        // so clear credentials now to make sure they get rejected.
         cntx->SetAclCredentials({});
         connections.push_back(connection->Borrow());
       }
@@ -437,8 +438,7 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
   if (!exists)
     return;
 
-  // Namespace is set once during the AUTH step and cannot be modified later, so if namespace has
-  // changed, then evict all connections.
+  // Namespace is only set during AUTH and can't be updated in place, so evict all connections.
   if (namespace_changed) {
     EvictConnections(
         [username](const ConnectionContext& cntx) { return cntx.authed_username == username; });
@@ -447,7 +447,7 @@ void AclFamily::SetUser(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   StreamUpdatesToConnections([&](string_view name) { return name == username ? &user : nullptr; });
 
-  // Only evict those connections that have a forbidden subscription once updates are streamed.
+  // After streaming updates, evict connections still subscribed to a now-forbidden channel.
   if (reset_channels && !user.PubSub().all_channels) {
     EvictConnections([&](const ConnectionContext& cntx) {
       return cntx.authed_username == username && HasForbiddenSubscription(cntx, user.PubSub());

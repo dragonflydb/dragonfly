@@ -447,7 +447,7 @@ async def test_acl_updates_default_user_connections(df_factory, tmp_dir, command
     await get_denied()
     assert await default_client.ping()
 
-    # Only subscribers of channels the new rules forbid are dropped.
+    # Subscribers on channels forbidden by the new rules should be dropped.
     async with async_timeout.timeout(5):
         assert await dropped_reader.read() == b""
 
@@ -793,7 +793,7 @@ async def test_geosearchstore_acl_dryrun(async_client):
 
 @assert_eventually
 async def wait_for_client_disconnect(admin, client_id):
-    # SETUSER replies before disconnecting clients. Check the old ID in case of a reconnect.
+    # Eviction can finish after the command replies; check the old ID in case the client reconnects.
     assert all(int(client["id"]) != client_id for client in await admin.client_list())
 
 
@@ -931,7 +931,7 @@ async def test_acl_blocks_queued_write_on_eviction(df_server, tmp_dir, initial_w
     await admin.set("foo", "before")
 
     if command == "ACL LOAD":
-        # LOAD evicts Alice before streaming the new permissions to remaining connections.
+        # Move Alice to ns2 in the ACL file so LOAD evicts her before streaming new rules.
         acl = create_temp_file("user alice on >pass NAMESPACE:ns2 ~* +@all\n", tmp_dir)
         await admin.execute_command("CONFIG", "SET", "aclfile", acl)
 
@@ -957,7 +957,8 @@ async def test_acl_channel_reset_keeps_unsubscribed_client(df_server):
     alice = df_server.client(username="alice", password="pass")
     old_id = await alice.client_id()
 
-    # Reapplying the channel rules keeps the connection, but the queued SET must see -@write.
+    # Resetting channels shouldn't evict an unsubscribed client,
+    # but the queued SET must still see -@write.
     async with alice.pipeline(transaction=False) as pipe:
         pipe.execute_command("ACL SETUSER alice resetchannels &news -@write")
         pipe.set("foo", "unexpected")
@@ -1106,11 +1107,11 @@ async def test_acl_setuser_updates_memcached_connections(df_server):
     await admin.execute_command("ACL SETUSER default -@read")
     await wait_for(False)
 
-    # Restoring all channels in the same command keeps the connection and refreshes its rules.
+    # Re-granting allchannels in the same command shouldn't evict the connection.
     await admin.execute_command("ACL SETUSER default +@read resetchannels allchannels")
     await wait_for(True)
 
-    # Memcached has no subscriptions. The same socket should pick up the changed read rule.
+    # Memcached connections have no pub/sub subscriptions, so resetchannels shouldn't evict them.
     await admin.execute_command("ACL SETUSER default resetchannels -@read")
     await wait_for(False)
     writer.close()
