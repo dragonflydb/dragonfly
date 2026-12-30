@@ -186,7 +186,15 @@ SBF::~SBF() {
 }
 
 SBF& SBF::operator=(SBF&& src) noexcept {
+  if (this == &src)
+    return *this;
+
+  PMR_NS::memory_resource* mr = filters_.get_allocator().resource();
+  for (auto& f : filters_)
+    f.Destroy(mr);
   filters_.clear();
+
+  CHECK(filters_.get_allocator() == src.filters_.get_allocator());
   filters_.swap(src.filters_);
   grow_factor_ = src.grow_factor_;
   fp_prob_ = src.fp_prob_;
