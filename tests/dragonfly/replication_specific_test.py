@@ -891,6 +891,7 @@ async def test_xreadgroup_replication(replication):
             assert m_dict["last-delivered-id"] == r_dict["last-delivered-id"]
             assert m_dict["entries-read"] == r_dict["entries-read"]
             assert m_dict["entries-read"] == expected_entries_read
+            assert m_dict["lag"] == r_dict["lag"]
             assert m_dict["pending"] == r_dict["pending"]
             assert m_dict["pending"] == expected_pending
             assert m_dict["consumers"] == r_dict["consumers"]
@@ -952,6 +953,13 @@ async def test_xreadgroup_replication(replication):
 
     await check_all_replicas_finished([c_replica], c_master)
     await compare_group_info("mystream", 1, 1)
+
+    # XCLAIM that claims nothing but moves the group's last id resets entries-read on both sides
+    await c_master.execute_command("XADD mystream 3000-0 tmp tmp")
+    await c_master.execute_command("XCLAIM mystream mygroup worker1 0 3000-0 LASTID 3000-0")
+
+    await check_all_replicas_finished([c_replica], c_master)
+    await compare_group_info("mystream", 1, None)
 
 
 """

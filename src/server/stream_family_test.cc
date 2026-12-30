@@ -1477,6 +1477,20 @@ TEST_F(StreamFamilyTest, Xclaim) {
   Run({"xclaim", "foo", "group", "bob", "0", "1-6", "LASTID", "1-9"});
   resp = Run({"xinfo", "groups", "foo"});
   EXPECT_EQ(resp.GetVec()[0].GetVec()[7], "1-9");
+
+  // LASTID moves the cursor to a deleted entry. Nothing is unread, so the lag must not come from
+  // the read counter of the old cursor.
+  Run("XADD bar 1-0 k v");
+  Run("XADD bar 2-0 k v");
+  Run("XADD bar 3-0 k v");
+  Run("XGROUP CREATE bar group 0");
+  Run("XREADGROUP GROUP group alice COUNT 1 STREAMS bar >");
+  Run("XDEL bar 3-0");
+  Run("XCLAIM bar group bob 0 1-0 LASTID 3-0 JUSTID");
+  resp = Run("XINFO GROUPS bar");
+  EXPECT_THAT(resp.GetVec()[0].GetVec(),
+              ElementsAre("name", "group", "consumers", IntArg(2), "pending", IntArg(1),
+                          "last-delivered-id", "3-0", "entries-read", kMatchNil, "lag", IntArg(0)));
 }
 
 TEST_F(StreamFamilyTest, XTrim) {
@@ -1785,6 +1799,26 @@ TEST_F(StreamFamilyTest, XInfoGroups) {
   EXPECT_THAT(resp.GetVec()[0].GetVec(),
               ElementsAre("name", "mygroup", "consumers", IntArg(2), "pending", IntArg(0),
                           "last-delivered-id", "2-0", "entries-read", IntArg(2), "lag", IntArg(0)));
+
+  // Deleting the delivery cursor preserves lag across subsequent appends and partial reads.
+  Run("XDEL mystream 2-0");
+  EXPECT_THAT(Run("XINFO GROUPS mystream").GetVec()[0].GetVec()[11], IntArg(0));
+  Run("XADD mystream 3-0 job next");
+  EXPECT_THAT(Run("XINFO GROUPS mystream").GetVec()[0].GetVec()[11], IntArg(1));
+  Run("XADD mystream 4-0 job later");
+  Run("XREADGROUP GROUP mygroup consumer1 COUNT 1 STREAMS mystream >");
+  resp = Run("XINFO GROUPS mystream");
+  EXPECT_THAT(resp.GetVec()[0].GetVec(),
+              ElementsAre("name", "mygroup", "consumers", IntArg(2), "pending", IntArg(1),
+                          "last-delivered-id", "3-0", "entries-read", IntArg(3), "lag", IntArg(1)));
+
+  // Trim one unread entry after deleting the cursor again. Only 5-0 remains.
+  Run("XDEL mystream 3-0");
+  Run("XADD mystream 5-0 job last");
+  Run("XTRIM mystream MINID 5-0");
+  EXPECT_THAT(Run("XINFO GROUPS mystream").GetVec()[0].GetVec()[11], IntArg(1));
+  Run("XREADGROUP GROUP mygroup consumer1 COUNT 1 STREAMS mystream >");
+  EXPECT_THAT(Run("XINFO GROUPS mystream").GetVec()[0].GetVec()[11], IntArg(0));
 }
 
 TEST_F(StreamFamilyTest, XInfoConsumers) {
@@ -2257,12 +2291,13 @@ TEST_F(StreamFamilyTest, ConsumerGroupLagWithTombstoneAfterLastId) {
   // Read 3 more messages (COUNT 3 will read 7-0, 8-0, 9-0)
   Run("XREADGROUP GROUP g1 c11 COUNT 3 STREAMS x >");
   Run("XDEL x 9-0");
-  // Now there is a tombstone in the stream after the consumer group last_id
-  // so the lag can't be calculated
+
+  // Deleting the last delivered entry leaves every later entry in place, so the lag stays exact:
+  // 10-0 is the one entry not delivered yet (#8830)
   resp = Run("XINFO STREAM x FULL");
   EXPECT_THAT(resp.GetVec()[17].GetVec()[0].GetVec(),
               ElementsAre("name", "g1", "last-delivered-id", "9-0", "entries-read", IntArg(9),
-                          "lag", kMatchNil, "pel-count", _, "pending", _, "consumers", _));
+                          "lag", IntArg(1), "pel-count", _, "pending", _, "consumers", _));
 
   // Read one more message to catch up
   Run("XREADGROUP GROUP g1 c12 COUNT 1 STREAMS x >");
@@ -2270,6 +2305,15 @@ TEST_F(StreamFamilyTest, ConsumerGroupLagWithTombstoneAfterLastId) {
   EXPECT_THAT(resp.GetVec()[17].GetVec()[0].GetVec(),
               ElementsAre("name", "g1", "last-delivered-id", "10-0", "entries-read", IntArg(10),
                           "lag", IntArg(0), "pel-count", _, "pending", _, "consumers", _));
+
+  // A tombstone after the consumer group last_id means the lag can't be calculated
+  Run("XADD x 11-0 data k");
+  Run("XADD x 12-0 data l");
+  Run("XDEL x 12-0");
+  resp = Run("XINFO STREAM x FULL");
+  EXPECT_THAT(resp.GetVec()[17].GetVec()[0].GetVec(),
+              ElementsAre("name", "g1", "last-delivered-id", "10-0", "entries-read", IntArg(10),
+                          "lag", kMatchNil, "pel-count", _, "pending", _, "consumers", _));
 }
 
 // Test consumer group lag with XTRIM
@@ -2327,13 +2371,21 @@ TEST_F(StreamFamilyTest, ConsumerGroupLagWithXTrim) {
   resp = Run("XINFO STREAM x FULL");
   EXPECT_THAT(resp.GetVec()[17].GetVec()[0].GetVec(),
               ElementsAre("name", "g1", "last-delivered-id", "5-0", "entries-read", IntArg(5),
-                          "lag", IntArg(2), "pel-count", _, "pending", _, "consumers", _));
+                          "lag", IntArg(1), "pel-count", _, "pending", _, "consumers", _));
   EXPECT_THAT(resp.GetVec()[17].GetVec()[1].GetVec(),
               ElementsAre("name", "g2", "last-delivered-id", "0-0", "entries-read", kMatchNil,
                           "lag", IntArg(1), "pel-count", _, "pending", _, "consumers", _));
 
   // Read all remaining with g1
   Run("XREADGROUP GROUP g1 c11 STREAMS x >");
+  resp = Run("XINFO STREAM x FULL");
+  EXPECT_THAT(resp.GetVec()[17].GetVec()[0].GetVec(),
+              ElementsAre("name", "g1", "last-delivered-id", "7-0", "entries-read", IntArg(7),
+                          "lag", IntArg(0), "pel-count", _, "pending", _, "consumers", _));
+
+  // Removing every entry, including an unread one, leaves nothing to read
+  Run("XADD x 8-0 data h");
+  Run("XDEL x 7-0 8-0");
   resp = Run("XINFO STREAM x FULL");
   EXPECT_THAT(resp.GetVec()[17].GetVec()[0].GetVec(),
               ElementsAre("name", "g1", "last-delivered-id", "7-0", "entries-read", IntArg(7),
@@ -2395,7 +2447,7 @@ TEST_F(StreamFamilyTest, ConsumerGroupLagWithXAddTrimming) {
   resp = Run("XINFO STREAM x FULL");
   EXPECT_THAT(resp.GetVec()[17].GetVec()[0].GetVec(),
               ElementsAre("name", "g1", "last-delivered-id", "5-0", "entries-read", IntArg(5),
-                          "lag", IntArg(3), "pel-count", _, "pending", _, "consumers", _));
+                          "lag", IntArg(2), "pel-count", _, "pending", _, "consumers", _));
   EXPECT_THAT(resp.GetVec()[17].GetVec()[1].GetVec(),
               ElementsAre("name", "g2", "last-delivered-id", "0-0", "entries-read", kMatchNil,
                           "lag", IntArg(2), "pel-count", _, "pending", _, "consumers", _));
@@ -2463,6 +2515,17 @@ TEST_F(StreamFamilyTest, XGroupSetIdEntriesRead) {
       resp.GetVec()[0].GetVec(),
       ElementsAre("name", "mygroup", "consumers", IntArg(0), "pending", IntArg(0),
                   "last-delivered-id", "2000-0", "entries-read", kMatchNil, "lag", IntArg(0)));
+
+  // Without ENTRIESREAD the old counter is dropped, as in Redis, so catching up reports no lag
+  Run("XGROUP SETID mystream mygroup 0 ENTRIESREAD 0");
+  Run("XGROUP SETID mystream mygroup $");
+  Run("XADD mystream 3000-0 key val");
+  Run("XREADGROUP GROUP mygroup c1 COUNT 1 STREAMS mystream >");
+  resp = Run("XINFO GROUPS mystream");
+  EXPECT_THAT(
+      resp.GetVec()[0].GetVec(),
+      ElementsAre("name", "mygroup", "consumers", IntArg(1), "pending", IntArg(1),
+                  "last-delivered-id", "3000-0", "entries-read", IntArg(2), "lag", IntArg(0)));
 }
 
 TEST_F(StreamFamilyTest, XGroupSetIdRejectsBadEntriesRead) {
