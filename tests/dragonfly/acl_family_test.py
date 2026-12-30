@@ -406,7 +406,8 @@ async def test_good_acl_file(df_factory, tmp_dir):
     assert "user default on nopass ~* &* +@all $all" in result
 
 
-async def test_acl_load_updates_default_user_connections(df_factory, tmp_dir):
+@pytest.mark.parametrize("command", ["LOAD", "SETUSER"])
+async def test_acl_updates_default_user_connections(df_factory, tmp_dir, command):
     admin_rule = "user admin on >pass ~* &* +@all\n"
     acl = create_temp_file("user default on nopass ~* &* +@all\n" + admin_rule, tmp_dir)
     df = df_factory.create(aclfile=acl)
@@ -425,11 +426,14 @@ async def test_acl_load_updates_default_user_connections(df_factory, tmp_dir):
     kept_reader, kept_writer = await subscribe("news")
     dropped_reader, dropped_writer = await subscribe("secret")
 
-    with open(acl, "w") as f:
-        f.write("user default on nopass ~* &news -@all +ping +publish\n" + admin_rule)
     admin = df.client()
     await admin.execute_command("AUTH admin pass")
-    await admin.execute_command("ACL LOAD")
+    if command == "LOAD":
+        with open(acl, "w") as f:
+            f.write("user default on nopass ~* &news -@all +ping +publish\n" + admin_rule)
+        await admin.execute_command("ACL LOAD")
+    else:
+        await admin.execute_command("ACL SETUSER default resetchannels &news -@all +ping +publish")
 
     # Updates reach open connections asynchronously after the reply.
     @assert_eventually
@@ -443,7 +447,7 @@ async def test_acl_load_updates_default_user_connections(df_factory, tmp_dir):
     await get_denied()
     assert await default_client.ping()
 
-    # Like Valkey, only subscribers of channels the reload forbids are dropped.
+    # Subscribers on channels forbidden by the new rules should be dropped.
     async with async_timeout.timeout(5):
         assert await dropped_reader.read() == b""
 
@@ -787,6 +791,12 @@ async def test_geosearchstore_acl_dryrun(async_client):
     assert "no permissions" in resp.lower()
 
 
+@assert_eventually
+async def wait_for_client_disconnect(admin, client_id):
+    # Eviction can finish after the command replies; check the old ID in case the client reconnects.
+    assert all(int(client["id"]) != client_id for client in await admin.client_list())
+
+
 async def test_namespaces(df_server):
     admin = df_server.client()
     assert await admin.execute_command("SET foo admin") == "OK"
@@ -829,12 +839,7 @@ async def test_namespaces(df_server):
         old_id = await client.client_id()
         await admin.execute_command(f"ACL SETUSER adi NAMESPACE:{namespace}")
 
-        # SETUSER replies before disconnecting clients. Check the old ID in case of a reconnect.
-        @assert_eventually
-        async def disconnected():
-            assert all(int(c["id"]) != old_id for c in await admin.client_list())
-
-        await disconnected()
+        await wait_for_client_disconnect(admin, old_id)
 
     await move_adi(adi, "ns2")
     async with df_server.client(username="adi", password="adi_pass") as moved:
@@ -900,7 +905,73 @@ async def test_acl_pub_sub_auth(df_factory):
     assert res == ["psubscribe", "bar", 3]
 
 
-async def test_acl_revoke_pub_sub_while_subscribed(df_factory):
+@pytest.mark.parametrize(
+    "initial_write, command",
+    [
+        ("+@write", "ACL SETUSER alice NAMESPACE:ns2 -@write"),
+        ("-@write", "ACL SETUSER alice NAMESPACE:ns2 +@write"),
+        ("+@write", "ACL SETUSER alice NAMESPACE:ns2"),
+        ("+@write", "ACL DELUSER alice"),
+        ("-@write", "ACL LOAD"),
+    ],
+)
+@dfly_args(
+    {
+        "proactor_threads": 1,
+        "enable_resp_io_loop_v2": "true",
+        "enable_pipeline_squashing_v2": "false",
+    }
+)
+async def test_acl_blocks_queued_write_on_eviction(df_server, tmp_dir, initial_write, command):
+    from redis.asyncio.retry import Retry
+    from redis.backoff import NoBackoff
+
+    admin = df_server.client()
+    await admin.execute_command(f"ACL SETUSER alice ON >pass +@all {initial_write} ~* allchannels")
+    await admin.set("foo", "before")
+
+    if command == "ACL LOAD":
+        # Move Alice to ns2 in the ACL file so LOAD evicts her before streaming new rules.
+        acl = create_temp_file("user alice on >pass NAMESPACE:ns2 ~* +@all\n", tmp_dir)
+        await admin.execute_command("CONFIG", "SET", "aclfile", acl)
+
+    alice = df_server.client(username="alice", password="pass", retry=Retry(NoBackoff(), 0))
+    old_id = await alice.client_id()
+
+    async with alice.pipeline(transaction=False) as pipe:
+        pipe.execute_command(*command.split())
+        pipe.set("foo", "unexpected")
+        try:
+            await pipe.execute(raise_on_error=False)
+        except redis.exceptions.ConnectionError:
+            # Eviction can close the socket before the replies arrive.
+            pass
+
+    await wait_for_client_disconnect(admin, old_id)
+    assert await admin.get("foo") == "before"
+
+
+async def test_acl_channel_reset_keeps_unsubscribed_client(df_server):
+    admin = df_server.client()
+    await admin.execute_command("ACL SETUSER alice ON >pass +@all ~* &news")
+    alice = df_server.client(username="alice", password="pass")
+    old_id = await alice.client_id()
+
+    # Resetting channels shouldn't evict an unsubscribed client,
+    # but the queued SET must still see -@write.
+    async with alice.pipeline(transaction=False) as pipe:
+        pipe.execute_command("ACL SETUSER alice resetchannels &news -@write")
+        pipe.set("foo", "unexpected")
+        replies = await pipe.execute(raise_on_error=False)
+
+    assert replies[0] == "OK"
+    assert isinstance(replies[1], redis.exceptions.NoPermissionError)
+    assert await alice.client_id() == old_id
+    assert await admin.get("foo") is None
+
+
+@pytest.mark.parametrize("rules", ["resetchannels", "resetchannels &other"])
+async def test_acl_revoke_pub_sub_while_subscribed(df_factory, rules):
     df = df_factory.create()
     df.start()
     publisher = df.client()
@@ -958,7 +1029,7 @@ async def test_acl_revoke_pub_sub_while_subscribed(df_factory):
     await publisher.execute_command("ACL SETUSER kostas +SUBSCRIBE +UNSUBSCRIBE")
 
     subscribe_task = asyncio.create_task(subscribe_worker(subscriber_obj))
-    await publisher.execute_command("ACL SETUSER kostas resetchannels")
+    await publisher.execute_command(f"ACL SETUSER kostas {rules}")
     await publish_worker(publisher)
     with pytest.raises((redis.exceptions.ConnectionError, redis.exceptions.NoPermissionError)):
         await subscribe_task
@@ -1036,11 +1107,11 @@ async def test_acl_setuser_updates_memcached_connections(df_server):
     await admin.execute_command("ACL SETUSER default -@read")
     await wait_for(False)
 
-    await admin.execute_command("ACL SETUSER default +@read")
+    # Re-granting allchannels in the same command shouldn't evict the connection.
+    await admin.execute_command("ACL SETUSER default +@read resetchannels allchannels")
     await wait_for(True)
 
-    # resetchannels evicts the default user's connections, memcached ones included.
-    await admin.execute_command("ACL SETUSER default resetchannels")
-    async with async_timeout.timeout(5):
-        assert await reader.read() == b""
+    # Memcached connections have no pub/sub subscriptions, so resetchannels shouldn't evict them.
+    await admin.execute_command("ACL SETUSER default resetchannels -@read")
+    await wait_for(False)
     writer.close()
