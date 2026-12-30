@@ -48,7 +48,7 @@ error_code AofSyncFile(const string& path) {
   auto res = OpenLinux(path, O_RDONLY, 0);
   if (!res)
     return res.error();
-  RETURN_ON_ERR((*res)->FSync(IORING_FSYNC_DATASYNC));
+  RETURN_ON_ERR((*res)->FSync(0));
   return (*res)->Close();
 }
 

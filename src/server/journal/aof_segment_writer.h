@@ -19,7 +19,7 @@ namespace dfly {
 // fsyncs directory dir, so that names created, renamed or removed in it are durable.
 std::error_code AofSyncDir(const std::string& dir);
 
-// fdatasyncs the file at path.
+// fsyncs the file at path, including its modification time, which orders snapshots on load.
 std::error_code AofSyncFile(const std::string& path);
 
 // Writes one AOF segment. Not thread safe: all calls, including Open and Shutdown, must run
