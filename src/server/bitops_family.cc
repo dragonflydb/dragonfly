@@ -645,7 +645,8 @@ bool Overflow::UIntOverflow(int64_t incr, size_t total_bits, int64_t* value) con
   if (underflow || result > max) {
     switch (type) {
       case Overflow::WRAP:
-        // safe to do, won't overflow, both incr and value are <= than 2^63 - 1
+        // Modular uint64 addition; masking with max yields the wrapped value for both overflow
+        // and underflow.
         *value = result & max;
         break;
       case Overflow::SAT:
