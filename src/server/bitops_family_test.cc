@@ -808,6 +808,25 @@ TEST_F(BitOpsFamilyTest, BitFieldOverflowUnderflow) {
               RespElementsAre(IntArg(255)));
   ASSERT_THAT(Run({"bitfield", "foo", "get", "u8", "0"}), RespElementsAre(IntArg(255)));
 
+  // unsigned underflow saturates to 0, for both existing and missing keys
+  ASSERT_THAT(Run({"bitfield", "foo", "overflow", "sat", "incrby", "u8", "0", "-300"}),
+              RespElementsAre(IntArg(0)));
+  ASSERT_THAT(Run({"bitfield", "foo", "get", "u8", "0"}), RespElementsAre(IntArg(0)));
+  ASSERT_THAT(Run({"bitfield", "missing", "overflow", "sat", "incrby", "u16", "0", "-1"}),
+              RespElementsAre(IntArg(0)));
+  ASSERT_THAT(Run({"bitfield", "missing", "get", "u16", "0"}), RespElementsAre(IntArg(0)));
+
+  // decrementing exactly to 0 is not an underflow, and the field is usable after saturation
+  Run({"bitfield", "foo", "set", "u32", "0", "3"});
+  ASSERT_THAT(Run({"bitfield", "foo", "overflow", "sat", "incrby", "u32", "0", "-3", "incrby",
+                   "u32", "0", "-4", "incrby", "u32", "0", "1"}),
+              RespArray(ElementsAre(IntArg(0), IntArg(0), IntArg(1))));
+
+  // unsigned underflow with wrap
+  Run({"bitfield", "foo", "set", "u8", "0", "5"});
+  ASSERT_THAT(Run({"bitfield", "foo", "overflow", "wrap", "incrby", "u8", "0", "-10"}),
+              RespElementsAre(IntArg(251)));
+
   // unsigned 63 bit
   Run({"bitfield", "foo", "set", "u63", "0", "0"});
   ASSERT_THAT(Run({"bitfield", "foo", "overflow", "sat", "set", "u63", "0", StrCat(max)}),
