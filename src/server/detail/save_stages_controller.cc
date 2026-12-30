@@ -492,6 +492,14 @@ GenericError SaveStagesController::FinalizeFileMovement() {
 
   bool has_error = bool(cntx_.GetError());
 
+  // The last file is the one LoadPath() finds. Must precede the sync, which persists the time too.
+  if (!has_error) {
+    const string path = snapshots_.back().second.string();
+    error_code mark_ec = snapshot_storage_->MarkNewest(path, GetFlag(FLAGS_dbfilename));
+    LOG_IF(WARNING, mark_ec) << "Can't order " << path
+                             << " after the existing snapshots: " << mark_ec.message();
+  }
+
   // The files must be durable before the renames publish them. A failed sync fails the save,
   // unless TolerateUnsupportedSync() lets a plain save go on without it.
   if (!has_error && SyncSnapshotFiles())

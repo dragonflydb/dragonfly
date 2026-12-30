@@ -49,6 +49,13 @@ class SnapshotStorage {
     return false;
   }
 
+  // Makes LoadPath() prefer the closed but not yet published file at `path` over the snapshots
+  // that already match `dbfilename` in its directory, even if the wall clock has stepped back
+  // since they were saved. Cloud files are timestamped by the storage service, not by our clock.
+  virtual std::error_code MarkNewest(const std::string& path, std::string_view dbfilename) {
+    return {};
+  }
+
   // Makes the closed file at `path` durable. Cloud files are durable once Close() publishes them.
   virtual std::error_code SyncFile(const std::string& path) {
     return {};
@@ -79,6 +86,8 @@ class FileSnapshotStorage : public SnapshotStorage {
 
   io::Result<std::string, GenericError> LoadPath(std::string_view dir,
                                                  std::string_view dbfilename) override;
+
+  std::error_code MarkNewest(const std::string& path, std::string_view dbfilename) override;
 
   std::error_code SyncFile(const std::string& path) override;
 

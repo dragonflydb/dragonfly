@@ -263,6 +263,36 @@ async def test_dbfilenames(
             assert await DebugPopulateSeeder.capture(client) == start_capture
 
 
+@pytest.mark.parametrize("format", FILE_FORMATS)
+async def test_load_newest_after_clock_step_back(df_factory, tmp_dir: Path, format: str):
+    """
+    A snapshot saved after the wall clock stepped back is still the one loaded on restart.
+    """
+    prefix = f"test-clock-step-{format}-"
+    df_args = {**BASIC_ARGS, "dbfilename": prefix + "{{timestamp}}"}
+    if format == "RDB":
+        df_args["nodf_snapshot_format"] = None
+
+    with df_factory.create(**df_args) as df_server:
+        async with df_server.client() as client:
+            await client.set("key", "old")
+            await client.execute_command("SAVE", format)
+
+            # Dating the snapshot an hour ahead is equivalent to stepping the clock back.
+            future = time.time() + 3600
+            for file in tmp_dir.glob(prefix + "*"):
+                os.utime(file, (future, future))
+
+            await asyncio.sleep(1)  # {timestamp} has whole seconds
+            await client.set("key", "new")
+            await client.execute_command("SAVE", format)
+
+    with df_factory.create(**df_args) as df_server:
+        async with df_server.client() as client:
+            await wait_available_async(client)
+            assert await client.get("key") == "new"
+
+
 @dfly_args(
     {
         **BASIC_ARGS,

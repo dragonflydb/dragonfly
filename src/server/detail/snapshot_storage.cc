@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 
 #include "base/logging.h"
@@ -604,6 +605,31 @@ io::Result<vector<string>, GenericError> SnapshotStorage::ExpandSnapshot(const s
   return files;
 }
 
+namespace {
+
+// Returns the most recently modified RDB or DFS summary file that matches `path`, which may hold
+// dbfilename placeholders, or an empty string if there is none.
+io::Result<string> FindNewestSnapshot(fs::path path) {
+  SubstituteFilenamePlaceholders(&path, {"*", "*", "*", "*"});
+  if (!path.has_extension())
+    path += "*";
+
+  io::Result<io::StatShortVec> files = io::StatFiles(path.generic_string());
+  if (!files)
+    return nonstd::make_unexpected(files.error());
+
+  const io::StatShort* newest = nullptr;
+  for (const io::StatShort& stat : *files) {
+    if ((!newest || stat.last_modified > newest->last_modified) &&
+        (absl::EndsWith(stat.name, ".rdb") || absl::EndsWith(stat.name, kSummarySuffix))) {
+      newest = &stat;
+    }
+  }
+  return newest ? newest->name : string{};
+}
+
+}  // namespace
+
 FileSnapshotStorage::FileSnapshotStorage(fb2::FiberQueueThreadPool* fq_threadpool)
     : fq_threadpool_{fq_threadpool} {
 }
@@ -685,25 +711,39 @@ io::Result<string, GenericError> FileSnapshotStorage::LoadPath(string_view dir,
   if (fs::exists(fl_path))
     return fl_path.generic_string();
 
-  SubstituteFilenamePlaceholders(&fl_path, {"*", "*", "*", "*"});
-  if (!fl_path.has_extension())
-    fl_path += "*";
-
-  io::Result<io::StatShortVec> files = io::StatFiles(fl_path.generic_string());
-  if (!files)
-    return nonstd::make_unexpected(
-        GenericError(files.error(), "Could not stat snapshot directory"));
-
-  const io::StatShort* newest = nullptr;
-  for (const io::StatShort& stat : *files) {
-    if ((!newest || stat.last_modified > newest->last_modified) &&
-        (absl::EndsWith(stat.name, ".rdb") || absl::EndsWith(stat.name, kSummarySuffix))) {
-      newest = &stat;
-    }
-  }
+  io::Result<string> newest = FindNewestSnapshot(std::move(fl_path));
   if (!newest)
+    return nonstd::make_unexpected(
+        GenericError(newest.error(), "Could not stat snapshot directory"));
+  if (newest->empty())
     return Unexpected(errc::no_such_file_or_directory, "Snapshot not found");
-  return newest->name;
+  return *newest;
+}
+
+error_code FileSnapshotStorage::MarkNewest(const string& path, string_view dbfilename) {
+  if (dbfilename.empty())
+    return {};
+
+  io::Result<string> newest = FindNewestSnapshot(fs::path{path}.replace_filename(dbfilename));
+  if (!newest)
+    return newest.error();
+  if (newest->empty())
+    return {};
+
+  error_code ec;
+  const fs::file_time_type newest_time = fs::last_write_time(*newest, ec);
+  if (ec)
+    return ec;
+  const fs::file_time_type file_time = fs::last_write_time(path, ec);
+  if (ec || file_time > newest_time)
+    return ec;
+
+  LOG(WARNING) << "The clock is behind the modification time of " << *newest
+               << ", moving the time of the new snapshot past it";
+
+  // A full second, because some filesystems do not store fractions.
+  fs::last_write_time(path, newest_time + chrono::seconds(1), ec);
+  return ec;
 }
 
 io::Result<vector<string>, GenericError> FileSnapshotStorage::ListShardFiles(
