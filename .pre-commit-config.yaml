@@ -7,6 +7,9 @@ exclude: |
       fuzz/seeds/.*
     )
 repos:
+  # The presubmit workflow runs these hooks on unapproved fork pull requests. A local hook with
+  # `language: script` or `system` would execute the fork's copy of its script there, so keep such
+  # hooks out of the pre-commit stage.
   - repo: local
     hooks:
       - id: conventional-commits
