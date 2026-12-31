@@ -25,6 +25,8 @@ namespace dfly {
 class DbSlice;
 
 namespace tiering {
+enum class PromotionPolicy : uint8_t { kFirstHit, kSecondHit, kNever };
+
 class SmallBins;
 struct Decoder;
 };  // namespace tiering
@@ -210,6 +212,7 @@ class TieredStorage : public TieredStorageBase {
     size_t max_pending_bytes;
     float offload_threshold;
     float upload_threshold;
+    tiering::PromotionPolicy promotion_policy;
     bool experimental_hash_offload;
     bool experimental_list_offload;
     uint32_t repack_scan_budget_us;
