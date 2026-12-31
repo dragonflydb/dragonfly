@@ -6,7 +6,7 @@ HELIO_OPENSSL_USE_STATIC_LIBS = ON
 HELIO_ENABLE_GIT_VERSION = ON
 HELIO_WITH_UNWIND ?= OFF
 RELEASE_DIR=build-release
-WITH_SIMSIMD ?= ON
+WITH_NUMKONG ?= ON
 TRACK_MEMORY_ALLOCS ?= OFF
 
 # Release build use glog. Everything else (local dev, CI tests) use absl logging through the root CMakeLists.txt cache
@@ -40,7 +40,7 @@ HELIO_FLAGS = -DHELIO_RELEASE_FLAGS="-g" \
               -DBoost_USE_STATIC_LIBS=$(HELIO_USE_STATIC_LIBS) \
               -DOPENSSL_USE_STATIC_LIBS=$(HELIO_OPENSSL_USE_STATIC_LIBS) \
               -DENABLE_GIT_VERSION=$(HELIO_ENABLE_GIT_VERSION) \
-              -DWITH_SIMSIMD=$(WITH_SIMSIMD) \
+              -DWITH_NUMKONG=$(WITH_NUMKONG) \
               -DWITH_UNWIND=$(HELIO_WITH_UNWIND) \
               -DENABLE_CCACHE=OFF \
               -DMARCH_OPT="$(HELIO_MARCH_OPT)" \

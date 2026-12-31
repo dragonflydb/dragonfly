@@ -220,6 +220,7 @@ runs:
           -DWITH_ASAN="${ASAN}"
           -DWITH_USAN="${USAN}"
           -DLEGACY_GLOG=OFF
+          -DWITH_NUMKONG=ON
         )
 
         # Execute CMake

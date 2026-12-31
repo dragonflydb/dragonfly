@@ -218,35 +218,141 @@ add_third_party(
   LIB libhdr_histogram_static.a
 )
 
-if(WITH_SIMSIMD)
-  # Compute integer macros for native half-precision support.
-  set(SIMSIMD_NATIVE_F16_VAL 0)
-  set(SIMSIMD_NATIVE_BF16_VAL 0)
-  if(SIMSIMD_NATIVE_F16)
-    set(SIMSIMD_NATIVE_F16_VAL 1)
-    set(SIMSIMD_NATIVE_BF16_VAL 1)
+# Built in-tree like a Dragonfly target, so the shared dependency bootstrap skips it.
+if(WITH_NUMKONG AND NOT HELIO_DEPS_BOOTSTRAP)
+  set(NUMKONG_VERSION 7.8.7)
+  set(NUMKONG_TARBALL "${CMAKE_BINARY_DIR}/numkong-${NUMKONG_VERSION}.tar.gz")
+  fetch_tarball_with_retry(numkong
+    "https://github.com/ashvardanian/NumKong/archive/refs/tags/v${NUMKONG_VERSION}.tar.gz"
+    "${NUMKONG_TARBALL}")
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+  FetchContent_Declare(numkong URL "${NUMKONG_TARBALL}")
+  FetchContent_GetProperties(numkong)
+  if(NOT numkong_POPULATED)
+    FetchContent_Populate(numkong)
   endif()
 
-  # Build statically via add_third_party using the C shim with dynamic dispatch.
-  add_third_party(
-    simsimd
-    URL https://github.com/ashvardanian/SimSIMD/archive/refs/tags/v6.5.16.tar.gz
-    BUILD_IN_SOURCE 1
-    CONFIGURE_COMMAND echo skip
-    BUILD_COMMAND bash -c "\
-      mkdir -p ${THIRD_PARTY_LIB_DIR}/simsimd/lib && \
-      ${CMAKE_C_COMPILER} -O3 -fPIC -DNDEBUG \
-        -DSIMSIMD_DYNAMIC_DISPATCH=1 \
-        -DSIMSIMD_NATIVE_F16=${SIMSIMD_NATIVE_F16_VAL} \
-        -DSIMSIMD_NATIVE_BF16=${SIMSIMD_NATIVE_BF16_VAL} \
-        -I<SOURCE_DIR>/include -c <SOURCE_DIR>/c/lib.c -o <SOURCE_DIR>/lib.o && \
-      ar rcs <SOURCE_DIR>/libsimsimd.a <SOURCE_DIR>/lib.o"
-    INSTALL_COMMAND bash -c "\
-      mkdir -p ${THIRD_PARTY_LIB_DIR}/simsimd/include ${THIRD_PARTY_LIB_DIR}/simsimd/lib && \
-      cp -R <SOURCE_DIR>/include/* ${THIRD_PARTY_LIB_DIR}/simsimd/include/ && \
-      cp <SOURCE_DIR>/libsimsimd.a ${THIRD_PARTY_LIB_DIR}/simsimd/lib/"
-    LIB libsimsimd.a
-  )
+  set(NK_PUBLIC_DEFS NK_DYNAMIC_DISPATCH=1 NK_NATIVE_F16=0 NK_NATIVE_BF16=0)
+
+  if(NOT CMAKE_VERSION VERSION_LESS 3.20)
+    # Native NumKong build. It only provides a shared library (nk_shared), so we archive its
+    # objects into a static library instead of linking the .so.
+    set(NK_BUILD_SHARED ON)
+    add_subdirectory("${numkong_SOURCE_DIR}" "${numkong_BINARY_DIR}" EXCLUDE_FROM_ALL)
+    set_target_properties(nk_shared PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+    target_compile_definitions(nk_shared PRIVATE NDEBUG NK_NATIVE_F16=0 NK_NATIVE_BF16=0)
+
+    # Same codegen as NumKong's release build regardless of our build type. Its scalar tails load
+    # unaligned uint16_t (see NkDist in vector_utils.cc), which UBSan would abort on.
+    target_compile_options(nk_shared PRIVATE -O3 -w -fno-sanitize=alignment)
+
+    # TARGET_OBJECTS isn't limited to OBJECT libraries; it works on this SHARED target
+    # (verified with CMake 3.20 and 3.28), and its objects are already PIC.
+    add_library(dfly_numkong STATIC $<TARGET_OBJECTS:nk_shared>)
+    set_target_properties(dfly_numkong PROPERTIES LINKER_LANGUAGE C)
+  else()
+    # TODO: drop this fallback and always use the native build above once all build
+    # environments (release containers ship CMake 3.16/3.18) have CMake >= 3.20.
+    # NumKong's CMakeLists.txt needs CMake >= 3.20, so we build its runtime-dispatch C sources
+    # here directly.
+    # ISA probes mirror NumKong's cmake/nk_*_isa_probes.cmake: a kernel family is compiled in if
+    # the compiler can emit it; nk_capabilities() then picks the best one at runtime.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+      set(NK_BASELINE_FLAGS -march=x86-64)
+      set(NK_PROBES
+        "HASWELL|-mavx2 -mfma -mf16c|x86_haswell"
+        "SKYLAKE|-mavx512f -mavx512bw -mavx512dq -mavx512vl|x86_skylake"
+        "ICELAKE|-mavx512vnni -mavx512vl|x86_icelake"
+        "GENOA|-mavx512bf16 -mavx512vl|x86_genoa"
+        "SAPPHIRE|-mavx512fp16 -mavx512vl|x86_sapphire"
+        "SAPPHIREAMX|-mamx-tile -mamx-int8 -mamx-bf16 -mavx512fp16|x86_sapphireamx"
+        "GRANITEAMX|-mamx-tile -mamx-fp16|x86_graniteamx"
+        "DIAMOND|-mavx10.2-512|x86_diamond"
+        "TURIN|-mavx512vp2intersect -mavx512bf16|x86_turin"
+        "ALDER|-mavxvnni|x86_alder"
+        "SIERRA|-mavxvnniint8|x86_sierra")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+      set(NK_BASELINE_FLAGS -march=armv8-a)
+      set(NK_PROBES
+        "NEON|-march=armv8-a+simd|arm_neon"
+        "NEONHALF|-march=armv8.2-a+simd+fp16|arm_neon_half"
+        "NEONSDOT|-march=armv8.2-a+dotprod|arm_neon_sdot"
+        "NEONBFDOT|-march=armv8.6-a+simd+bf16|arm_neon_bfdot"
+        "NEONFHM|-march=armv8.2-a+simd+fp16+fp16fml|arm_neon_fhm"
+        "SVE|-march=armv8.2-a+sve|arm_sve"
+        "SVEHALF|-march=armv8.2-a+sve+fp16|arm_sve_half"
+        "SVEBFDOT|-march=armv8.2-a+sve+bf16|arm_sve_bfdot"
+        "SVESDOT|-march=armv8.2-a+sve+dotprod|arm_sve_sdot"
+        "SVE2|-march=armv8.2-a+sve2|arm_sve2"
+        "SVE2P1|-march=armv8.2-a+sve2p1|arm_sve2p1"
+        "NEONFP8|-march=armv8-a+simd+fp8dot4|arm_neonfp8"
+        "SME|-march=armv8-a+sme|arm_sme"
+        "SME2|-march=armv8-a+sme2|arm_sme2"
+        "SME2P1|-march=armv8-a+sme2p1|arm_sme2p1"
+        "SMEF64|-march=armv8-a+sme+sme-f64f64|arm_sme_f64"
+        "SMEHALF|-march=armv8-a+sme+sme-f16f16|arm_sme_half"
+        "SMEBF16|-march=armv8-a+sme2+sme-b16b16|arm_sme_bf16"
+        "SMEBI32|-march=armv8-a+sme2|arm_sme_bi32"
+        "SMELUT2|-march=armv8-a+sme2+sme-lutv2|arm_sme_lut2"
+        "SMEFA64|-march=armv8-a+sme+sme-fa64|arm_sme_fa64")
+    else()
+      # Other architectures get the portable serial kernels only.
+      set(NK_BASELINE_FLAGS "")
+      set(NK_PROBES "")
+    endif()
+
+    include(CheckCSourceCompiles)
+    set(_nk_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+    set(_nk_saved_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    set(NK_TARGET_DEFS "")
+    foreach(_nk_probe IN LISTS NK_PROBES)
+      string(REPLACE "|" ";" _nk_probe "${_nk_probe}")
+      list(GET _nk_probe 0 _nk_isa)
+      list(GET _nk_probe 1 CMAKE_REQUIRED_FLAGS)
+      list(GET _nk_probe 2 _nk_file)
+      file(READ "${numkong_SOURCE_DIR}/probes/${_nk_file}.c" _nk_probe_src)
+      check_c_source_compiles("${_nk_probe_src}" NK_TARGET_${_nk_isa}_COMPILES)
+      if(NK_TARGET_${_nk_isa}_COMPILES)
+        list(APPEND NK_TARGET_DEFS NK_TARGET_${_nk_isa}=1)
+      else()
+        list(APPEND NK_TARGET_DEFS NK_TARGET_${_nk_isa}=0)
+      endif()
+    endforeach()
+    set(CMAKE_REQUIRED_FLAGS "${_nk_saved_required_flags}")
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_nk_saved_try_compile_type}")
+    message(STATUS "NumKong ISA targets: ${NK_TARGET_DEFS}")
+
+    file(GLOB NK_SOURCES "${numkong_SOURCE_DIR}/c/numkong.c"
+         "${numkong_SOURCE_DIR}/c/dispatch_*.c")
+    add_library(dfly_numkong STATIC ${NK_SOURCES})
+    target_compile_definitions(dfly_numkong PRIVATE NDEBUG ${NK_TARGET_DEFS})
+
+    # Same codegen as NumKong's release build regardless of our build type.
+    target_compile_options(dfly_numkong PRIVATE -O3 -w -fno-sanitize=alignment ${NK_BASELINE_FLAGS}
+                           -fno-tree-vectorize -fno-tree-slp-vectorize)
+    set_target_properties(dfly_numkong PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON
+                                                  POSITION_INDEPENDENT_CODE ON)
+  endif()
+
+  # Clang 17 (alpine-dev CI image) crashes in the optimizer on NumKong's AVX512-BF16 (Genoa)
+  # complex-bf16 kernels; clang 18 is fine. We don't use complex types, so drop that ISA there.
+  if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 18)
+    set(_nk_bf16c "${numkong_SOURCE_DIR}/c/dispatch_bf16c.c")
+    set(_nk_bf16c_opts -UNK_TARGET_GENOA -DNK_TARGET_GENOA=0)
+    if(TARGET nk_shared)
+      set_source_files_properties("${_nk_bf16c}" TARGET_DIRECTORY nk_shared
+                                  PROPERTIES COMPILE_OPTIONS "${_nk_bf16c_opts}")
+    else()
+      set_source_files_properties("${_nk_bf16c}" PROPERTIES COMPILE_OPTIONS "${_nk_bf16c_opts}")
+    endif()
+  endif()
+
+  target_include_directories(dfly_numkong SYSTEM PUBLIC "${numkong_SOURCE_DIR}/include")
+  target_compile_definitions(dfly_numkong PUBLIC ${NK_PUBLIC_DEFS})
+  add_library(TRDP::numkong ALIAS dfly_numkong)
 endif()
 
 

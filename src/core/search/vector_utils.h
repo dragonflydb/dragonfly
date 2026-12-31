@@ -11,8 +11,9 @@
 
 namespace dfly::search {
 
-// Initializes SimSIMD runtime if dynamic dispatch is enabled.
-void InitSimSIMD();
+// Initializes NumKong runtime dispatch and selects the f32/f64 distance kernels for the current
+// CPU. Must be called before computing vector distances.
+void InitNumKong();
 
 // Returns std::nullopt if value can not be converted to the vector
 std::optional<OwnedFtVector> BytesToFtVectorSafe(std::string_view value);
