@@ -841,7 +841,7 @@ auto Interpreter::AddFunction(string_view sha, string_view body, string* result)
   memcpy(funcname + 2, sha.data(), sha.size());
   funcname[42] = '\0';
 
-  int type = lua_getglobal(lua_, funcname);
+  int type = lua_getfield(lua_, LUA_REGISTRYINDEX, funcname);
   lua_pop(lua_, 1);
 
   if (type == LUA_TNIL && !AddInternal(funcname, body, result))
@@ -862,7 +862,7 @@ bool Interpreter::Exists(string_view sha) const {
   fname[42] = '\0';
   memcpy(fname + 2, sha.data(), 40);
 
-  int type = lua_getglobal(lua_, fname);
+  int type = lua_getfield(lua_, LUA_REGISTRYINDEX, fname);
   lua_pop(lua_, 1);
 
   return type == LUA_TFUNCTION;
@@ -897,14 +897,19 @@ auto Interpreter::RunFunction(string_view sha, std::string* error) -> RunResult 
   memcpy(fname + 2, sha.data(), 40);
   fname[42] = '\0';
 
-  int type = lua_getglobal(lua_, fname);
+  int type = lua_getfield(lua_, LUA_REGISTRYINDEX, fname);
   if (type != LUA_TFUNCTION) {
     lua_pop(lua_, 2);
 
     return NOT_EXISTS;
   }
 
-  // At this point lua stack has 2 globals.
+  // Reset _ENV, the only upvalue of the function, to the globals. Otherwise the function would keep
+  // an _ENV that an earlier run assigned.
+  lua_pushglobaltable(lua_);
+  lua_setupvalue(lua_, -2, 1);
+
+  // At this point the stack holds the error handler and the function.
 
   aborted_ = false;
   if (abort_check_)
@@ -1178,7 +1183,8 @@ bool Interpreter::AddInternal(const char* f_id, string_view body, string* error)
     return false;
   }
 
-  SetGlobalUnprotected(lua_, f_id);
+  // Keep the function in the registry, so that scripts can not call each other.
+  lua_setfield(lua_, LUA_REGISTRYINDEX, f_id);
   return true;
 }
 
