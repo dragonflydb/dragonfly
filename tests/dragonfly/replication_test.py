@@ -1026,6 +1026,44 @@ async def test_expiry(replication, n_keys=1000):
 
 
 @dfly_args({"proactor_threads": 4})
+@pytest.mark.replication
+async def test_msetex_replication(replication):
+    _, _, c_master, [c_replica] = replication
+
+    # Use enough keys to journal every command from multiple shards.
+    keys = [f"key:{i}" for i in range(16)]
+
+    async def msetex(value, *options):
+        """Run MSETEX and return the key deadlines after checking that the replica matches."""
+        kvs = [arg for key in keys for arg in (key, f"{value}:{key}")]
+        assert await c_master.execute_command("MSETEX", len(keys), *kvs, *options) == 1
+        await check_all_replicas_finished([c_replica], c_master)
+
+        deadlines = []
+        for client in (c_master, c_replica):
+            assert await client.mget(keys) == [f"{value}:{key}" for key in keys]
+            deadlines.append([await client.pexpiretime(key) for key in keys])
+        assert deadlines[0] == deadlines[1]
+        return deadlines[0]
+
+    now_ms = int(time.time() * 1000)
+
+    # Relative and absolute expirations must reach the replica as the same absolute deadline.
+    for option, value in (("EX", 1000), ("PX", 1000_000), ("EXAT", now_ms // 1000 + 2000)):
+        deadlines = await msetex(option, option, value)
+        assert all(deadline > now_ms for deadline in deadlines)
+
+    pxat = now_ms + 3000_000
+    assert await msetex("pxat", "PXAT", pxat) == [pxat] * len(keys)
+
+    # KEEPTTL updates the values and preserves the deadline.
+    assert await msetex("keepttl", "KEEPTTL") == [pxat] * len(keys)
+
+    # Without options the command is journaled as MSET, which clears the expiration.
+    assert await msetex("plain") == [-1] * len(keys)
+
+
+@dfly_args({"proactor_threads": 4})
 @pytest.mark.parametrize(
     "delete_expired",
     [

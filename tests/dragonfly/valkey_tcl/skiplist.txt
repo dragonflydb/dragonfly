@@ -152,20 +152,12 @@ GEOSEARCH BYPOLYGON overlapping edges
 
 # ===================================== unit/type/string ================================
 
-# --- MSETEX (Valkey 9) not supported ---
+# --- MSETEX (Valkey 9): NX/XX and error texts differ, no `notify-keyspace-events` ---
 MSETEX with illegal arguments
-MSETEX with EX option - set the specified expire time, in seconds
-MSETEX with PX option - set the specified expire time, in milliseconds
-MSETEX with EXAT option- Set the specified Unix time at which the keys will expire, in seconds
-MSETEX with PXAT option - set the specified Unix time at which the keys will expire, in milliseconds
-MSETEX with KEEPTTL option - retain the time to live associated with the keys
 MSETEX with NX option - only set the keys if all keys do not already exist
 MSETEX with XX option - only set the keys if all keys already exist
 MSETEX with NX and EX options combined
 MSETEX with XX and PX options combined
-MSETEX with same key twice - last value wins
-MSETEX overwrites existing keys without options
-MSETEX removes TTL when setting without expiration options
 MSETEX keyspace notifications
 
 # --- SET IFEQ / DELIFEQ conditional (Valkey 9) not supported ---
