@@ -1999,6 +1999,18 @@ TEST_F(RdbTest, LoadHugeStream) {
                                                     "last-delivered-id", "1000-0", "entries-read",
                                                     1, "lag", 1999),
                                     _));
+
+  const auto sid = Shard("test:0", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    const DbContext ctx{&namespaces->GetDefaultNamespace(), 0, GetCurrentTimeMs()};
+    auto it = ctx.GetDbSlice(sid).FindReadOnly(ctx, "test:0", OBJ_STREAM);
+    ASSERT_TRUE(it.ok());
+
+    const PrimeValue& pv = it.value()->second;
+    // compare slow and fast usage (recorded vs walked size)
+    const size_t measured = pv.MallocUsed(true);
+    EXPECT_NEAR(pv.MallocUsed(), measured, measured * 0.05);
+  });
 }
 
 TEST_F(RdbTest, LoadStream2) {
