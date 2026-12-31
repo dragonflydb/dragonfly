@@ -1005,6 +1005,7 @@ void RdbLoaderBase::OpaqueObjLoader::CreateStream(const LoadTrace* ltrace) {
       pv_->InitRobj(OBJ_STREAM, OBJ_ENCODING_STREAM, s);
     }
     std::move(cleanup).Cancel();
+    mem_tracker.UpdateStreamSize(*pv_);
     return;
   }
 
