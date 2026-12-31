@@ -1,0 +1,143 @@
+# Quick checks that run on every pull request before anyone approves it, first-time contributors
+# included. The rest of the CI waits for them (see .github/actions/wait-for-presubmit).
+#
+# SECURITY: pull_request_target runs are trusted. They use this file from the default branch and skip
+# the approval of fork pull requests. Code from a fork must NEVER be executed here: no scripts,
+# builds, installs or hooks taken from the pull request, only trusted tools that read its files.
+# A check that has to execute code from the pull request belongs in ci.yml.
+#
+# GitHub blocks pull_request_target in public repositories by default. The policy that allows it for
+# this file is under Settings -> Actions -> Policies.
+name: presubmit
+
+on:
+  pull_request_target:
+    # edited: changing the base branch changes the list of commits.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Do not rename this job name without updating any matching required status check in repository settings.
+  signed-commits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Verify that all commits are signed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DOCS: https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md#signing-commits-with-gpg
+        run: |
+          set -euo pipefail
+
+          # Print only SHAs and reason codes: commit messages and author names are untrusted input.
+          commits=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" \
+            --jq '.[] | [.sha, .commit.verification.verified, .commit.verification.reason] | @tsv')
+          total=$(wc -l <<< "$commits")
+
+          # The API lists at most 250 commits, so anything past that would go unchecked.
+          if (( total >= 250 )); then
+            echo "::error title=Too many commits::Please squash this pull request, it has 250 commits or more."
+            exit 1
+          fi
+
+          # The API returns the current commits, but the result is attached to the commit that started
+          # this run. They differ if somebody pushed in between, or if an old run is restarted.
+          if [[ "$(tail -n 1 <<< "$commits" | cut -f 1)" != "$HEAD_SHA" ]]; then
+            echo "::error title=Outdated run::The pull request has changed since this run started. See the run of its latest commit."
+            exit 1
+          fi
+
+          bad=$(awk -F'\t' '$2 != "true"' <<< "$commits")
+          if [[ -z "$bad" ]]; then
+            echo "All $total commit(s) are signed and verified."
+            exit 0
+          fi
+
+          count=$(wc -l <<< "$bad")
+          {
+            echo "## $count of $total commit(s) are not signed and verified"
+            echo
+            echo "| Commit | Reason |"
+            echo "| --- | --- |"
+            awk -F'\t' '{ printf "| %s | `%s` |\n", $1, $3 }' <<< "$bad"
+            echo
+            echo "**\`unsigned\`**: [set up commit signing]($DOCS), switch to the branch of this pull request, and run:"
+            echo
+            echo '```sh'
+            if (( total == 1 )); then
+              echo "git commit --amend --no-edit -s -S"
+            else
+              echo "# Squashes the branch into one signed commit. Unlike a rebase, it keeps merge resolutions."
+              echo "git fetch https://github.com/$REPO $BASE_REF"
+              echo "git merge FETCH_HEAD"
+              echo "git reset --soft FETCH_HEAD"
+              echo "git commit -s -S"
+            fi
+            echo "git push --force-with-lease"
+            echo '```'
+            echo
+            echo "**Any other reason**: the commit is signed, but GitHub cannot verify it. Usually the key"
+            echo "is missing from https://github.com/settings/keys (add it as a *signing* key), or the"
+            echo "commit email is not a verified email of your account. Fix that, then run the commands above."
+            echo
+            echo "\`-s\` only adds the Signed-off-by line, \`-S\` signs the commit. We require both."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo "::error title=Unsigned commits::$count of $total commit(s) are not signed and verified. How to fix: $DOCS"
+          exit 1
+
+  # Do not rename this job name without updating any matching required status check in repository settings.
+  pre-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      # Keeps Python from importing modules that a pull request plants in the working directory.
+      PYTHONSAFEPATH: "1"
+    steps:
+      - name: Check out the default branch (trusted)
+        uses: actions/checkout@v7
+        with:
+          path: trusted
+          persist-credentials: false
+      - name: Check out the pull request (untrusted, only read as data)
+        uses: actions/checkout@v7
+        with:
+          path: pr
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install pre-commit
+        working-directory: trusted
+        run: python -m pip install --quiet pre-commit
+      - name: Run pre-commit
+        working-directory: pr
+        env:
+          # The config decides which code runs, so a fork gets the one from the default branch.
+          # Branches of this repository use their own, so that hook updates can be tested.
+          CONFIG: >-
+            ${{ github.event.pull_request.head.repo.full_name == github.repository
+            && '.pre-commit-config.yaml'
+            || format('{0}/trusted/.pre-commit-config.yaml', github.workspace) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pre-commit run --config "$CONFIG" --show-diff-on-failure --color=always \
+            --from-ref "$BASE_SHA" --to-ref "$HEAD_SHA"
