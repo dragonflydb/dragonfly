@@ -773,6 +773,56 @@ TEST_F(TransactionTest, AwakenedTxPollDroppedWhileRunning) {
   EXPECT_TRUE(t_ran) << "T awakened on shard 0 was stranded";
 }
 
+// Conflicting multi-shard transactions must execute in the same order on all shared shards.
+// Keep T0 open as a continuation on shard 2 so disjoint transactions run out of order there.
+// Stall T1 (shards 0, 1, 2) on shard 1 after it queues on shard 0, letting T2 (shards 0, 2)
+// queue behind T1 on shard 0 and finish out of order on shard 2 before T1 arrives there.
+TEST_F(TransactionTest, ConflictingTxSameOrderXShards) {
+  constexpr char kShard1Key[] = "c";
+  constexpr char kShard2AltKey[] = "b";
+  ASSERT_EQ(1u, Shard(kShard1Key, shard_set->size()));
+  ASSERT_EQ(2u, Shard(kShard2AltKey, shard_set->size()));
+
+  static CommandId cid{"tx_test_order", 0, -1, 1, -1, acl::NONE};
+  auto t0 = MakeTx(&cid, {kShard2AltKey});
+  auto t1 = MakeTx(&cid, {kShard0Key, kShard1Key, kShard2Key});
+  auto t2 = MakeTx(&cid, {kShard0Key, kShard2Key});
+
+  string order_of_tx[kNumThreads];
+  auto recorder = [&](Transaction* tx, EngineShard* shard) {
+    order_of_tx[shard->shard_id()] += tx == t1.get() ? '1' : '2';
+    return OpStatus::OK;
+  };
+
+  OnShard(2, [&] { t0->Execute(Noop, false); });
+
+  fb2::Fiber t1_fiber, t2_fiber;
+
+  // Fill shard 1's task queue from its consumer fiber so T1 blocks in Add(1, ...).
+  shard_set->Await(1, [&] {
+    while (EngineShard::tlocal()->GetFiberQueue()->TryAdd([] {})) {
+    }
+
+    t1_fiber = pp_->at(0)->LaunchFiber([&] { t1->Execute(recorder, true); });
+    EXPECT_TRUE(AwaitOnShard(0, [&] { return t1->DEBUG_GetTxqPosInShard(0) != TxQueue::kEnd; }))
+        << "T1 was never scheduled on shard 0";
+    EXPECT_EQ(OnShard(2, [&] { return t1->DEBUG_GetTxqPosInShard(2); }), TxQueue::kEnd)
+        << "T1 was not held up before shard 2";
+
+    t2_fiber = pp_->at(0)->LaunchFiber([&] { t2->Execute(recorder, true); });
+    EXPECT_TRUE(AwaitOnShard(2, [&] { return order_of_tx[2] == "2"; }))
+        << "T2 did not run out of order on shard 2";
+  });
+
+  t1_fiber.Join();
+  t2_fiber.Join();
+  OnShard(2, [&] { t0->Conclude(); });
+
+  EXPECT_THAT(order_of_tx[0], AnyOf("12", "21"));
+  EXPECT_EQ(order_of_tx[1], "1");
+  EXPECT_EQ(order_of_tx[0], order_of_tx[2]);
+}
+
 TEST_F(TransactionTest, DeltaTxScopeWhenAccountingDisabled) {
   OnShard(0, [] {
     auto& resource = *static_cast<MiMemoryResource*>(EngineShard::tlocal()->memory_resource());
