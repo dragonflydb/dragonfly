@@ -1839,14 +1839,14 @@ TEST_F(ClusterFamilyTest, FlushSlotsDuringSave) {
   auto save_fb = pp_->at(1)->LaunchFiber([&] { EXPECT_EQ(Run({"save"}), "OK"); });
 
   // Wait until the snapshot is suspended in the middle of serializing the hash.
-  ShardId sid = Shard("k:0", shard_set->size());
-  while (!shard_set->Await(sid, [] {
-    return namespaces->GetDefaultNamespace()
-        .GetDbSlice(EngineShard::tlocal()->shard_id())
-        .IsAnyBucketBlocked();
-  })) {
-    usleep(10);
-  }
+  auto is_hash_blocked = [] {
+    return shard_set->Await(Shard("k:0", shard_set->size()), [] {
+      return namespaces->GetDefaultNamespace()
+          .GetDbSlice(EngineShard::tlocal()->shard_id())
+          .IsAnyBucketBlocked();
+    });
+  };
+  EXPECT_TRUE(WaitUntilCondition(is_hash_blocked, 5s));
 
   EXPECT_EQ(RunPrivileged({"dflycluster", "flushslots", "0", "16383"}), "OK");
   save_fb.Join();

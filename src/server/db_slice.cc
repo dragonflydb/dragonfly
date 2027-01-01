@@ -1064,6 +1064,9 @@ void DbSlice::FlushSlotsFb(const cluster::SlotSet& slot_ids, uint64_t next_versi
   DbContext db_cntx;
   db_cntx.time_now_ms = GetCurrentTimeMs();
 
+  // Counts the traversal towards the CPU budget, except for the waits in iterate_bucket.
+  std::optional<base::CpuTimeGuard> cpu_guard;
+
   std::string tmp;
   auto iterate_bucket = [&](PrimeTable::bucket_iterator it) {
     // Changed after the flush started, so its old keys are already deleted. No need to wait.
@@ -1073,16 +1076,17 @@ void DbSlice::FlushSlotsFb(const cluster::SlotSet& slot_ids, uint64_t next_versi
     // A suspended callback may hold references into this bucket and a serializer may be streaming
     // it. The traversal does not come back to a bucket, so wait for both instead of skipping it.
     // Another callback may start and suspend during the second wait, hence the loop.
+    cpu_guard.reset();
     do {
       owner_->WaitForNoRunningTx();
       WaitForBucketUnblocked(it.bucket_address());
     } while (owner_->running_tx() != nullptr);
+    cpu_guard.emplace(&owner_->migration_cpu_aggregator());
 
     // FLUSHDB/FLUSHALL may have replaced the table meanwhile, see below.
     if (table != db_arr_[db_cntx.db_index])
       return;
 
-    base::CpuTimeGuard guard(&owner_->migration_cpu_aggregator());
     it.AdvanceIfNotOccupied();
     while (!it.is_done()) {
       std::string_view key = it->first.GetSlice(&tmp);
@@ -1114,7 +1118,9 @@ void DbSlice::FlushSlotsFb(const cluster::SlotSet& slot_ids, uint64_t next_versi
     PrimeTable::Cursor cursor;
 
     do {
+      cpu_guard.emplace(&cpu_aggregator);
       cursor = pt->TraverseBuckets(cursor, iterate_bucket);
+      cpu_guard.reset();
 
       // DelAtomic above only marks the watchers of a deleted stream as awakened; normally the
       // deleting transaction dispatches them when it concludes. This fiber has no such transaction,
