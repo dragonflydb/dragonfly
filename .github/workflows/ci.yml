@@ -17,43 +17,47 @@ env:
   GTEST_BRIEF: 1
 
 jobs:
-  # Do not rename this job name without updating any matching required status check in repository settings.
-  pre-commit:
-    if: github.event_name == 'pull_request'
+  # The jobs below run only if this one passes. It has to stay a required status check: GitHub counts
+  # skipped jobs as successful, so without it a failure here would leave the pull request mergeable.
+  # The steps are conditional instead of the job, because a skipped job would skip its dependents.
+  presubmit-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
     steps:
       - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
         with:
-          fetch-depth: 0
+          fetch-depth: 2  # The merge commit and its parents, to compare with the base branch.
       - uses: actions/setup-python@v7
+        if: github.event_name == 'pull_request'
         with:
           python-version: '3.12'
-          cache: 'pip'
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/pre-commit
-          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
-      - uses: pre-commit/action@v3.0.1
-        with:
-          extra_args: >-
-            --show-diff-on-failure --color=always
-            --from-ref ${{ github.event.pull_request.base.sha }}
-            --to-ref ${{ github.event.pull_request.head.sha }}
-      - name: Check fuzz command coverage
-        run: python3 fuzz/check_fuzz_coverage.py
 
-  acl-valkey-check:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
+      # These steps run code from the pull request, so they cannot be a part of presubmit.yml.
+      - name: Check fuzz command coverage
+        if: github.event_name == 'pull_request'
+        run: python3 fuzz/check_fuzz_coverage.py
       - name: Verify command ACL categories against Valkey
+        if: github.event_name == 'pull_request'
         run: python3 tools/verify_script_acl --check all
 
+      # For forks, presubmit.yml uses the hook config of the default branch and ignores such a change.
+      - name: Test changes of the pre-commit config
+        if: github.event_name == 'pull_request'
+        run: |
+          if ! git diff --quiet HEAD^1 HEAD -- .pre-commit-config.yaml; then
+            python -m pip install --quiet pre-commit
+            pre-commit run --show-diff-on-failure --color=always --from-ref HEAD^1 --to-ref HEAD
+          fi
+      - name: Wait for the presubmit checks
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/wait-for-presubmit
+
   build:
+    needs: [presubmit-gate]
     permissions:
       contents: read
       id-token: write
@@ -438,6 +442,7 @@ jobs:
 
   large-tests-arm:
     runs-on: CI-LARGE-ARM
+    needs: [presubmit-gate]
     # Skipped on push-to-main (warm) because its build cache (df_common_bin / Linux-ARM64-Release-
     # gcc-g++) is already warmed on main by the scheduled regression-tests job.
     if: github.event_name != 'push'

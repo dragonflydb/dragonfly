@@ -1,0 +1,15 @@
+name: Wait for presubmit
+description: >
+  Waits for the checks of presubmit.yml on the head commit of the pull request, and fails as soon as
+  one of them fails. Does nothing for other events. The calling job needs `checks: read`.
+
+runs:
+  using: composite
+  steps:
+    - if: github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: ${GITHUB_ACTION_PATH}/wait.sh signed-commits pre-commit

@@ -45,8 +45,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  fuzz-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/wait-for-presubmit
+
   fuzz-pr:
     runs-on: CI-LARGE-86
+    needs: [fuzz-gate]
     timeout-minutes: 60
 
     container:
