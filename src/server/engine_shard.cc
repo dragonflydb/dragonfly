@@ -446,6 +446,11 @@ void EngineShard::Shutdown() {
   DCHECK(!fiber_shard_handler_periodic_.IsJoinable());
 }
 
+void EngineShard::WaitForNoRunningTx() {
+  fb2::NoOpLock lk;
+  running_tx_cv_.wait(lk, [this] { return running_tx_ == nullptr; });
+}
+
 void EngineShard::StopPeriodicFiber() {
   ProactorBase::me()->RemoveOnIdleTask(defrag_task_id_);
 

@@ -1830,6 +1830,159 @@ TEST_F(ClusterFamilyTest, FlushSlotsDuringCacheModeBump) {
   });
 }
 
+// The flush must not free a value that SAVE is still streaming.
+TEST_F(ClusterFamilyTest, FlushSlotsDuringSave) {
+  InitWithDbFilename();
+  ConfigSingleNodeCluster(GetMyId());
+  Run({"debug", "populate", "1", "k", "64", "RAND", "TYPE", "hash", "ELEMENTS", "100000"});
+
+  auto save_fb = pp_->at(1)->LaunchFiber([&] { EXPECT_EQ(Run({"save"}), "OK"); });
+
+  // Wait until the snapshot is suspended in the middle of serializing the hash.
+  auto is_hash_blocked = [] {
+    return shard_set->Await(Shard("k:0", shard_set->size()), [] {
+      return namespaces->GetDefaultNamespace()
+          .GetDbSlice(EngineShard::tlocal()->shard_id())
+          .IsAnyBucketBlocked();
+    });
+  };
+  EXPECT_TRUE(WaitUntilCondition(is_hash_blocked, 5s));
+
+  EXPECT_EQ(RunPrivileged({"dflycluster", "flushslots", "0", "16383"}), "OK");
+  save_fb.Join();
+  EXPECT_TRUE(WaitUntilCondition([&] { return CheckedInt({"dbsize"}) == 0; }, 5s));
+
+  // The snapshot has the whole hash.
+  EXPECT_EQ(Run({"debug", "reload", "nosave"}), "OK");
+  EXPECT_THAT(Run({"hlen", "k:0"}), IntArg(100000));
+}
+
+// Suspends a write inside its callback, like a snapshot that has to serialize the bucket first.
+struct SuspendingConsumer : public DbSlice::ChangeConsumerInterface {
+  void OnChange(DbIndex, const DbSlice::ChangeReq&) override {
+    suspended.Notify();
+    released.Wait();
+  }
+
+  // Registers the consumer and flushes all slots. Does not yield to the flush fiber.
+  void RegisterAndFlushSlots(DbSlice* db_slice) {
+    auto* lock = EngineShard::tlocal()->shard_lock();
+    lock->Acquire(IntentLock::EXCLUSIVE);
+    db_slice->RegisterOnChange(this);
+    db_slice->FlushSlots(SlotRanges({{0, kMaxSlotNum}}));
+    lock->Release(IntentLock::EXCLUSIVE);
+  }
+
+  mutable util::fb2::Done suspended, released;
+};
+
+// A suspended callback may hold references to its entry, so the flush fiber must not delete the
+// entry before the callback ends.
+TEST_F(ClusterFamilyTest, FlushSlotsWaitsForSuspendedWrite) {
+  ConfigSingleNodeCluster(GetMyId());
+  EXPECT_EQ(Run({"set", "key", "val"}), "OK");
+
+  const ShardId sid = Shard("key", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(sid);
+    SuspendingConsumer consumer;
+    consumer.RegisterAndFlushSlots(&db_slice);
+
+    // Dispatch the write so that it starts before the flush fiber.
+    RespExpr resp;
+    util::fb2::Fiber writer(util::fb2::Launch::dispatch, "writer", [&] {
+      resp = Run("writer", {"append", "key", "x"});
+    });
+    EXPECT_TRUE(consumer.suspended.WaitFor(5s));
+
+    // Let the flush fiber run.
+    util::ThisFiber::SleepFor(50ms);
+    EXPECT_TRUE(IsValid(db_slice.GetTables(0)->Find("key")));
+
+    consumer.released.Notify();
+    writer.Join();
+    EXPECT_TRUE(db_slice.UnregisterOnChange(&consumer));
+    EXPECT_TRUE(WaitUntilCondition([&] { return !db_slice.HasRegisteredCallbacks(); }, 5s));
+
+    // The write came after the flush: it did not see the old value, and the new one stays.
+    EXPECT_THAT(resp, IntArg(1));
+    EXPECT_EQ(Run({"get", "key"}), "x");
+  });
+}
+
+// Stands in for a snapshot that is streaming a big value: keeps all buckets busy until unblocked.
+struct BlockingConsumer : public SuspendingConsumer {
+  bool IsBucketBlocked(BucketIdentity) const override {
+    return blocked;
+  }
+
+  void WaitForBucketUnblocked(BucketIdentity) const override {
+    waiting.Notify();
+    unblocked.Wait();
+  }
+
+  void Unblock() {
+    blocked = false;
+    unblocked.Notify();
+  }
+
+  bool blocked = true;
+  mutable util::fb2::Done waiting, unblocked;
+};
+
+// A write may start while the flush waits for a busy bucket. The flush must wait for it as well.
+TEST_F(ClusterFamilyTest, FlushSlotsWaitsForWriteStartedMeanwhile) {
+  ConfigSingleNodeCluster(GetMyId());
+  EXPECT_EQ(Run({"set", "key", "val"}), "OK");
+
+  const ShardId sid = Shard("key", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(sid);
+    BlockingConsumer consumer;
+    consumer.RegisterAndFlushSlots(&db_slice);
+    EXPECT_TRUE(consumer.waiting.WaitFor(5s));
+
+    RespExpr resp;
+    util::fb2::Fiber writer("writer", [&] { resp = Run("writer", {"append", "key", "x"}); });
+    EXPECT_TRUE(consumer.suspended.WaitFor(5s));
+
+    // The bucket is free now, but the suspended write still uses it.
+    consumer.Unblock();
+    util::ThisFiber::SleepFor(50ms);
+    EXPECT_TRUE(IsValid(db_slice.GetTables(0)->Find("key")));
+
+    consumer.released.Notify();
+    writer.Join();
+    EXPECT_TRUE(db_slice.UnregisterOnChange(&consumer));
+    EXPECT_TRUE(WaitUntilCondition([&] { return !db_slice.HasRegisteredCallbacks(); }, 5s));
+
+    EXPECT_THAT(resp, IntArg(1));
+    EXPECT_EQ(Run({"get", "key"}), "x");
+  });
+}
+
+// FLUSHDB/FLUSHALL can replace the table while the flush fiber waits for a bucket. The fiber must
+// not delete from the old table, because its keys are already subtracted from the entry count.
+TEST_F(ClusterFamilyTest, FlushSlotsTableReplacedDuringWait) {
+  ConfigSingleNodeCluster(GetMyId());
+  EXPECT_EQ(Run({"set", "key", "val"}), "OK");
+
+  const ShardId sid = Shard("key", shard_set->size());
+  pp_->at(sid)->Await([&] {
+    auto& db_slice = namespaces->GetDefaultNamespace().GetDbSlice(sid);
+    BlockingConsumer consumer;
+    consumer.RegisterAndFlushSlots(&db_slice);
+    EXPECT_TRUE(consumer.waiting.WaitFor(5s));
+
+    db_slice.FlushDb(DbSlice::kDbAll).Join();
+    consumer.Unblock();
+    EXPECT_TRUE(db_slice.UnregisterOnChange(&consumer));
+    EXPECT_TRUE(WaitUntilCondition([&] { return !db_slice.HasRegisteredCallbacks(); }, 5s));
+
+    EXPECT_EQ(db_slice.entries_count(), 0u);
+  });
+}
+
 TEST_F(ClusterFamilyTest, ClusterCrossSlot) {
   ConfigSingleNodeCluster(GetMyId());
 

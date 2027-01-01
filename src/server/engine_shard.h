@@ -192,7 +192,12 @@ class EngineShard {
 
   void set_running_tx(Transaction* tx) {
     running_tx_ = tx;
+    if (tx == nullptr)
+      running_tx_cv_.notify_all();
   }
+
+  // Suspends until no transaction callback is running on this shard.
+  void WaitForNoRunningTx();
 
   void StopPeriodicFiber();
 
@@ -367,7 +372,8 @@ class EngineShard {
 
   Transaction* continuation_trans_ = nullptr;
   Transaction* running_tx_ = nullptr;
-  bool needs_repoll_ = false;  // set when running_tx_ interrupted a PollExecution call
+  util::fb2::CondVarAny running_tx_cv_;  // notified when running_tx_ is cleared
+  bool needs_repoll_ = false;            // set when running_tx_ interrupted a PollExecution call
 
   // Circular FIFO with one owning reference per deferred hop, even across repeated polls.
   Transaction* deferred_tail_ = nullptr;
