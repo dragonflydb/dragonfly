@@ -709,6 +709,13 @@ void Transaction::RunCallback(EngineShard* shard) {
   DCHECK(shard->running_tx() == nullptr);
   shard->set_running_tx(this);
 
+  // Atomic multi hops may touch a single shard, but the transaction as a whole spans multiple
+  // hops/shards, so always record its txid and multi-level lock mode.
+  if (IsAtomicMulti())
+    shard->RecordExecution(txid_, *multi_->lock_mode);
+  else
+    shard->RecordExecution(unique_shard_cnt_ == 1 ? 0 : txid_, LockMode());
+
   auto& db_slice = GetDbSlice(shard->shard_id());
   db_slice.SetTrackingNoLoopClient(tracking_noloop_client_);
 
@@ -1229,8 +1236,8 @@ bool Transaction::ScheduleInShard(EngineShard* shard, bool execute_optimistic) {
   IntentLock::Mode mode = LockMode();
   bool lock_granted = false;
 
-  // If a more recent transaction already commited, we abort
-  if (txid_ > 0 && shard->committed_txid() >= txid_)
+  // If a more recent transaction already committed or executed in a conflicting mode, we abort
+  if (txid_ > 0 && (shard->committed_txid() >= txid_ || shard->ExecutionWatermark(mode) >= txid_))
     return false;
 
   auto release_fp_locks = [&]() {

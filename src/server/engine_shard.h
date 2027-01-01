@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <boost/smart_ptr/intrusive_ptr.hpp>
 
@@ -114,6 +115,22 @@ class EngineShard {
 
   TxId committed_txid() const {
     return committed_txid_;
+  }
+
+  // Track the highest txid executed on this shard (0 for shard-local ops).
+  void RecordExecution(TxId txid, IntentLock::Mode mode) {
+    max_any_ = std::max(max_any_, txid);
+    if (mode == IntentLock::EXCLUSIVE) {
+      // Local writes have no txid, so bump max_write_ to max_any_. Older transactions must
+      // not observe a local write that ran after a newer transaction already executed here.
+      max_write_ = txid ? std::max(max_write_, txid) : max_any_;
+    }
+  }
+
+  // Highest conflicting txid already executed on this shard.
+  // A transaction in this mode needs a strictly greater txid to be scheduled.
+  TxId ExecutionWatermark(IntentLock::Mode mode) const {
+    return mode == IntentLock::SHARED ? max_write_ : max_any_;
   }
 
   // Signals whether shard-wide lock is active.
@@ -364,6 +381,12 @@ class EngineShard {
 
   // Logical ts used to order distributed transactions.
   TxId committed_txid_ = 0;
+
+  // Highest txid executed on this shard, including out-of-order and optimistic runs.
+  TxId max_any_ = 0;
+
+  // Highest txid of an exclusive execution (or max_any_ when a local write ran).
+  TxId max_write_ = 0;
 
   Transaction* continuation_trans_ = nullptr;
   Transaction* running_tx_ = nullptr;
