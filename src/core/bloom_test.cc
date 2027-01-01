@@ -207,6 +207,42 @@ TEST_F(BloomTest, DumpWithGrowthDuringIteration) {
     EXPECT_TRUE(loaded->Exists(absl::StrCat("item", i))) << "Missing item " << i;
 }
 
+TEST_F(BloomTest, SBFMoveAssign) {
+  auto* mr = PMR_NS::get_default_resource();
+  SBF dst(10, 0.01, 2.0, mr);
+  SBF src(10, 0.001, 3.0, mr);
+
+  dst.Add("dst_only");
+  for (unsigned i = 0; i < 50; ++i)
+    src.Add(absl::StrCat("src_item", i));
+
+  const double expected_grow_factor = src.grow_factor();
+  const double expected_fp_prob = src.fp_probability();
+  const size_t expected_max_cap = src.max_capacity();
+  const size_t expected_prev_size = src.prev_size();
+  const size_t expected_curr_size = src.current_size();
+  const uint32_t expected_num_filters = src.num_filters();
+
+  dst = std::move(src);
+
+  EXPECT_EQ(dst.grow_factor(), expected_grow_factor);
+  EXPECT_DOUBLE_EQ(dst.fp_probability(), expected_fp_prob);
+  EXPECT_EQ(dst.max_capacity(), expected_max_cap);
+  EXPECT_EQ(dst.prev_size(), expected_prev_size);
+  EXPECT_EQ(dst.current_size(), expected_curr_size);
+  EXPECT_EQ(dst.num_filters(), expected_num_filters);
+  EXPECT_EQ(src.num_filters(), 0u);
+  EXPECT_FALSE(dst.Exists("dst_only"));
+  for (unsigned i = 0; i < 50; ++i)
+    EXPECT_TRUE(dst.Exists(absl::StrCat("src_item", i))) << "Missing src_item " << i;
+
+  // Self move-assignment must be a no-op and must not destroy filters.
+  SBF& self = dst;
+  dst = std::move(self);
+  EXPECT_EQ(dst.num_filters(), expected_num_filters);
+  EXPECT_TRUE(dst.Exists("src_item0"));
+}
+
 static void BM_BloomExist(benchmark::State& state) {
   constexpr size_t kCapacity = 1U << 22;
   Bloom bloom;
