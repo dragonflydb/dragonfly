@@ -1066,6 +1066,23 @@ void DbSlice::FlushSlotsFb(const cluster::SlotSet& slot_ids, uint64_t next_versi
 
   std::string tmp;
   auto iterate_bucket = [&](PrimeTable::bucket_iterator it) {
+    // Changed after the flush started, so its old keys are already deleted. No need to wait.
+    if (it.GetVersion() >= next_version)
+      return;
+
+    // A suspended callback may hold references into this bucket and a serializer may be streaming
+    // it. The traversal does not come back to a bucket, so wait for both instead of skipping it.
+    // Another callback may start and suspend during the second wait, hence the loop.
+    do {
+      owner_->WaitForNoRunningTx();
+      WaitForBucketUnblocked(it.bucket_address());
+    } while (owner_->running_tx() != nullptr);
+
+    // FLUSHDB/FLUSHALL may have replaced the table meanwhile, see below.
+    if (table != db_arr_[db_cntx.db_index])
+      return;
+
+    base::CpuTimeGuard guard(&owner_->migration_cpu_aggregator());
     it.AdvanceIfNotOccupied();
     while (!it.is_done()) {
       std::string_view key = it->first.GetSlice(&tmp);
@@ -1097,10 +1114,7 @@ void DbSlice::FlushSlotsFb(const cluster::SlotSet& slot_ids, uint64_t next_versi
     PrimeTable::Cursor cursor;
 
     do {
-      {
-        base::CpuTimeGuard guard(&cpu_aggregator);
-        cursor = pt->TraverseBuckets(cursor, iterate_bucket);
-      }
+      cursor = pt->TraverseBuckets(cursor, iterate_bucket);
 
       // DelAtomic above only marks the watchers of a deleted stream as awakened; normally the
       // deleting transaction dispatches them when it concludes. This fiber has no such transaction,
@@ -1594,7 +1608,10 @@ bool DbSlice::CheckLock(IntentLock::Mode mode, DbIndex dbid, uint64_t fp) const 
 void DbSlice::PreUpdateBlocking(DbIndex db_ind, const Iterator& it) {
   CallChangeCallbacks(db_ind, ChangeReq{it.GetInnerIt()});  // blocking point.
   auto inner_it = it.GetInnerIt();                          // must call again to launder.
-  inner_it.SetVersion(NextVersion());
+
+  // A change callback may have deleted the entry, e.g. FlushSlots.
+  if (IsValid(inner_it))
+    inner_it.SetVersion(NextVersion());
 }
 
 void DbSlice::PostUpdate(DbIndex db_ind, std::string_view key, std::optional<SlotId> slot) {
