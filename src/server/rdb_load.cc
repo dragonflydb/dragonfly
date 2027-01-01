@@ -2732,8 +2732,10 @@ auto RdbLoader::LoadImpl(io::Source* src) -> Error {
   ObjSettings settings;
   settings.now = GetCurrentTimeMs();
   size_t keys_loaded = 0;
+  bool expect_empty_chunks = false;
+  bool had_pending_chunks_at_eof = false;
 
-  auto cleanup = absl::Cleanup([&] { FinishLoad(start, &keys_loaded); });
+  auto cleanup = absl::Cleanup([&] { FinishLoad(start, &keys_loaded, expect_empty_chunks); });
 
   // Increment local one if it exists
   if (EngineShard* es = EngineShard::tlocal(); es) {
@@ -2831,6 +2833,7 @@ auto RdbLoader::LoadImpl(io::Source* src) -> Error {
       if (!stream_states_.empty()) {
         LOG(WARNING) << "eof seen while pending stream states: " << stream_states_.size();
       }
+      had_pending_chunks_at_eof = current_chunk_state_.has_value() || !stream_states_.empty();
       current_chunk_state_.reset();
       stream_states_.clear();
       /* EOF: End of file, exit the main loop. */
@@ -3020,10 +3023,11 @@ auto RdbLoader::LoadImpl(io::Source* src) -> Error {
   /* Verify the checksum if RDB version is >= 5 */
   RDB_TRY(VerifyChecksum()) << "checksum";
 
+  expect_empty_chunks = !had_pending_chunks_at_eof;
   return kOk;
 }
 
-void RdbLoader::DiscardChunkedValuesOnFinish() {
+void RdbLoader::DiscardChunkedValuesOnFinish(bool expect_empty_chunks) {
   using Values = std::vector<std::unique_ptr<PrimeValue>>;
   std::vector<Values> by_shard(shard_set->size());
   {
@@ -3039,7 +3043,13 @@ void RdbLoader::DiscardChunkedValuesOnFinish() {
     if (values.empty())
       continue;
 
-    LOG(ERROR) << "unexpected " << values.size() << " values found in chunk map on RDB load finish";
+    if (expect_empty_chunks) {
+      LOG(ERROR) << "unexpected " << values.size()
+                 << " values found in chunk map on RDB load finish";
+    } else {
+      LOG(INFO) << "discarding " << values.size()
+                << " incomplete chunked values on RDB load finish";
+    }
     bc->Add(1);
     shard_set->Add(sid, [values = std::move(values), bc]() mutable {
       values.clear();
@@ -3063,7 +3073,7 @@ void RdbLoader::FlushAndWaitShards() {
   shards_drained_ = true;
 }
 
-void RdbLoader::FinishLoad(absl::Time start_time, size_t* keys_loaded) {
+void RdbLoader::FinishLoad(absl::Time start_time, size_t* keys_loaded, bool expect_empty_chunks) {
   if (!shards_drained_)  // early-return paths skip the in-Load drain
     FlushAndWaitShards();
   // Decrement local one if it exists
@@ -3071,7 +3081,7 @@ void RdbLoader::FinishLoad(absl::Time start_time, size_t* keys_loaded) {
     GetCurrentDbSlice().DecrLoadInProgress();
   }
 
-  DiscardChunkedValuesOnFinish();
+  DiscardChunkedValuesOnFinish(expect_empty_chunks);
 
   absl::Duration dur = absl::Now() - start_time;
   load_time_ = double(absl::ToInt64Milliseconds(dur)) / 1000;
