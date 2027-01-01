@@ -773,6 +773,122 @@ TEST_F(TransactionTest, AwakenedTxPollDroppedWhileRunning) {
   EXPECT_TRUE(t_ran) << "T awakened on shard 0 was stranded";
 }
 
+// Conflicting multi-shard transactions must execute in the same order on all shared shards.
+// Keep T0 open as a continuation on shard 2 so disjoint transactions run out of order there.
+// Stall T1 (shards 0, 1, 2) on shard 1 after it queues on shard 0, letting T2 (shards 0, 2)
+// queue behind T1 on shard 0 and finish out of order on shard 2 before T1 arrives there.
+// Since T2 already ran on shard 2, T1 is rejected there and retries after T2.
+TEST_F(TransactionTest, ConflictingTxSameOrderXShards) {
+  constexpr char kShard1Key[] = "c";
+  constexpr char kShard2AltKey[] = "b";
+  ASSERT_EQ(1u, Shard(kShard1Key, shard_set->size()));
+  ASSERT_EQ(2u, Shard(kShard2AltKey, shard_set->size()));
+
+  static CommandId cid{"tx_test_order", 0, -1, 1, -1, acl::NONE};
+  auto t0 = MakeTx(&cid, {kShard2AltKey});
+  auto t1 = MakeTx(&cid, {kShard0Key, kShard1Key, kShard2Key});
+  auto t2 = MakeTx(&cid, {kShard0Key, kShard2Key});
+
+  string order_of_tx[kNumThreads];
+  auto recorder = [&](Transaction* tx, EngineShard* shard) {
+    order_of_tx[shard->shard_id()] += tx == t1.get() ? '1' : '2';
+    return OpStatus::OK;
+  };
+
+  OnShard(2, [&] { t0->Execute(Noop, false); });
+
+  fb2::Fiber t1_fiber, t2_fiber;
+
+  // Fill shard 1's task queue from its consumer fiber so T1 blocks in Add(1, ...).
+  shard_set->Await(1, [&] {
+    while (EngineShard::tlocal()->GetFiberQueue()->TryAdd([] {})) {
+    }
+
+    t1_fiber = pp_->at(0)->LaunchFiber([&] { t1->Execute(recorder, true); });
+    EXPECT_TRUE(AwaitOnShard(0, [&] { return t1->DEBUG_GetTxqPosInShard(0) != TxQueue::kEnd; }))
+        << "T1 was never scheduled on shard 0";
+    EXPECT_EQ(OnShard(2, [&] { return t1->DEBUG_GetTxqPosInShard(2); }), TxQueue::kEnd)
+        << "T1 was not held up before shard 2";
+
+    t2_fiber = pp_->at(0)->LaunchFiber([&] { t2->Execute(recorder, true); });
+    EXPECT_TRUE(AwaitOnShard(2, [&] { return order_of_tx[2] == "2"; }))
+        << "T2 did not run out of order on shard 2";
+  });
+
+  t1_fiber.Join();
+  t2_fiber.Join();
+  OnShard(2, [&] { t0->Conclude(); });
+
+  EXPECT_EQ(order_of_tx[0], "21");
+  EXPECT_EQ(order_of_tx[1], "1");
+  EXPECT_EQ(order_of_tx[2], "21");
+}
+
+// Verify optimistic distributed reads see a consistent snapshot around shard-local writes.
+// R1 (shards 0, 1, 2) reads shard 0 and stalls on shard 1. When local writes are enabled, we
+// run w0 (shard 0), R2 (shards 0, 2), and w2 (shard 2); R1 can no longer serialize before R2
+// on shard 2, so it must retry and observe both writes. Without local writes, R1 runs once.
+TEST_F(TransactionTest, DistributedReadsWithLocalWrites) {
+  constexpr char kShard1Key[] = "c";
+  ASSERT_EQ(1u, Shard(kShard1Key, shard_set->size()));
+
+  static CommandId read{"tx_test_opt_read", CO::READONLY | CO::IDEMPOTENT, -1, 1, -1, acl::NONE};
+  static CommandId write{"tx_test_opt_write", 0, -1, 1, -1, acl::NONE};
+
+  for (bool local_writes : {false, true}) {
+    SCOPED_TRACE(local_writes);
+
+    auto r1 = MakeTx(&read, {kShard0Key, kShard1Key, kShard2Key});
+    auto r2 = MakeTx(&read, {kShard0Key, kShard2Key});
+    auto w0 = MakeTx(&write, {kShard0Key});
+    auto w2 = MakeTx(&write, {kShard2Key});
+
+    unsigned version[kNumThreads] = {};
+    unsigned r1_seen[kNumThreads] = {}, r1_runs[kNumThreads] = {}, r2_seen[kNumThreads] = {};
+
+    auto write_cb = [&](Transaction*, EngineShard* shard) {
+      ++version[shard->shard_id()];
+      return OpStatus::OK;
+    };
+    auto r1_cb = [&](Transaction*, EngineShard* shard) {
+      ShardId sid = shard->shard_id();
+      r1_seen[sid] = version[sid];
+      ++r1_runs[sid];
+      return OpStatus::OK;
+    };
+    auto r2_cb = [&](Transaction*, EngineShard* shard) {
+      r2_seen[shard->shard_id()] = version[shard->shard_id()];
+      return OpStatus::OK;
+    };
+
+    fb2::Fiber r1_fiber;
+
+    // Fill shard 1's task queue from its consumer fiber so R1 blocks in Add(1, ...).
+    shard_set->Await(1, [&] {
+      while (EngineShard::tlocal()->GetFiberQueue()->TryAdd([] {})) {
+      }
+
+      r1_fiber = pp_->at(0)->LaunchFiber([&] { r1->Execute(r1_cb, true); });
+      EXPECT_TRUE(AwaitOnShard(0, [&] { return r1_runs[0] == 1; })) << "R1 never read x";
+
+      if (local_writes)
+        OnShard(0, [&] { w0->Execute(write_cb, true); });
+      OnShard(2, [&] { r2->Execute(r2_cb, true); });
+      if (local_writes)
+        OnShard(2, [&] { w2->Execute(write_cb, true); });
+    });
+
+    r1_fiber.Join();
+
+    const unsigned expected = local_writes ? 1 : 0;
+    EXPECT_EQ(r2_seen[0], expected);
+    EXPECT_EQ(r2_seen[2], 0u);
+    EXPECT_EQ(r1_seen[0], expected);
+    EXPECT_EQ(r1_seen[2], expected);
+    EXPECT_EQ(r1_runs[0], local_writes ? 2u : 1u) << "R1 should retry only after local writes";
+  }
+}
+
 TEST_F(TransactionTest, DeltaTxScopeWhenAccountingDisabled) {
   OnShard(0, [] {
     auto& resource = *static_cast<MiMemoryResource*>(EngineShard::tlocal()->memory_resource());
